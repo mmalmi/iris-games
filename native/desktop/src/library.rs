@@ -121,6 +121,20 @@ struct ResolveReply {
     covers: Vec<Option<CoverImage>>,
 }
 
+enum FileSource {
+    Import(PathBuf),
+    Installed(String),
+}
+
+struct PendingFiles {
+    request: Receiver<Result<Package>>,
+    control: app::LoadControl,
+    started: Instant,
+    mode: String,
+    resolved_link: Option<String>,
+    importing: bool,
+}
+
 struct Pending {
     request: Receiver<Result<ResolveReply>>,
     control: app::LoadControl,
@@ -159,6 +173,7 @@ pub struct Library {
     listing_sessions_rx: Option<Receiver<(String, Vec<ActivityItem>)>>,
     pub invite_prompt: Option<LocalInvitePrompt>,
     pending: Option<Pending>,
+    files: Option<PendingFiles>,
     invitation: Option<Launch>,
     pub issue: Option<SessionIssue>,
     history: Vec<NavEntry>,
@@ -194,7 +209,7 @@ fn local_preview(folder: &Path, link: String) -> Result<Item> {
     );
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(4097)
+        .take(iris_games::package::MAX_MANIFEST as u64 + 1)
         .read_to_end(&mut bytes)?;
     let spec = iris_games::package::manifest(&bytes)?;
     let web_link = (!link.is_empty()).then_some(link);
@@ -444,6 +459,7 @@ impl Library {
             listing_sessions_rx: None,
             invite_prompt: None,
             pending: None,
+            files: None,
             invitation: None,
             issue: None,
             history: Vec::new(),
@@ -1096,13 +1112,10 @@ impl Library {
             {
                 return self.play(game_index, &parsed.token);
             }
-            let package = if game_path.is_empty() {
-                builtin()?
-            } else {
-                let pkg = Package::open_installed(&self.root.join(&game_path))?;
-                ensure!(pkg.id == game_path, "Installed game content has changed");
-                pkg
-            };
+            if !game_path.is_empty() {
+                return self.open_files(FileSource::Installed(game_path), parsed.token, None);
+            }
+            let package = builtin()?;
             let link = self.link(&package.id);
             return self.prepare(Launch {
                 package,
@@ -1250,8 +1263,7 @@ impl Library {
     // Reload only the installed content that was already running. A different
     // package (even one with the same title) must go through the library.
     pub fn relaunch(&self, id: &str, mode: String) -> Result<Launch> {
-        let package = Package::open_installed(&self.root.join(id))?;
-        ensure!(package.id == id, "Installed game content has changed");
+        let package = open_installed(&self.root, id)?;
         Ok(Launch {
             package,
             mode,
@@ -1370,10 +1382,67 @@ impl Library {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.files.is_some()
+    }
+
+    // Reading a folder may involve fetching assets, verifying a large module
+    // and installing it. Only deliver results to the current request.
+    fn open_files(
+        &mut self,
+        source: FileSource,
+        mode: String,
+        resolved_link: Option<String>,
+    ) -> Result<Option<Launch>> {
+        self.cancel_load();
+        let root = self.root.clone();
+        let importing = matches!(source, FileSource::Import(_));
+        let control = app::LoadControl::new("Checking game files…", "Esc or Cancel to stop");
+        let worker = control.clone();
+        let (tx, request) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("games-files".into())
+            .spawn(move || {
+                let result = match source {
+                    FileSource::Import(path) => {
+                        Package::open_for_library(&path, &root).and_then(|package| {
+                            ensure!(!worker.is_cancelled(), "Cancelled");
+                            worker.set_stage("Installing game…", "Esc or Cancel to stop");
+                            package.install(&root)?;
+                            Ok(package)
+                        })
+                    }
+                    FileSource::Installed(id) => open_installed(&root, &id),
+                };
+                let _ = tx.send(result);
+            })?;
+        self.files = Some(PendingFiles {
+            request,
+            control,
+            started: Instant::now(),
+            mode,
+            resolved_link,
+            importing,
+        });
+        self.notice.clear();
+        Ok(None)
     }
 
     pub fn loading_status(&self) -> Option<LoadingView> {
+        if let Some(files) = &self.files {
+            let progress = files.control.snapshot();
+            return Some(LoadingView {
+                title: if files.importing {
+                    "Importing game…"
+                } else {
+                    "Opening game…"
+                }
+                .into(),
+                stage: progress.stage,
+                detail: progress.detail,
+                fraction: None,
+                elapsed_secs: files.started.elapsed().as_secs_f32(),
+            });
+        }
         let pending = self.pending.as_ref()?;
         let snap = pending.control.snapshot();
         let stage = if snap.stage.is_empty() {
@@ -1398,6 +1467,11 @@ impl Library {
     }
 
     pub fn cancel_load(&mut self) -> bool {
+        if let Some(files) = self.files.take() {
+            files.control.cancel();
+            self.notice.clear();
+            return true;
+        }
         if let Some(pending) = self.pending.take() {
             pending.control.cancel();
             self.notice.clear();
@@ -1536,6 +1610,29 @@ impl Library {
     }
 
     pub fn poll(&mut self) -> Result<Option<Launch>> {
+        if let Some(files) = &self.files {
+            let result = match files.request.try_recv() {
+                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Game loading interrupted")),
+                Ok(result) => result,
+            };
+            let files = self.files.take().unwrap();
+            let package = result?;
+            let link = if files.importing {
+                self.home()?;
+                String::new()
+            } else if let Some(link) = files.resolved_link {
+                self.remember(&package.id, &link)?;
+                link
+            } else {
+                self.link(&package.id)
+            };
+            return self.prepare(Launch {
+                package,
+                mode: files.mode,
+                link,
+            });
+        }
         let Some(pending) = self.pending.as_ref() else {
             return Ok(None);
         };
@@ -1551,8 +1648,6 @@ impl Library {
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid game id"
             );
-            let package = Package::open_installed(&self.root.join(id))?;
-            ensure!(package.id == id, "Game has changed");
             let mode = match data["session"].as_str() {
                 Some(s) if s.starts_with("#join=") || s.starts_with("#world=") => s,
                 Some(_) => bail!("Unsupported game invitation"),
@@ -1561,12 +1656,8 @@ impl Library {
             }
             .to_owned();
             let link = data["link"].as_str().unwrap_or_default().to_owned();
-            self.remember(id, &link)?;
-            return self.prepare(Launch {
-                package,
-                mode,
-                link,
-            });
+            ensure!(shareable(&link), "Expected a canonical game link");
+            return self.open_files(FileSource::Installed(id.into()), mode, Some(link));
         }
         if data["activity"].is_array() {
             let items = parse_activity_items(&data);
@@ -1724,32 +1815,32 @@ impl Library {
             )?;
             return Ok(None);
         }
-        let package = if item.path.is_empty() {
-            builtin()?
-        } else {
-            let pkg = Package::open_installed(&self.root.join(&item.path))?;
-            ensure!(pkg.id == item.path, "Installed game content has changed");
-            pkg
-        };
-        let link = self.link(&package.id);
-        self.prepare(Launch {
-            package,
-            mode: mode.into(),
-            link,
-        })
+        if item.path.is_empty() {
+            self.cancel_load();
+            let package = builtin()?;
+            let link = self.link(&package.id);
+            return self.prepare(Launch {
+                package,
+                mode: mode.into(),
+                link,
+            });
+        }
+        self.open_files(FileSource::Installed(item.path), mode.into(), None)
     }
 
-    pub fn import(&mut self, path: &Path) -> Result<Launch> {
-        self.cancel_load();
-        let package = Package::open_for_library(path, &self.root)?;
-        package.install(&self.root)?;
-        self.home()?;
-        Ok(Launch {
-            package,
-            mode: String::new(),
-            link: String::new(),
-        })
+    pub fn import(&mut self, path: &Path) -> Result<Option<Launch>> {
+        self.open_files(FileSource::Import(path.into()), String::new(), None)
     }
+}
+
+fn open_installed(root: &Path, id: &str) -> Result<Package> {
+    ensure!(
+        id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid game id"
+    );
+    let package = Package::open_installed(&root.join(id))?;
+    ensure!(package.id == id, "Installed game content has changed");
+    Ok(package)
 }
 
 #[cfg(test)]
@@ -1806,6 +1897,8 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     }))?;
     lib.pending = Some(make_pending(request, String::new(), String::new(), false));
     assert!(lib.poll()?.is_none());
+    assert!(lib.busy());
+    assert!(wait_for_files(&mut lib)?.is_none());
     assert_eq!(lib.invitation(), Some("Test"));
     assert_eq!(lib.link(&package.id), link);
     assert!(!shareable(&format!("{link}?{}", &session[1..])));
@@ -2033,4 +2126,42 @@ fn formats_listing_updated_dates_cleanly() {
         format_updated_date(1_760_529_600, now).as_deref(),
         Some("Updated Oct 15, 2025")
     );
+}
+
+#[cfg(test)]
+fn wait_for_files(lib: &mut Library) -> Result<Option<Launch>> {
+    let now = Instant::now();
+    while lib.busy() {
+        if let Some(launch) = lib.poll()? {
+            return Ok(Some(launch));
+        }
+        ensure!(now.elapsed().as_secs() < 10, "Game loading timed out");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    Ok(None)
+}
+
+#[test]
+fn import_large_manifest_and_cancel_reopen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("game");
+    std::fs::create_dir(&folder)?;
+    let mut json = br#"{"engine":"wasm-v1","title":"Test","objective":"Play"}"#.to_vec();
+    json.resize(8192, b' ');
+    std::fs::write(folder.join("game.json"), json)?;
+    std::fs::write(folder.join("game.wasm"), b"\0asm\x01\0\0\0")?;
+    let mut lib = Library::new(dir.path().join("library"), true)?;
+    assert!(lib.import(&folder)?.is_none());
+    assert!(lib.loading_status().is_some());
+    let imported = wait_for_files(&mut lib)?.context("missing import")?;
+    assert_eq!(lib.games[1].path, imported.package.id);
+    assert!(lib.play(1, "")?.is_none());
+    assert!(lib.cancel_load());
+    assert!(!lib.busy());
+    assert!(lib.poll()?.is_none());
+    assert!(lib.play(1, "solo")?.is_none());
+    let reopened = wait_for_files(&mut lib)?.context("missing launch")?;
+    assert_eq!(reopened.package.id, imported.package.id);
+    assert_eq!(reopened.mode, "solo");
+    Ok(())
 }

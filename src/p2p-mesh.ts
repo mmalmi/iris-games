@@ -428,7 +428,12 @@ export class TieredPeerResourceBudget {
     entry.servedBytes += byteLength
     this.totalServedBytes += byteLength
     this.onUploadReserved?.(peerClass, byteLength)
-    return { allowed: true, delayMs: 0, tier }
+    return {
+      allowed: true,
+      delayMs: 0,
+      tier,
+      refund: (unusedBytes: number) => this.refundUpload(peerId, tier, unusedBytes),
+    }
   }
 
   refundUpload(peerId: string, tier: PeerResourceTier, unusedBytes: number): void {
@@ -530,10 +535,10 @@ export class TieredPeerResourceBudget {
 
 function readOrCreateDeviceSecret(): string {
   try {
-    const saved = localStorage.getItem(DEVICE_SECRET_KEY)
+    const saved = sessionStorage.getItem(DEVICE_SECRET_KEY)
     if (saved && /^[0-9a-f]{64}$/.test(saved)) return saved
     const fresh = bytesToHex(generateSecretKey())
-    localStorage.setItem(DEVICE_SECRET_KEY, fresh)
+    sessionStorage.setItem(DEVICE_SECRET_KEY, fresh)
     return fresh
   } catch {
     return bytesToHex(generateSecretKey())

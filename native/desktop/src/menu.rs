@@ -1,3 +1,4 @@
+use crate::icons::Icon;
 use crate::library::{Library, LoadingView, ViewKind, now_unix_sec};
 use fontdue::Font;
 use iris_games::{
@@ -288,60 +289,6 @@ impl Line<'_> {
         }
     }
 
-    pub fn pixel(&mut self, x: f32, y: f32, p: f32, rows: [u8; 7], color: u32) {
-        for (r, mask) in rows.into_iter().enumerate() {
-            for c in 0..7 {
-                if mask & (1 << (6 - c)) != 0 {
-                    self.rect([x + c as f32 * p, y + r as f32 * p, p, p], color);
-                }
-            }
-        }
-    }
-
-    fn round_mask(&mut self, [x, y, w, h]: [f32; 4], bg: u32, r: usize) {
-        let r = r.min(((w.min(h) * 0.5).floor() as usize).max(1));
-        let radius = r as f32;
-        for i in 0..r {
-            let inset = radius - (radius.powi(2) - (radius - i as f32 - 0.5).powi(2)).sqrt();
-            if inset > 0.25 {
-                let top_y = y + i as f32;
-                let bot_y = y + h - 1. - i as f32;
-                self.rect([x, top_y, inset, 1.], bg);
-                self.rect([x + w - inset, top_y, inset, 1.], bg);
-                self.rect([x, bot_y, inset, 1.], bg);
-                self.rect([x + w - inset, bot_y, inset, 1.], bg);
-            }
-        }
-    }
-
-    fn round_outline(&mut self, [x, y, w, h]: [f32; 4], color: u32, r: usize) {
-        let r = r.min(((w.min(h) * 0.5).floor() as usize).max(1));
-        let rf = r as f32;
-        if w > 2. * rf {
-            self.rect([x + rf, y, w - 2. * rf, 1.], color);
-            self.rect([x + rf, y + h - 1., w - 2. * rf, 1.], color);
-        }
-        if h > 2. * rf {
-            self.rect([x, y + rf, 1., h - 2. * rf], color);
-            self.rect([x + w - 1., y + rf, 1., h - 2. * rf], color);
-        }
-        for i in 0..r {
-            let inset0 = rf - (rf.powi(2) - (rf - i as f32 - 0.5).powi(2)).sqrt();
-            let inset1 = if i + 1 < r {
-                rf - (rf.powi(2) - (rf - (i + 1) as f32 - 0.5).powi(2)).sqrt()
-            } else {
-                0.
-            };
-            let span = (inset0 - inset1).abs().max(1.2);
-            let lx = x + inset0.min(inset1);
-            let rx = x + w - inset0.max(inset1) - 1.;
-            for yy in [y + i as f32, y + h - 1. - i as f32] {
-                self.rect([lx, yy, span, 1.], color);
-                self.rect([rx, yy, span, 1.], color);
-            }
-        }
-    }
-
     fn gradient_h(&mut self, [x, y, w, h]: [f32; 4], left: u32, right: u32, steps: usize) {
         let steps = steps.max(1);
         for i in 0..steps {
@@ -383,7 +330,7 @@ impl Line<'_> {
         let total = icon_w + gap + tw;
         let sx = (rect[0] + (rect[2] - total) * 0.5).max(rect[0] + 10.);
         let cy = rect[1] + rect[3] * 0.5;
-        self.pixel(sx, (cy - 5.5).floor(), 1.6, ICON_PLAY, NIGHT);
+        self.icon(sx - 3., cy - 8., 16., Icon::Play, NIGHT);
         self.strong(
             sx + icon_w + gap,
             (cy - 8.).floor(),
@@ -394,22 +341,8 @@ impl Line<'_> {
         );
     }
 
-    /// Smooth scanline-rendered 4-point star (no blocky enlarged pixel art).
     fn star_burst(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        let r = radius.round() as i32;
-        if r <= 0 {
-            return;
-        }
-        let rf = r as f32;
-        for dy in -r..=r {
-            let ay = (dy as f32).abs() / rf;
-            // Concave astroid curve: (|x|/r)^0.55 + (|y|/r)^0.55 <= 1
-            let rem = (1.0 - ay.powf(0.55)).max(0.0);
-            let half_w = rf * rem.powf(1.0 / 0.55);
-            if half_w >= 0.4 {
-                self.rect([cx - half_w, cy + dy as f32, half_w * 2.0, 1.0], color);
-            }
-        }
+        self.icon(cx - radius, cy - radius, 2. * radius, Icon::Sparkle, color);
     }
 
     /// Tilted elliptical orbital ring drawn with smooth 1.5px segments.
@@ -454,22 +387,6 @@ impl Line<'_> {
         }
     }
 }
-
-// 7x7 crisp pixel glyphs for top bar, buttons, and metadata badges.
-const ICON_PLAY: [u8; 7] = [96, 120, 126, 127, 126, 120, 96];
-const ICON_STORE: [u8; 7] = [28, 34, 127, 127, 127, 127, 62];
-const ICON_LIBRARY: [u8; 7] = [28, 62, 127, 0, 127, 0, 127];
-const ICON_PEOPLE: [u8; 7] = [24, 24, 0, 60, 126, 126, 0];
-const ICON_SEARCH: [u8; 7] = [28, 34, 34, 28, 8, 4, 2];
-const ICON_ACTIVITY: [u8; 7] = [0, 16, 40, 108, 69, 4, 0];
-const ICON_PLUS: [u8; 7] = [8, 8, 8, 127, 8, 8, 8];
-const ICON_USER: [u8; 7] = [28, 28, 28, 0, 62, 127, 127];
-const ICON_CHAT: [u8; 7] = [0, 62, 127, 127, 127, 62, 16];
-const ICON_GEAR: [u8; 7] = [28, 62, 119, 107, 119, 62, 28];
-const ICON_REFRESH: [u8; 7] = [28, 35, 65, 64, 65, 34, 28];
-const ICON_GLOBE: [u8; 7] = [28, 42, 73, 127, 73, 42, 28];
-const ICON_STAR: [u8; 7] = [8, 28, 127, 62, 28, 54, 65];
-const ICON_CHECK: [u8; 7] = [0, 1, 3, 6, 76, 56, 16];
 
 pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Frame {
     let mut p = Line {
@@ -702,7 +619,7 @@ impl Layout {
         let right = left + width;
 
         // Top navigation bar geometry (macOS Toolbar parity).
-        let compact = win_w < 860.;
+        let compact = win_w < 900.;
         let pad = if compact { 12. } else { 18. };
         let brand_w = if compact { 40. } else { 140. };
         let brand = [pad, 10., brand_w, 36.];
@@ -727,7 +644,7 @@ impl Layout {
         ]);
 
         let (w_store, w_lib, w_sess, w_live) = if compact {
-            (66., 70., 84., 56.)
+            (70., 80., 92., 60.)
         } else {
             (78., 86., 130., 68.)
         };
@@ -787,7 +704,7 @@ impl Layout {
         rx -= lobby_w;
         let lobby = [rx, sub_y, lobby_w, 30.];
         rx -= 6.;
-        let friends_w = if compact { 76. } else { 92. };
+        let friends_w = 94.;
         rx -= friends_w;
         let friends = [rx, sub_y, friends_w, 30.];
 
@@ -928,7 +845,7 @@ impl Layout {
     }
 
     fn star_banner_height(&self) -> f32 {
-        if self.win_h < 580. { 196. } else { 236. }
+        if self.win_h < 580. { 214. } else { 236. }
     }
 
     fn build_hits(&mut self, lib: &Library, viewport_h: f32) {
@@ -1627,13 +1544,18 @@ impl Layout {
 
         // Back & Forward buttons.
         for (hit, rect, enabled, glyph) in [
-            (Hit::Back, tb.back, lib.can_go_back(), "<"),
-            (Hit::Forward, tb.forward, lib.can_go_forward(), ">"),
+            (Hit::Back, tb.back, lib.can_go_back(), Icon::Back),
+            (
+                Hit::Forward,
+                tb.forward,
+                lib.can_go_forward(),
+                Icon::Forward,
+            ),
         ] {
             if enabled && hover == Some(hit) {
                 p.pill(rect, SURFACE);
             }
-            p.text_centered(rect, 15., if enabled { WHITE } else { DIM }, glyph, true);
+            p.center_icon(rect, 16., glyph, if enabled { WHITE } else { DIM });
         }
 
         // Centered destination capsule (Store | Library | Open sessions | Live).
@@ -1657,7 +1579,7 @@ impl Layout {
                 Hit::Explore,
                 tb.tab_store,
                 "Store",
-                Some(ICON_STORE),
+                Some(Icon::Store),
                 store_sel,
                 false,
             ),
@@ -1665,7 +1587,7 @@ impl Layout {
                 Hit::Home,
                 tb.tab_library,
                 "Library",
-                Some(ICON_LIBRARY),
+                Some(Icon::Library),
                 lib_sel,
                 false,
             ),
@@ -1677,7 +1599,7 @@ impl Layout {
                 } else {
                     "Open sessions"
                 },
-                Some(ICON_PEOPLE),
+                Some(Icon::People),
                 sess_sel,
                 false,
             ),
@@ -1696,15 +1618,15 @@ impl Layout {
             } else {
                 TEXT_SUB
             };
-            let icon_x = rect[0] + 10.;
-            let icon_y = rect[1] + 9.;
+            let icon_x = rect[0] + 8.;
+            let icon_y = rect[1] + 7.;
             if is_live {
-                p.pill([icon_x + 2., rect[1] + 11., 8., 8.], PINK);
+                p.icon(icon_x, icon_y, 16., Icon::Live, PINK);
             } else if let Some(glyph) = icon {
                 let icon_col = if selected { LIME } else { MUTED };
-                p.pixel(icon_x, icon_y, 1.7, glyph, icon_col);
+                p.icon(icon_x, icon_y, 16., glyph, icon_col);
             }
-            p.strong(icon_x + 17., rect[1] + 8., 13., fg, label, rect[2] - 24.);
+            p.strong(icon_x + 19., rect[1] + 8., 13., fg, label, rect[2] - 24.);
         }
 
         // Rounded Search pill.
@@ -1723,11 +1645,11 @@ impl Layout {
             },
             17,
         );
-        p.pixel(
-            tb.search[0] + 12.,
-            tb.search[1] + 11.,
-            1.7,
-            ICON_SEARCH,
+        p.icon(
+            tb.search[0] + 10.,
+            tb.search[1] + 9.,
+            16.,
+            Icon::Search,
             MUTED,
         );
         let hint = if lib.query.is_empty() {
@@ -1756,7 +1678,7 @@ impl Layout {
             if hover == Some(Hit::ClearSearch) {
                 p.pill(cr, 0x22ffffff);
             }
-            p.text_centered(cr, 13., MUTED, "×", true);
+            p.center_icon(cr, 16., Icon::Close, MUTED);
         }
 
         // Activity & Add Game (+) circular buttons.
@@ -1770,11 +1692,10 @@ impl Layout {
         };
         p.pill(tb.activity, act_bg);
         p.round_outline(tb.activity, BORDER_SUBTLE, 17);
-        p.pixel(
-            tb.activity[0] + (tb.activity[2] - 12.) * 0.5,
-            tb.activity[1] + (tb.activity[3] - 12.) * 0.5,
-            1.7,
-            ICON_ACTIVITY,
+        p.center_icon(
+            tb.activity,
+            18.,
+            Icon::Activity,
             if act_sel { LIME } else { TEXT_SUB },
         );
 
@@ -1785,13 +1706,7 @@ impl Layout {
         };
         p.pill(tb.add, add_bg);
         p.round_outline(tb.add, BORDER_SUBTLE, 17);
-        p.pixel(
-            tb.add[0] + (tb.add[2] - 12.) * 0.5,
-            tb.add[1] + (tb.add[3] - 12.) * 0.5,
-            1.7,
-            ICON_PLUS,
-            WHITE,
-        );
+        p.center_icon(tb.add, 18., Icon::Plus, WHITE);
     }
 
     fn draw_subheader(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>) {
@@ -1814,7 +1729,7 @@ impl Layout {
                 SURFACE
             };
             p.pill(br, bg);
-            p.pixel(br[0] + 10., br[1] + 8., 1.6, ICON_GLOBE, MUTED);
+            p.icon(br[0] + 10., br[1] + 8., 16., Icon::Globe, MUTED);
             p.text(
                 br[0] + 26.,
                 br[1] + 7.,
@@ -1830,11 +1745,11 @@ impl Layout {
         if hover == Some(Hit::Messages) {
             p.pill(sh.friends, SURFACE);
         }
-        p.pixel(
-            sh.friends[0] + 9.,
-            sh.friends[1] + 9.,
-            1.7,
-            ICON_PEOPLE,
+        p.icon(
+            sh.friends[0] + 7.,
+            sh.friends[1] + 7.,
+            16.,
+            Icon::People,
             TEXT_SUB,
         );
         p.text(
@@ -1861,7 +1776,13 @@ impl Layout {
         if hover == Some(Hit::Chat) {
             p.pill(sh.lobby, SURFACE);
         }
-        p.pixel(sh.lobby[0] + 9., sh.lobby[1] + 9., 1.6, ICON_CHAT, TEXT_SUB);
+        p.icon(
+            sh.lobby[0] + 7.,
+            sh.lobby[1] + 7.,
+            16.,
+            Icon::Chat,
+            TEXT_SUB,
+        );
         p.text(
             sh.lobby[0] + 26.,
             sh.lobby[1] + 7.,
@@ -1880,11 +1801,11 @@ impl Layout {
         if hover == Some(Hit::Settings) {
             p.pill(sh.account, SURFACE);
         }
-        p.pixel(
-            sh.account[0] + 9.,
-            sh.account[1] + 9.,
-            1.6,
-            ICON_USER,
+        p.icon(
+            sh.account[0] + 7.,
+            sh.account[1] + 7.,
+            16.,
+            Icon::User,
             TEXT_SUB,
         );
         p.text(
@@ -1900,20 +1821,14 @@ impl Layout {
         if hover == Some(Hit::Settings) {
             p.pill(sh.settings, SURFACE);
         }
-        p.pixel(
-            sh.settings[0] + 9.,
-            sh.settings[1] + 9.,
-            1.7,
-            ICON_GEAR,
-            TEXT_SUB,
-        );
+        p.center_icon(sh.settings, 18., Icon::Gear, TEXT_SUB);
 
         // Refresh button on Store / Activity.
         if let Some(rr) = sh.refresh {
             if hover == Some(Hit::Refresh) {
                 p.pill(rr, SURFACE);
             }
-            p.pixel(rr[0] + 9., rr[1] + 9., 1.7, ICON_REFRESH, TEXT_SUB);
+            p.center_icon(rr, 18., Icon::Refresh, TEXT_SUB);
         }
 
         // Subtle divider line below subheader (matches mac-store.png).
@@ -1974,7 +1889,7 @@ impl Layout {
                 let by = t + (bh - 14.) * 0.5;
                 p.card([bx, by, 14., 14.], if checked { LIME } else { SURFACE }, 4);
                 if checked {
-                    p.pixel(bx + 1., by + 2., 1.7, ICON_CHECK, NIGHT);
+                    p.icon(bx - 1., by, 16., Icon::Check, NIGHT);
                 } else {
                     p.card([bx + 2., by + 2., 10., 10.], bg, 3);
                 }
@@ -2027,7 +1942,7 @@ impl Layout {
                         SURFACE
                     },
                 );
-                p.text_centered(r, 13., MUTED, "×", true);
+                p.center_icon(r, 16., Icon::Close, MUTED);
             }
         }
     }
@@ -2151,7 +2066,7 @@ impl Layout {
         // Top badge: ★ FEATURED GAME
         let badge = [self.left + 24., y + 20., 146., 26.];
         p.pill(badge, 0xb81b0c0b);
-        p.pixel(badge[0] + 10., badge[1] + 7., 1.6, ICON_STAR, LIME);
+        p.icon(badge[0] + 8., badge[1] + 5., 16., Icon::Star, LIME);
         p.strong(
             badge[0] + 27.,
             badge[1] + 6.,
@@ -2173,7 +2088,7 @@ impl Layout {
                     0xb81b0c0b
                 },
             );
-            p.text_centered(prev, 15., WHITE, "<", true);
+            p.center_icon(prev, 16., Icon::Back, WHITE);
             p.pill(
                 next,
                 if state.hover == Some(Hit::FeaturedNext) {
@@ -2182,7 +2097,7 @@ impl Layout {
                     0xb81b0c0b
                 },
             );
-            p.text_centered(next, 15., WHITE, ">", true);
+            p.center_icon(next, 16., Icon::Forward, WHITE);
         }
 
         // Bottom content: Title + 2-line objective + Play now + Details + dots.
@@ -2274,11 +2189,11 @@ impl Layout {
         p.strong(text_x, y + 14., 20., WHITE, &item.title, text_w);
 
         let pub_hover = state.hover == Some(Hit::OpenPublisher(idx));
-        p.pixel(
+        p.icon(
             text_x,
-            y + 44.,
-            1.6,
-            ICON_USER,
+            y + 42.,
+            16.,
+            Icon::User,
             if pub_hover { WHITE } else { MUTED },
         );
         p.text(
@@ -2329,11 +2244,11 @@ impl Layout {
         p.strong(info_x, y + 20., 28., WHITE, &item.title, info_w);
 
         let pub_hover = state.hover == Some(Hit::OpenPublisher(0));
-        p.pixel(
+        p.icon(
             info_x,
-            y + 64.,
-            1.7,
-            ICON_USER,
+            y + 62.,
+            16.,
+            Icon::User,
             if pub_hover { WHITE } else { MUTED },
         );
         let pub_w = p.measure(14., &item.publisher);
@@ -2383,7 +2298,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.pixel(web_r[0] + 14., web_r[1] + 14., 1.7, ICON_GLOBE, TEXT_SUB);
+            p.icon(web_r[0] + 14., web_r[1] + 14., 16., Icon::Globe, TEXT_SUB);
             p.text(
                 web_r[0] + 32.,
                 web_r[1] + 12.,
@@ -2405,7 +2320,7 @@ impl Layout {
         p.card(rect, CARD_BG, 18);
         p.round_outline(rect, BORDER_SUBTLE, 18);
 
-        p.pixel(self.left + 18., y + 19., 1.8, ICON_PEOPLE, LIME);
+        p.icon(self.left + 18., y + 19., 16., Icon::People, LIME);
         p.strong(self.left + 38., y + 16., 16., WHITE, "Open sessions", 180.);
         if !lib.listing_sessions.is_empty() {
             let count_r = [self.left + 164., y + 15., 30., 22.];
@@ -2510,6 +2425,7 @@ impl Layout {
         let tilt = -17.0_f32.to_radians();
         for (i, rx) in [96.0_f32, 132.0, 168.0].into_iter().enumerate() {
             let alpha = 0x38_u32.saturating_sub(i as u32 * 0x0e);
+            let rx = rx * (self.width / 780.).min(1.);
             p.orbit_ring(
                 star_cx,
                 star_cy,
@@ -2526,7 +2442,7 @@ impl Layout {
         }
 
         // Left copy & actions.
-        p.pixel(self.left + 28., y + 24., 1.7, ICON_STAR, LIME);
+        p.icon(self.left + 26., y + 22., 16., Icon::Star, LIME);
         p.strong(self.left + 46., y + 23., 12., LIME, "OFFLINE GAME", 150.);
         p.strong(
             self.left + 28.,
@@ -2754,9 +2670,12 @@ impl Layout {
         let bx = mx + mw - 102.;
         let by = my + 10.;
         for (i, (hit, label)) in [
-            (Hit::MiniMute, if m.muted { "U" } else { "M" }),
-            (Hit::MiniExpand, "^"),
-            (Hit::MiniClose, "×"),
+            (
+                Hit::MiniMute,
+                if m.muted { Icon::Muted } else { Icon::Sound },
+            ),
+            (Hit::MiniExpand, Icon::Expand),
+            (Hit::MiniClose, Icon::Close),
         ]
         .into_iter()
         .enumerate()
@@ -2770,7 +2689,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.text_centered([rx, by, 28., 28.], 13.5, WHITE, label, true);
+            p.center_icon([rx, by, 28., 28.], 16., label, WHITE);
         }
     }
 

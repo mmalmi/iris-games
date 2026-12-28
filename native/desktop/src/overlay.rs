@@ -1,6 +1,6 @@
 //! Host UI drawn after the last game command. This is intentionally outside
 //! the guest input, command and networking APIs.
-use crate::{Game, library::Library, menu::Line};
+use crate::{Game, icons::Icon, library::Library, menu::Line};
 use fontdue::Font;
 use iris_games::{
     frame::Hud,
@@ -467,21 +467,6 @@ struct Painter<'a, 'b> {
 }
 
 impl Line<'_> {
-    // Rounded corners use a bounded number of spans, with no image assets.
-    pub(crate) fn card(&mut self, [x, y, w, h]: [f32; 4], color: u32, r: usize) {
-        let r = r.min(((w.min(h) * 0.5).floor() as usize).max(1));
-        let radius = r as f32;
-        if h > 2. * radius {
-            self.rect([x, y + radius, w, h - 2. * radius], color);
-        }
-        for i in 0..r {
-            let inset = radius - (radius.powi(2) - (radius - i as f32 - 0.5).powi(2)).sqrt();
-            for yy in [y + i as f32, y + h - 1. - i as f32] {
-                self.rect([x + inset, yy, (w - inset * 2.).max(0.), 1.], color);
-            }
-        }
-    }
-
     pub(crate) fn pill(&mut self, rect: [f32; 4], color: u32) {
         let r = ((rect[3] * 0.5).floor() as usize).max(1);
         self.card(rect, color, r);
@@ -519,15 +504,15 @@ impl Painter<'_, '_> {
         let selected = id == self.ui.selected;
         let active = id == Action::Page(self.ui.page);
         let icon = match id {
-            Action::Resume => Some([32, 48, 56, 60, 56, 48, 32]),
-            Action::Page(Page::Chat) => Some([0, 62, 127, 127, 127, 62, 16]),
-            Action::Copy => Some([14, 17, 21, 42, 84, 68, 56]),
-            Action::Page(Page::Multiplayer) => Some([0, 36, 36, 0, 54, 127, 127]),
-            Action::Page(Page::Controls) => Some([0, 127, 85, 127, 65, 127, 0]),
-            Action::Messages => Some([0, 127, 127, 127, 127, 48, 32]),
-            Action::Browser => Some([28, 34, 73, 93, 73, 34, 28]),
-            Action::Library => Some([0, 28, 62, 127, 0, 127, 127]),
-            Action::Quit => Some([120, 68, 68, 79, 68, 68, 120]),
+            Action::Resume => Some(Icon::Play),
+            Action::Page(Page::Chat) => Some(Icon::Chat),
+            Action::Copy => Some(Icon::Link),
+            Action::Page(Page::Multiplayer) => Some(Icon::People),
+            Action::Page(Page::Controls) => Some(Icon::Keyboard),
+            Action::Messages => Some(Icon::Chat),
+            Action::Browser => Some(Icon::Globe),
+            Action::Library => Some(Icon::Library),
+            Action::Quit => Some(Icon::Quit),
             _ => None,
         };
         if primary || selected || active || icon.is_none() {
@@ -566,9 +551,8 @@ impl Painter<'_, '_> {
         } else {
             WHITE
         };
-        if let Some(bitmap) = icon {
-            self.p
-                .pixel(x + 15., (y + h * 0.5 - 7.).round(), 2., bitmap, fg);
+        if let Some(symbol) = icon {
+            self.p.center_icon([x + 12., y, 20., h], 20., symbol, fg);
         }
         if id == Action::SocialGraph {
             self.p
@@ -2124,6 +2108,8 @@ mod tests {
             multiplayer: true,
             input: Default::default(),
             frame: Frame::default(),
+            step_frame: Frame::default(),
+            step_flags: 0,
             ui,
             observed_at: None,
             last_notice: None,
@@ -2243,6 +2229,8 @@ mod tests {
             multiplayer: true,
             input: Default::default(),
             frame: Frame::default(),
+            step_frame: Frame::default(),
+            step_flags: 0,
             ui,
             observed_at: None,
             last_notice: None,

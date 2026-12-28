@@ -962,6 +962,7 @@ export async function startHashtreeWatch(options: {
     clearTimeout(endedGraceTimer)
     endedGraceTimer = undefined
     currentSnapshot = snapshot
+    options.onModeChange?.(snapshot.live ? 'live' : 'replay')
     if (playback && !usingNativeHls) {
       playback.update(snapshot)
     } else if (!usingNativeHls) {

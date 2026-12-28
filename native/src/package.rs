@@ -21,7 +21,7 @@ pub(crate) const MAX_TOTAL: u64 = 4096 * MB as u64;
 pub(crate) const MAX_PACK: usize = 1024 * MB;
 pub(crate) const MAX_IMAGE: usize = 64 * MB;
 pub(crate) const MAX_MODULE: usize = 64 * MB;
-pub(crate) const MAX_MANIFEST: usize = 256 * 1024;
+pub const MAX_MANIFEST: usize = 256 * 1024;
 pub(crate) const MAX_ASSETS: usize = 256;
 pub(crate) const MAX_LAZY_ASSETS: usize = 1024;
 

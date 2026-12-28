@@ -161,12 +161,26 @@ impl RenderScale {
     }
 
     pub fn update_mode(&mut self, w: u32, h: u32, mode: ResolutionMode) -> (u32, u32) {
-        let now = Instant::now();
-        let dt_ms = self
-            .last
-            .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
+        self.update_at(Instant::now(), w, h, mode)
+    }
+
+    fn update_at(&mut self, now: Instant, w: u32, h: u32, mode: ResolutionMode) -> (u32, u32) {
+        let reset = mode != ResolutionMode::Auto
+            || self.mode != ResolutionMode::Auto
+            || w != self.width
+            || h != self.height;
+        let dt_ms = if reset {
+            None
+        } else {
+            self.last
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f64() * 1000.0)
+        };
+        let out = self.update_dt_mode(dt_ms, w, h, mode);
+        // Set `last` AFTER `update_dt_mode` (mirroring `scale.ts`): otherwise `self.pause()` on
+        // the first frame or after any step resets `self.last = None` permanently and freezes
+        // adaptive scaling at `level = 0`.
         self.last = Some(now);
-        self.update_dt_mode(dt_ms, w, h, mode)
+        out
     }
 
     #[cfg(test)]
@@ -540,5 +554,61 @@ mod tests {
         }
         assert_eq!(cur, (2560, 1440));
         assert!(flips <= 6, "60 Hz boost backoff must prevent oscillation, got {flips} changes");
+    }
+
+    #[test]
+    fn update_at_arms_clock_after_initial_frame_pauses_and_steps() {
+        use std::time::Duration;
+        let mut s = RenderScale::for_adapter(wgpu::DeviceType::DiscreteGpu);
+        let mut now = Instant::now();
+        // First frame at 3440x1440 starts at base (2968x1242) and must arm `self.last`
+        // so subsequent frames accumulate real dt rather than resetting `self.last = None` forever.
+        let base = s.update_at(now, 3440, 1440, ResolutionMode::Auto);
+        assert_eq!(base, (2968, 1242));
+        // Sustained GPU-bound load (~26 ms at base, scaling with pixel area) must step down smoothly.
+        let mut out = base;
+        let base_px = (base.0 * base.1) as f64;
+        for _ in 0..160 {
+            let dt_ms = (26.0 * ((out.0 * out.1) as f64 / base_px)).round().max(15.0) as u64;
+            now += Duration::from_millis(dt_ms);
+            out = s.update_at(now, 3440, 1440, ResolutionMode::Auto);
+        }
+        assert!(
+            out.0 < 2600 && out.1 < 1100,
+            "update_at must step down across multiple windows under GPU-bound load, stayed at {out:?}"
+        );
+        // After a long pause (>1s), clock must re-arm and continue adapting afterward.
+        now += Duration::from_secs(3);
+        let paused = s.update_at(now, 3440, 1440, ResolutionMode::Auto);
+        assert_eq!(paused, out);
+        let mut recovered = paused;
+        for _ in 0..400 {
+            now += Duration::from_millis(16);
+            recovered = s.update_at(now, 3440, 1440, ResolutionMode::Auto);
+        }
+        assert!(
+            recovered.0 > paused.0,
+            "update_at must recover resolution after pause when frames drop to 16 ms: {paused:?} -> {recovered:?}"
+        );
+        // Switching Fixed -> Auto resets cleanly to base and still adapts afterwards.
+        now += Duration::from_millis(25);
+        assert_eq!(
+            s.update_at(now, 3440, 1440, ResolutionMode::Native),
+            (3440, 1440)
+        );
+        now += Duration::from_millis(25);
+        assert_eq!(
+            s.update_at(now, 3440, 1440, ResolutionMode::Auto),
+            (2968, 1242)
+        );
+        let mut after_switch = (2968, 1242);
+        for _ in 0..80 {
+            now += Duration::from_millis(26);
+            after_switch = s.update_at(now, 3440, 1440, ResolutionMode::Auto);
+        }
+        assert!(
+            after_switch.0 < 2968,
+            "update_at must adapt after Fixed -> Auto mode switch, stayed at {after_switch:?}"
+        );
     }
 }

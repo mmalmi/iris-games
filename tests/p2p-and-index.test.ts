@@ -310,8 +310,9 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   const lanRes = budget.reserveUpload('lan-peer', 4 * 1024 * 1024)
   assert.equal(lanRes.allowed, true)
   assert.equal(lanRes.delayMs, 0)
-  // Refunding 1 MiB leaves 3 MiB net over the 2 s window = 1.5 MiB/s -> triggers highBandwidth!
-  budget.refundUpload('lan-peer', lanRes.tier, 1024 * 1024)
+  assert.equal(typeof lanRes.refund, 'function')
+  // Refunding 1 MiB via the reservation callback leaves 3 MiB net over the 2 s window = 1.5 MiB/s -> triggers highBandwidth!
+  lanRes.refund!(1024 * 1024)
   const snap = meter.snapshot(false, 'idle', nowMs)
   assert.equal(snap.lanBps, 1536 * 1024)
   assert.equal(snap.dominantClass, 'lan')

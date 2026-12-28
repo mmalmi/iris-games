@@ -1,12 +1,14 @@
 //! Native Linux and Windows launcher. SDL owns the platform window and devices.
 //! Graphics, simulation, storage and networking live in the shared player.
 mod chat;
+mod icons;
 mod input;
 mod library;
 mod menu;
 mod notices;
 mod overlay;
 mod power;
+mod presenter;
 mod privacy;
 mod sound;
 mod voice;
@@ -16,7 +18,8 @@ use input::Input;
 use iris_games::{
     app::Player,
     frame::Frame,
-    renderer::{HOST_UI_TEXTURE_BASE, Renderer},
+    renderer::{HOST_UI_TEXTURE_BASE, PreparedShaders, Renderer},
+    runtime::lighting::GameShaders,
 };
 use library::{Launch, Library};
 use menu::{Hit, Layout};
@@ -31,7 +34,11 @@ use sdl3::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -117,6 +124,8 @@ struct Game {
     mode: String,
     input: Input,
     frame: Frame,
+    step_frame: Frame,
+    step_flags: u32,
     ui: overlay::Overlay,
     observed_at: Option<Instant>,
     last_notice: Option<Instant>,
@@ -147,11 +156,19 @@ struct PendingStart {
     link: String,
     mode: String,
     started: Instant,
-    rx: Receiver<Result<StartedPlayer>>,
+    graphics: Arc<AtomicBool>,
+    rx: Receiver<Result<(StartedPlayer, PreparedShaders)>>,
 }
 
 impl PendingStart {
-    fn begin(launch: Launch, saved: PathBuf, join: iris_games::net::JoinOptions) -> Result<Self> {
+    fn begin(
+        launch: Launch,
+        saved: PathBuf,
+        join: iris_games::net::JoinOptions,
+        compile: impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static,
+    ) -> Result<Self> {
+        let graphics = Arc::new(AtomicBool::new(false));
+        let progress = Arc::downgrade(&graphics);
         let id = launch.package.id.clone();
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
@@ -168,19 +185,30 @@ impl PendingStart {
             .name("games-start".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res =
-                    Player::new_with(launch.package, &saved, &launch.mode, join).map(|player| {
-                        StartedPlayer {
-                            player,
-                            ui,
-                            id: worker_id,
-                            title: worker_title,
-                            capture,
-                            multiplayer,
-                            link: worker_link,
-                            mode: worker_mode,
-                        }
-                    });
+                let res = Player::new_with(launch.package, &saved, &launch.mode, join).and_then(
+                    |player| {
+                        // Dropping the loading screen cancels delivery and skips
+                        // expensive compilation if the player was still loading.
+                        progress
+                            .upgrade()
+                            .context("Cancelled")?
+                            .store(true, Ordering::Relaxed);
+                        let shaders = compile(player.shaders());
+                        Ok((
+                            StartedPlayer {
+                                player,
+                                ui,
+                                id: worker_id,
+                                title: worker_title,
+                                capture,
+                                multiplayer,
+                                link: worker_link,
+                                mode: worker_mode,
+                            },
+                            shaders,
+                        ))
+                    },
+                );
                 let _ = tx.send(res);
             })?;
         Ok(Self {
@@ -190,6 +218,7 @@ impl PendingStart {
             link,
             mode,
             started: Instant::now(),
+            graphics,
             rx,
         })
     }
@@ -197,7 +226,12 @@ impl PendingStart {
     fn loading_view(&self) -> library::LoadingView {
         library::LoadingView {
             title: format!("Starting {}…", self.title),
-            stage: "Preparing WebAssembly & assets".into(),
+            stage: if self.graphics.load(Ordering::Relaxed) {
+                "Preparing graphics…"
+            } else {
+                "Loading game files…"
+            }
+            .into(),
             detail: "Esc or Cancel to stop".into(),
             fraction: None,
             elapsed_secs: self.started.elapsed().as_secs_f32(),
@@ -255,10 +289,13 @@ fn open_web_url(url: &str) -> Result<()> {
 
 impl Game {
     fn wants_pointer_lock(&self) -> bool {
-        self.capture && self.frame.flags & 2 != 0
+        self.capture && self.step_flags & 2 != 0
     }
     fn wants_text_input(&self) -> bool {
-        self.frame.flags & 64 != 0
+        self.step_flags & 64 != 0
+    }
+    fn has_rendered_frame(&self) -> bool {
+        self.frame.flags & 1 != 0
     }
 
     fn from_started(
@@ -295,6 +332,8 @@ impl Game {
             mode: started.mode,
             input: Input::default(),
             frame: Frame::default(),
+            step_frame: Frame::default(),
+            step_flags: 0,
             ui: started.ui,
             observed_at: None,
             last_notice: None,
@@ -355,6 +394,13 @@ impl Game {
         Some(iris_games::address::format_share_invite(&self.link, invite))
     }
 
+    fn apply_step_frame(&mut self) {
+        self.step_flags = self.step_frame.flags;
+        if self.step_frame.flags & 1 != 0 {
+            std::mem::swap(&mut self.frame, &mut self.step_frame);
+        }
+    }
+
     fn step(
         &mut self,
         size: (u32, u32),
@@ -386,7 +432,9 @@ impl Game {
             flags |= iris_games::app::INPUT_SKIP_RENDER;
         }
         packet[12..16].copy_from_slice(&flags.to_le_bytes());
-        self.player.step_into(&packet, dt, &mut self.frame)
+        self.player.step_into(&packet, dt, &mut self.step_frame)?;
+        self.apply_step_frame();
+        Ok(())
     }
 }
 
@@ -1064,7 +1112,7 @@ fn menu_event(
             y,
             ..
         } => layout.hit(*x, *y, lib),
-        Event::DropFile { filename, .. } => return lib.import(Path::new(filename)).map(Some),
+        Event::DropFile { filename, .. } => return lib.import(Path::new(filename)),
         _ => None,
     };
     if let Some(hit) = hit {
@@ -1222,6 +1270,7 @@ fn main() -> Result<()> {
     if let Ok((bw, bh, rgba)) = iris_games::covers::decode_png_rgba(include_bytes!("brand.png")) {
         renderer.set_brand_texture(bw, bh, &rgba);
     }
+    icons::upload(&mut renderer)?;
     if smoke {
         renderer.set_vsync(false);
     }
@@ -1236,6 +1285,7 @@ fn main() -> Result<()> {
         None => sdl3::filesystem::get_pref_path("Iris", "Games")?,
     };
     renderer.set_cache_dir(root.join("cache").join("pipeline"));
+    let mut presenter = presenter::Presenter::new(renderer)?;
     let mut lib = Library::new(root.join("library"), smoke)?;
     let saves = root.join("saves");
     let had_arg = argument.is_some();
@@ -1243,11 +1293,7 @@ fn main() -> Result<()> {
         let path = Path::new(&arg);
         let uri = arg.to_str().is_some_and(|s| s.contains("://"));
         if !url && !uri && path.is_dir() {
-            let mut imported = lib.import(path)?;
-            if smoke && !smoke_mode.is_empty() {
-                imported.mode = smoke_mode.clone();
-            }
-            Some(imported)
+            lib.import(path)?
         } else {
             ensure!(!smoke, "Smoke mode accepts only a local game folder");
             lib.resolve(
@@ -1798,7 +1844,7 @@ fn main() -> Result<()> {
                             ..
                         }
                     ) {
-                        renderer.toggle_studio();
+                        presenter.renderer().toggle_studio();
                         continue;
                     }
                     if matches!(
@@ -2057,7 +2103,7 @@ fn main() -> Result<()> {
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);
-            renderer.clear_game();
+            presenter.renderer().clear_game();
             redraw = true;
         }
         redraw |= lib.settings.poll_profile_names();
@@ -2104,7 +2150,7 @@ fn main() -> Result<()> {
                 Ok(path) => {
                     folder_rx = None;
                     match lib.import(&path) {
-                        Ok(imported) => launch = Some(imported),
+                        Ok(imported) => launch = imported,
                         Err(err) => lib.notice = err.to_string(),
                     }
                     redraw = true;
@@ -2122,8 +2168,16 @@ fn main() -> Result<()> {
             redraw = true;
         }
         if lib.busy() {
+            pending_start = None;
             match lib.poll() {
-                Ok(next) => launch = next,
+                Ok(Some(mut next)) => {
+                    if smoke && !smoke_mode.is_empty() {
+                        next.mode = smoke_mode.clone();
+                    }
+                    launch = Some(next);
+                }
+                Ok(None) => {}
+                Err(err) if smoke => return Err(err),
                 Err(err) => lib.notice = err.to_string(),
             }
             redraw = true;
@@ -2132,10 +2186,11 @@ fn main() -> Result<()> {
             match pending.rx.try_recv() {
                 Ok(result) => {
                     let meta = pending_start.take().unwrap();
-                    match result.and_then(|started| {
+                    match result.and_then(|(started, shaders)| {
                         Game::from_started(started, &sdl, smoke, lib.settings.prefs.muted)
+                            .map(|game| (game, shaders))
                     }) {
-                        Ok(mut started) => {
+                        Ok((mut started, shaders)) => {
                             started.player.set_social_graph_account(
                                 lib.settings.prefs.account().map(|p| p.npub.as_str()),
                             );
@@ -2152,8 +2207,8 @@ fn main() -> Result<()> {
                                 "{}   ·   Shift+Tab   Game menu",
                                 started.title
                             ))?;
-                            renderer.clear_game();
-                            renderer.set_shaders(started.player.shaders());
+                            presenter.renderer().clear_game();
+                            presenter.renderer().install_shaders(shaders);
                             docked = false;
                             game = Some(started);
                         }
@@ -2218,7 +2273,12 @@ fn main() -> Result<()> {
                     join.game_link = Some(next.link.clone());
                 }
                 if !smoke {
-                    match PendingStart::begin(next, saved_dir, join) {
+                    match PendingStart::begin(
+                        next,
+                        saved_dir,
+                        join,
+                        presenter.renderer().shader_compiler(),
+                    ) {
                         Ok(ps) => {
                             pending_start = Some(ps);
                             redraw = true;
@@ -2245,8 +2305,8 @@ fn main() -> Result<()> {
                     lib.settings.friends.focus(None);
                     text.stop(&window);
                     window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
-                    renderer.clear_game();
-                    renderer.set_shaders(started.player.shaders());
+                    presenter.renderer().clear_game();
+                    presenter.renderer().set_shaders(started.player.shaders());
                     docked = false;
                     game = Some(started);
                 }
@@ -2348,7 +2408,7 @@ fn main() -> Result<()> {
                         text.stop(&window);
                     }
                 }
-                if focused && visible && !smoke && !active.ui.open() && active.frame.flags & 16 != 0
+                if focused && visible && !smoke && !active.ui.open() && active.step_flags & 16 != 0
                 {
                     quit_game = true;
                     return Ok(());
@@ -2358,79 +2418,114 @@ fn main() -> Result<()> {
                     && !smoke
                     && !active.ui.open()
                     && active.multiplayer
-                    && active.frame.flags & 8 != 0
+                    && active.step_flags & 8 != 0
                 {
                     mouse.set_relative_mouse_mode(&window, false);
                     active.overlay(Page::Multiplayer);
                 }
-                if active.start_audio
-                    && (!active.frame.cues.is_empty() || !active.frame.pcm.is_empty())
+                let rendered_tick = !paused && active.step_flags & 1 != 0;
+                if active.start_audio {
+                    let latest = if rendered_tick {
+                        &active.frame
+                    } else {
+                        &active.step_frame
+                    };
+                    if !latest.cues.is_empty() || !latest.pcm.is_empty() {
+                        active.start_audio = false;
+                        active.audio = sound::start(&sdl, active.player.mixer.clone())
+                            .map_err(|e| eprintln!("Audio unavailable: {e}"))
+                            .ok();
+                    }
+                }
+                if !paused
+                    && !rendered_tick
+                    && (!active.step_frame.meshes.is_empty()
+                        || !active.step_frame.textures.is_empty())
                 {
-                    active.start_audio = false;
-                    active.audio = sound::start(&sdl, active.player.mixer.clone())
-                        .map_err(|e| eprintln!("Audio unavailable: {e}"))
-                        .ok();
+                    presenter.present(&mut events, &mut active.step_frame, 0, 0, step_dpr)?;
+                    active.step_frame.recycle_uploads();
+                }
+                let has_retained_scene = active.has_rendered_frame();
+                let waiting_connect = !rendered_tick
+                    && !has_retained_scene
+                    && status.as_ref().is_some_and(|s| !s.connected);
+                waiting = waiting_connect;
+                let plan = plan_game_present(
+                    render_w > 0 && render_h > 0,
+                    rendered_tick,
+                    has_retained_scene,
+                    paused,
+                    waiting_connect,
+                    chat.opened() || active.ui.open(),
+                    redraw,
+                );
+                if plan == PresentPlan::Skip {
+                    if rendered_tick
+                        && (!active.frame.meshes.is_empty() || !active.frame.textures.is_empty())
+                    {
+                        presenter.present(&mut events, &mut active.frame, 0, 0, step_dpr)?;
+                    }
+                    active.frame.recycle_uploads();
+                    return Ok(());
                 }
                 let base = active.frame.hud.len();
                 let flags = active.frame.flags;
-                if flags & 1 == 0 && status.as_ref().is_some_and(|s| !s.connected) {
-                    waiting = true;
+                if waiting_connect {
                     active.frame.hud.extend(
                         menu::waiting(step_size, &font, &active.title, "Connecting to players…")
                             .hud,
                     );
+                }
+                if rendered_tick {
+                    active.sample_fps(start);
+                }
+                if chat.opened() {
+                    active
+                        .frame
+                        .hud
+                        .extend(chat.frame(&lib, step_size, &font).hud);
+                } else if active.ui.open()
+                    || active.ui.timeout().is_some()
+                    || (lib.settings.prefs.show_fps && active.fps > 0)
+                    || lib.settings.prefs.show_overlay_hint
+                    || iris_games::store::bandwidth::sharing_snapshot().high_bandwidth
+                    || (online
+                        && (lib.settings.prefs.hud_chat
+                            || voice.is_capturing()
+                            || (lib.settings.prefs.voice_speak
+                                && lib.settings.prefs.mic_mode != "open")
+                            || (lib.settings.prefs.show_players
+                                && status
+                                    .as_ref()
+                                    .is_some_and(|s| s.connected && s.peer_count > 0))))
+                {
+                    overlay::draw(
+                        active,
+                        &lib,
+                        step_size,
+                        &font,
+                        overlay::HudContext {
+                            status: status.as_ref(),
+                            fullscreen: window.fullscreen_state() != FullscreenType::Off,
+                            focused: focused && visible,
+                            locked: focused && visible && mouse.relative_mouse_mode(&window),
+                            voice: overlay::VoiceSnapshot {
+                                capturing: voice.is_capturing(),
+                                local_talking: voice.local_talking(),
+                                mic_level: voice.mic_level(),
+                                mic_no_signal: voice.mic_no_signal(),
+                            },
+                            voice_error: voice.error.as_deref(),
+                        },
+                    );
+                }
+                if plan == PresentPlan::HostOnly {
                     active.frame.flags |= 1;
                 }
-                if render_w > 0 && render_h > 0 {
-                    if !paused && flags & 1 != 0 {
-                        active.sample_fps(start);
-                    }
-                    if chat.opened() {
-                        active
-                            .frame
-                            .hud
-                            .extend(chat.frame(&lib, step_size, &font).hud);
-                        active.frame.flags |= 1;
-                    } else if active.ui.open()
-                        || active.ui.timeout().is_some()
-                        || (lib.settings.prefs.show_fps && active.fps > 0)
-                        || lib.settings.prefs.show_overlay_hint
-                        || iris_games::store::bandwidth::sharing_snapshot().high_bandwidth
-                        || (online
-                            && (lib.settings.prefs.hud_chat
-                                || voice.is_capturing()
-                                || (lib.settings.prefs.voice_speak
-                                    && lib.settings.prefs.mic_mode != "open")
-                                || (lib.settings.prefs.show_players
-                                    && status
-                                        .as_ref()
-                                        .is_some_and(|s| s.connected && s.peer_count > 0))))
-                    {
-                        overlay::draw(
-                            active,
-                            &lib,
-                            step_size,
-                            &font,
-                            overlay::HudContext {
-                                status: status.as_ref(),
-                                fullscreen: window.fullscreen_state() != FullscreenType::Off,
-                                focused: focused && visible,
-                                locked: focused && visible && mouse.relative_mouse_mode(&window),
-                                voice: overlay::VoiceSnapshot {
-                                    capturing: voice.is_capturing(),
-                                    local_talking: voice.local_talking(),
-                                    mic_level: voice.mic_level(),
-                                    mic_no_signal: voice.mic_no_signal(),
-                                },
-                                voice_error: voice.error.as_deref(),
-                            },
-                        );
-                        active.frame.flags |= 1;
-                    }
-                }
-                renderer.set_players(&active.ui.players);
+                presenter.renderer().set_players(&active.ui.players);
                 let render_start = Instant::now();
-                let result = renderer.render(&active.frame, render_w, render_h, step_dpr);
+                let result =
+                    presenter.present(&mut events, &mut active.frame, render_w, render_h, step_dpr);
                 render_elapsed = render_start.elapsed();
                 active.frame.hud.truncate(base);
                 active.frame.flags = flags;
@@ -2450,7 +2545,7 @@ fn main() -> Result<()> {
                 lib.settings.friends.focus(None);
                 lib.issue = None;
                 let failed = game.take();
-                renderer.clear_game();
+                presenter.renderer().clear_game();
                 mouse.set_relative_mouse_mode(&window, false);
                 text.start(&window);
                 window.set_title("Iris Games")?;
@@ -2565,7 +2660,7 @@ fn main() -> Result<()> {
                         std::thread::sleep(
                             Duration::from_micros(80_000).saturating_sub(start.elapsed()),
                         );
-                    } else if smoke || !renderer.is_vsync_blocking() {
+                    } else if smoke || !presenter.renderer().is_vsync_blocking() {
                         // In normal gameplay with blocking Fifo vsync, let hardware vblank
                         // pace frames cleanly without double-sleeping or capping >60 Hz displays.
                         // Keep deadline-tracked 60 Hz pacing for non-blocking surfaces and --smoke
@@ -2609,7 +2704,7 @@ fn main() -> Result<()> {
                         } else {
                             last_dpr
                         };
-                        if let Err(err) = active.step(
+                        match active.step(
                             step_size,
                             step_dpr,
                             false,
@@ -2617,9 +2712,31 @@ fn main() -> Result<()> {
                             None,
                             true,
                         ) {
-                            let _ = game.take();
-                            docked = false;
-                            lib.notice = format!("Game stopped. {err}");
+                            Ok(()) => {
+                                let upload_frame = if active.step_flags & 1 != 0 {
+                                    &mut active.frame
+                                } else {
+                                    &mut active.step_frame
+                                };
+                                if !upload_frame.meshes.is_empty()
+                                    || !upload_frame.textures.is_empty()
+                                {
+                                    if let Err(err) =
+                                        presenter.present(&mut events, upload_frame, 0, 0, step_dpr)
+                                    {
+                                        let _ = game.take();
+                                        docked = false;
+                                        lib.notice = format!("Game stopped. {err}");
+                                    } else {
+                                        upload_frame.recycle_uploads();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let _ = game.take();
+                                docked = false;
+                                lib.notice = format!("Game stopped. {err}");
+                            }
                         }
                         redraw = true;
                     }
@@ -2633,10 +2750,10 @@ fn main() -> Result<()> {
                     }
                     continue;
                 }
-                let frame = if chat.opened() {
+                let mut frame = if chat.opened() {
                     chat.frame(&lib, size, &font)
                 } else {
-                    cover_cache.sync(&lib, &mut renderer);
+                    cover_cache.sync(&lib, presenter.renderer());
                     let mini_sub;
                     let mini = if docked && let Some(active) = game.as_ref() {
                         let st = active.player.status();
@@ -2679,9 +2796,9 @@ fn main() -> Result<()> {
                         },
                     )
                 };
-                renderer.render(&frame, render_w, render_h, last_dpr)?;
+                presenter.present(&mut events, &mut frame, render_w, render_h, last_dpr)?;
                 redraw = false;
-                if smoke {
+                if smoke && !lib.busy() {
                     launch = lib.play(0, "")?;
                 }
             }
@@ -2699,7 +2816,7 @@ fn main() -> Result<()> {
             window.set_title("Iris Games")?;
             mouse.set_relative_mouse_mode(&window, false);
             text.start(&window);
-            renderer.clear_game();
+            presenter.renderer().clear_game();
             redraw = true;
         }
     }
@@ -2733,10 +2850,84 @@ fn render_extent(visible: bool, pixels: (u32, u32), smoke: bool) -> (u32, u32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentPlan {
+    /// Leave the previous swapchain image on screen (flush any non-render uploads only).
+    Skip,
+    /// Present `active.frame` (freshly rendered this tick, or retained while paused/resizing).
+    Scene,
+    /// Present host-only UI (multiplayer connecting screen, or Shift+Tab/chat before frame 0).
+    HostOnly,
+}
+
+fn plan_game_present(
+    render_visible: bool,
+    rendered_tick: bool,
+    has_retained_scene: bool,
+    paused: bool,
+    waiting: bool,
+    modal_open: bool,
+    redraw: bool,
+) -> PresentPlan {
+    if !render_visible {
+        return PresentPlan::Skip;
+    }
+    if rendered_tick {
+        return PresentPlan::Scene;
+    }
+    if waiting {
+        return PresentPlan::HostOnly;
+    }
+    if paused {
+        return if has_retained_scene {
+            PresentPlan::Scene
+        } else {
+            PresentPlan::HostOnly
+        };
+    }
+    if !redraw {
+        return PresentPlan::Skip;
+    }
+    if has_retained_scene {
+        PresentPlan::Scene
+    } else if modal_open {
+        PresentPlan::HostOnly
+    } else {
+        PresentPlan::Skip
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const PIN: &str = "nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+
+    #[test]
+    fn graphics_preparation_keeps_the_window_thread_free() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut lib = Library::new(temp.path().join("library"), true)?;
+        let launch = lib.play(0, "")?.context("offline game")?;
+        let window_thread = std::thread::current().id();
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let pending = PendingStart::begin(
+            launch,
+            temp.path().join("saves"),
+            Default::default(),
+            move |_| {
+                entered.send(std::thread::current().id()).unwrap();
+                wait.recv_timeout(timeout).unwrap();
+                PreparedShaders::default()
+            },
+        )?;
+        assert_ne!(started.recv_timeout(timeout)?, window_thread);
+        assert!(matches!(pending.rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(pending.loading_view().stage, "Preparing graphics…");
+        release.send(())?;
+        let _ = pending.rx.recv_timeout(timeout)??;
+        Ok(())
+    }
 
     #[test]
     fn minimized_online_sessions_keep_stepping_without_rendering() {
@@ -2756,6 +2947,144 @@ mod tests {
         assert_eq!(render_extent(true, (0, 0), false), (0, 0));
         assert_eq!(render_extent(true, (1024, 680), false), (1024, 680));
         assert_eq!(render_extent(false, (1024, 680), true), (1024, 680));
+    }
+
+    #[test]
+    fn non_render_and_yielded_ticks_never_flash_empty_black_frames() {
+        // Yielded (>50 ms) or skipped tick during gameplay: never force-present even with
+        // always-on HUD (FPS counter / Shift+Tab hint).
+        assert_eq!(
+            plan_game_present(true, false, true, false, false, false, false),
+            PresentPlan::Skip
+        );
+        // Startup frame 0 still stepping with `redraw == true` from PendingStart: keep loading
+        // screen instead of flashing black.
+        assert_eq!(
+            plan_game_present(true, false, false, false, false, false, true),
+            PresentPlan::Skip
+        );
+        // Normal rendered tick always presents the new scene.
+        assert_eq!(
+            plan_game_present(true, true, true, false, false, false, false),
+            PresentPlan::Scene
+        );
+        // Window resize/expose during a yielded tick re-presents the retained 3D scene.
+        assert_eq!(
+            plan_game_present(true, false, true, false, false, false, true),
+            PresentPlan::Scene
+        );
+        // Solo pause (Shift+Tab) re-presents the retained 3D scene, or host-only before frame 0.
+        assert_eq!(
+            plan_game_present(true, false, true, true, false, true, true),
+            PresentPlan::Scene
+        );
+        assert_eq!(
+            plan_game_present(true, false, false, true, false, true, true),
+            PresentPlan::HostOnly
+        );
+        // Online Shift+Tab/chat during a slow step skips redundant presents until UI changes,
+        // then composites over the retained scene (or host-only before frame 0).
+        assert_eq!(
+            plan_game_present(true, false, true, false, false, true, false),
+            PresentPlan::Skip
+        );
+        assert_eq!(
+            plan_game_present(true, false, true, false, false, true, true),
+            PresentPlan::Scene
+        );
+        assert_eq!(
+            plan_game_present(true, false, false, false, false, true, true),
+            PresentPlan::HostOnly
+        );
+        // Connecting to multiplayer before the game starts draws the waiting screen.
+        assert_eq!(
+            plan_game_present(true, false, false, false, true, false, false),
+            PresentPlan::HostOnly
+        );
+        // Minimized/occluded window never presents.
+        assert_eq!(
+            plan_game_present(false, true, true, false, false, false, true),
+            PresentPlan::Skip
+        );
+    }
+
+    #[test]
+    fn non_render_step_retains_last_rendered_scene_and_updates_live_flags() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut lib = Library::new(home.path().join("library"), true)?;
+        let launch = lib.play(0, "")?.context("offline game")?;
+        let ui = overlay::Overlay::new(&launch.package.manifest);
+        let mut game = Game {
+            id: launch.package.id.clone(),
+            title: "Local game".into(),
+            link: "https://games.iris.to/".into(),
+            mode: String::new(),
+            player: Player::new(launch.package, home.path(), "")?,
+            audio: None,
+            _sleep_guard: None,
+            start_audio: false,
+            capture: true,
+            multiplayer: false,
+            input: Default::default(),
+            frame: Frame::default(),
+            step_frame: Frame::default(),
+            step_flags: 0,
+            ui,
+            observed_at: None,
+            last_notice: None,
+            last_count: None,
+            last_voice_state: None,
+            last: Instant::now(),
+            elapsed: 0.,
+            fps_start: None,
+            fps_frames: 0,
+            fps: 0,
+        };
+        assert!(!game.has_rendered_frame());
+
+        // Rendered tick populates `game.frame` with the 3D scene and control flags.
+        game.step_frame.clear();
+        game.step_frame.flags = 3; // render + pointer lock
+        game.step_frame.scene[19] = 256;
+        game.step_frame.draws.push([1; 20]);
+        game.step_frame.uniforms.extend_from_slice(&[7; 64]);
+        game.apply_step_frame();
+        assert!(game.has_rendered_frame());
+        assert!(game.wants_pointer_lock());
+        assert_eq!(game.frame.draws.len(), 1);
+        assert_eq!(game.frame.scene[19], 256);
+
+        // Yielded (>50 ms) or non-render step clears `step_frame` (bit 0 = 0), but must
+        // keep the retained 3D scene intact while updating live control flags.
+        game.step_frame.clear();
+        game.step_frame.flags = 2;
+        game.apply_step_frame();
+        assert_eq!(game.step_flags, 2);
+        assert!(game.wants_pointer_lock());
+        assert!(game.has_rendered_frame());
+        assert_eq!(game.frame.draws.len(), 1);
+        assert_eq!(game.frame.scene[19], 256);
+        assert_eq!(
+            plan_game_present(
+                true,
+                game.step_flags & 1 != 0,
+                game.has_rendered_frame(),
+                false,
+                false,
+                false,
+                false
+            ),
+            PresentPlan::Skip
+        );
+
+        // Releasing pointer lock on a non-render tick propagates without wiping the scene.
+        game.step_frame.clear();
+        game.step_frame.flags = 0;
+        game.apply_step_frame();
+        assert!(!game.wants_pointer_lock());
+        assert!(game.has_rendered_frame());
+        assert_eq!(game.frame.draws.len(), 1);
+        Ok(())
     }
 
     #[test]

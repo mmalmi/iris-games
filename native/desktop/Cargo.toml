@@ -27,10 +27,10 @@ wgpu = { version = "26", default-features = false, features = ["dx12", "vulkan"]
 wgpu = { version = "26", default-features = false, features = ["vulkan", "gles"] }
 
 [target.'cfg(not(windows))'.dependencies]
-sdl3 = { version = "=0.23.0", features = ["raw-window-handle", "use-pkg-config"] }
+sdl3 = { version = "=0.24.0", features = ["raw-window-handle", "use-pkg-config"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 dbus = "0.9"
 
 [target.'cfg(windows)'.dependencies]
-sdl3 = { version = "=0.23.0", features = ["raw-window-handle", "use-vcpkg"] }
+sdl3 = { version = "=0.24.0", features = ["raw-window-handle", "use-vcpkg"] }
