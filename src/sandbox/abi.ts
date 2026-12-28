@@ -142,6 +142,14 @@ export const INPUT_PUBLIC_WORLDS = 1 << 17
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
+// 2-bit internal 3D render-resolution mode in SceneState.flags [10..12]:
+// 0 = Auto (adaptive RenderScale), 1 = Native (100%), 2 = 75%, 3 = 50%.
+export const SCENE_RES_SHIFT = 10
+export const SCENE_RES_MASK = 3 << SCENE_RES_SHIFT
+export const SCENE_RES_AUTO = 0 << SCENE_RES_SHIFT
+export const SCENE_RES_NATIVE = 1 << SCENE_RES_SHIFT
+export const SCENE_RES_75 = 2 << SCENE_RES_SHIFT
+export const SCENE_RES_50 = 3 << SCENE_RES_SHIFT
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 

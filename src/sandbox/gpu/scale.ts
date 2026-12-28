@@ -8,6 +8,24 @@ const PAUSE_DT_MS = 1000
 // Slower than this (31 fps) speed counts more than a sharp picture.
 const SEVERE_MS = 32
 
+export const RES_MODE_AUTO = 0
+export const RES_MODE_NATIVE = 1
+export const RES_MODE_75 = 2
+export const RES_MODE_50 = 3
+
+function fixedScaleForMode(mode: number): number | null {
+  switch (mode & 3) {
+    case RES_MODE_NATIVE:
+      return 1
+    case RES_MODE_75:
+      return 0.75
+    case RES_MODE_50:
+      return 0.5
+    default:
+      return null
+  }
+}
+
 export class RenderScale {
   private last = 0
   private elapsed = 0
@@ -15,8 +33,11 @@ export class RenderScale {
   private slow = 0
   private fast = 0
   private level = 0
+  private mode = RES_MODE_AUTO
   private recoverWindows = 6
+  private boostWindows = 16
   private sinceRecoverMs = 60000
+  private sinceBoostMs = 60000
   // Frame time and level before the latest run of steps down, and the frame time that fewer pixels did not shorten.
   private trialMs = 0
   private trialLevel = 0
@@ -63,9 +84,30 @@ export class RenderScale {
     this.last = this.elapsed = this.frames = this.slow = this.fast = 0
   }
 
-  updateSize(now: number, w: number, h: number) {
-    if (w !== this.width || h !== this.height) {
-      // Do not carry timing from the throttled, docked preview into full-screen play.
+  updateSize(now: number, w: number, h: number, mode = RES_MODE_AUTO) {
+    const resMode = mode & 3
+    const fixed = fixedScaleForMode(resMode)
+    if (fixed !== null) {
+      this.pause()
+      this.trialMs = this.heldMs = 0
+      this.level = 0
+      this.recoverWindows = 6
+      this.boostWindows = 16
+      this.sinceRecoverMs = 60000
+      this.sinceBoostMs = 60000
+      this.mode = resMode
+      this.width = w
+      this.height = h
+      this.scale = fixed
+      this.last = now
+      this.outW = Math.max(1, Math.round(w * fixed))
+      this.outH = Math.max(1, Math.round(h * fixed))
+      return
+    }
+    const wasFixed = this.mode !== RES_MODE_AUTO
+    if (wasFixed) this.mode = RES_MODE_AUTO
+    if (w !== this.width || h !== this.height || wasFixed) {
+      // Do not carry timing from the throttled, docked preview or a fixed mode into adaptive play.
       this.pause()
       this.trialMs = this.heldMs = 0
       this.width = w
@@ -80,23 +122,28 @@ export class RenderScale {
       this.softFloor = fit(floorRef) * ratio(this.softPixels)
       this.level = 0
       this.recoverWindows = 6
+      this.boostWindows = 16
       this.sinceRecoverMs = 60000
+      this.sinceBoostMs = 60000
     }
     const dt = now - this.last
     if (!this.last || dt > PAUSE_DT_MS) this.pause()
     else if (dt > 0) {
       this.elapsed += dt
       this.sinceRecoverMs = Math.min(60000, this.sinceRecoverMs + dt)
+      this.sinceBoostMs = Math.min(60000, this.sinceBoostMs + dt)
       this.frames++
       if (this.elapsed >= WINDOW_MS) {
         const mean = this.elapsed / this.frames
         const aboveBase = this.scale > this.base + 1e-4
         const recovering = this.scale < this.base - 1e-4
-        // Release 4K headroom above 18 ms so Retina/4K screens never sit stuck at 19-21 ms.
-        const slowLimit = aboveBase ? 18.0 : 20.0
+        // Release 4K headroom above 17.6 ms (matching game extras limit) so Retina/4K screens never sit at 56 fps.
+        const slowLimit = aboveBase ? 17.6 : 20.0
         const severe = mean > SEVERE_MS
         this.slow = mean > slowLimit ? this.slow + (severe ? 2 : 1) : 0
-        const fastLimit = recovering ? 17.4 : 16.5
+        // 60 Hz vsync reads ~16.67 ms regardless of GPU headroom, so allow locked 60 Hz (<17.1 ms)
+        // to trial-climb toward native 4K while backing off steeply if an above-base step stalls.
+        const fastLimit = recovering ? 17.4 : 17.1
         this.fast = mean < fastLimit ? this.fast + 1 : Math.max(0, this.fast - 1)
         this.frames = this.elapsed = 0
         const floor = severe ? this.floor : this.softFloor
@@ -113,8 +160,12 @@ export class RenderScale {
             this.trialMs = mean
             this.trialLevel = this.level
           }
-          if (this.sinceRecoverMs < 12000) {
-            this.recoverWindows = Math.min(60, this.recoverWindows * 3)
+          if (aboveBase) {
+            if (this.sinceBoostMs < 16000) {
+              this.boostWindows = Math.min(240, this.boostWindows * 4)
+            }
+          } else if (this.sinceRecoverMs < 12000) {
+            this.recoverWindows = Math.min(24, this.recoverWindows * 2)
           }
           // Under <16 fps slideshow crisis, drop multiple steps at once instead of crawling 8% per second.
           const stepCount = mean > 120.0 ? 9 : mean > 60.0 ? 3 : 1
@@ -123,12 +174,16 @@ export class RenderScale {
           this.level = Math.min(maxLevel, this.level + stepCount)
           this.pause()
         } else if (this.scale < this.ceiling) {
-          const need = recovering ? this.recoverWindows : 16
+          const need = recovering ? this.recoverWindows : this.boostWindows
           if (this.fast >= need) {
             this.level--
             this.trialMs = this.heldMs = 0
-            this.sinceRecoverMs = 0
-            if (this.level <= 0) this.recoverWindows = 6
+            if (recovering) {
+              this.sinceRecoverMs = 0
+              if (this.level <= 0) this.recoverWindows = 6
+            } else {
+              this.sinceBoostMs = 0
+            }
             this.pause()
           }
         }
@@ -140,8 +195,8 @@ export class RenderScale {
     this.outH = Math.max(1, Math.round(h * scale))
   }
 
-  update(now: number, w: number, h: number): [number, number] {
-    this.updateSize(now, w, h)
+  update(now: number, w: number, h: number, mode = RES_MODE_AUTO): [number, number] {
+    this.updateSize(now, w, h, mode)
     return [this.outW, this.outH]
   }
 }

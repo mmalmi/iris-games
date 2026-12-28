@@ -105,7 +105,7 @@ See [Star Catch](https://games.iris.to/examples/star-catch/game.rs) and the [ABI
 
 ## Drawing in 3D
 
-`SceneState` (128 B) holds column-major `view_proj` (0), `camera_pos` (64), `flags` (76: `1` fog, `2` sky gradient, `256` custom GPU uniforms, `512` bone palette tail), `sun_dir` (80), `fog_near`/`fog_far` (92, 96), and `0xAABBGGRR` colors `sky_top` (100), `sky_horizon` (104), `fog` (108), `sun` (112), `ambient` (116). Leave zeroed for a black background.
+`SceneState` (128 B) holds column-major `view_proj` (0), `camera_pos` (64), `flags` (76: `1` fog, `2` sky gradient, `256` custom GPU uniforms, `512` bone palette tail, bits `10..=11` internal 3D render-resolution mode for `iris.gpu.v1`: `0` Auto adaptive scaling, `1` Native 100%, `2` 75%, `3` 50%), `sun_dir` (80), `fog_near`/`fog_far` (92, 96), and `0xAABBGGRR` colors `sky_top` (100), `sky_horizon` (104), `fog` (108), `sun` (112), `ambient` (116). Leave zeroed for a black background.
 
 Upload meshes once (`MAX_MESHES = 32,768`, ≤ 1,048,576 vertices / ≤ 3,145,728 `u32` indices per mesh) and textures (`MAX_TEXTURES = 1,024`, ≤ 8192×8192 px), then emit 80-byte `DrawCall`s each frame:
 - **Vertex** (36 B, or 44 B with `MESH_SKINNED = 32`): `f32 pos[3], normal[3], uv[2]`, `u32 color` (plus `u8 joints[4], u8 weights[4]` when skinned; WebGL/standard renderers draw skinned meshes in rest pose).

@@ -13,12 +13,15 @@ import {
   MESH_SKINNED,
   SCENE_GPU,
   SCENE_GPU_PALETTE,
+  SCENE_RES_50,
+  SCENE_RES_75,
+  SCENE_RES_NATIVE,
   SKINNED_VERTEX_BYTES,
   TEX_MIPMAP,
   VERTEX_BYTES,
   readScene,
 } from '../src/sandbox/abi.ts'
-import { RenderScale } from '../src/sandbox/gpu/scale.ts'
+import { RES_MODE_50, RES_MODE_75, RES_MODE_AUTO, RES_MODE_NATIVE, RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
 import { computeStartupProgress } from '../src/sandbox/startup-progress.ts'
 
@@ -258,6 +261,45 @@ test('a slow but playable desktop keeps a sharp picture', () => {
   assert.ok(crisis < 1250, `${crisis}`)
 })
 
+test('RenderScale fixed resolution modes lock scale under load and reset cleanly on Auto', () => {
+  const scale = RenderScale.forDisplay(false)
+  let time = 1
+  for (let i = 0; i < 40; i++) {
+    assert.deepEqual(scale.update((time += 50), 5120, 2880, RES_MODE_NATIVE), [5120, 2880])
+    assert.equal(scale.currentScale, 1)
+  }
+  assert.deepEqual(scale.update((time += 50), 3840, 2160, RES_MODE_75), [2880, 1620])
+  assert.equal(scale.currentScale, 0.75)
+  assert.deepEqual(scale.update((time += 50), 3840, 2160, RES_MODE_50), [1920, 1080])
+  assert.equal(scale.currentScale, 0.5)
+  // Switching back to Auto starts cleanly at 1440p base with no stale slow-frame history.
+  assert.deepEqual(scale.update((time += 16.67), 3840, 2160, RES_MODE_AUTO), [2560, 1440])
+})
+
+test('RenderScale climbs to native 4K on locked 60 Hz and backs off cleanly when above-base stalls', () => {
+  const fast = RenderScale.forDisplay(false)
+  let time = 1
+  let out: [number, number] = fast.update(time, 3840, 2160)
+  assert.deepEqual(out, [2560, 1440])
+  for (let i = 0; i < 3200; i++) out = fast.update((time += 16.67), 3840, 2160)
+  assert.deepEqual(out, [3840, 2160])
+
+  const capped = RenderScale.forDisplay(false)
+  time = 1
+  let cur = capped.update(time, 3840, 2160)
+  let flips = 0
+  for (let i = 0; i < 180 * 60; i++) {
+    const dt = cur[0] > 2560 ? 22.0 : 16.67
+    const next = capped.update((time += dt), 3840, 2160)
+    if (next[0] !== cur[0] || next[1] !== cur[1]) {
+      flips++
+      cur = next
+    }
+  }
+  assert.deepEqual(cur, [2560, 1440])
+  assert.ok(flips <= 6, `expected <= 6 boost/drop flips over 3 min, got ${flips}`)
+})
+
 test('readScene pools and transfers shader uniforms when pool and transfer list are supplied', () => {
   const bytes = new Uint8Array(180)
   const view = new DataView(bytes.buffer, 4)
@@ -332,6 +374,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
             setVertexBuffer() {},
             setIndexBuffer() {},
             setViewport() {},
+            setScissorRect() {},
             draw() {},
             drawIndexed(count: number, instances: number, _fi: number, _bv: number, firstInstance: number) {
               if (stage === 'shadow' || stage === 'cutoutShadow' || stage === 'localShadow') {
@@ -794,6 +837,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
             setVertexBuffer() {},
             setIndexBuffer() {},
             setViewport() {},
+            setScissorRect() {},
             draw() {},
             drawIndexed() {},
             end() {},
@@ -1061,6 +1105,47 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const rLayout = (rPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
     assert.deepEqual(rLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8, 9])
     assert.ok(nextPipelines.some((p) => p.vs === 'vertex' && p.fs === 'cutoutSolidFragment'), 'cutoutSolid creates cutoutSolidFragment pipeline')
+
+    // Verify SceneState resolution flags (Auto 4K swapchain, Native 1:1 even on 5K, 75%, 50%).
+    const resMesh = {
+      op: MESH_OP_UPLOAD as typeof MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0,
+      vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
+      indices: new ArrayBuffer(3 * 4), indexCount: 3,
+    }
+    const renderRes = (flags: number, w: number, h: number, dpr: number, upload = false) => {
+      gr.render({
+        stepFlags: 1,
+        scene: { ...baseScene, flags, uniforms: new Uint8Array(DEFAULT_GPU_UNIFORMS) },
+        draws: nextDraws.slice(0), drawsCount: 1,
+        meshOps: upload ? [resMesh] : [],
+        texOps: [], hudOps: [], audioCues: [],
+      }, w, h, dpr)
+      const preview = (gr as unknown as { preview: { width: number; height: number } }).preview
+      return {
+        stats: gr.getStats(),
+        disp: [preview.width, preview.height],
+      }
+    }
+    // Auto on 4K canvas renders 3D at 1440p base while presenting on a 4K swapchain for single-pass CAS.
+    const auto4k = renderRes(SCENE_GPU, 1920, 1080, 2, true)
+    assert.equal(auto4k.stats.width, 2560)
+    assert.equal(auto4k.stats.height, 1440)
+    assert.deepEqual(auto4k.disp, [3840, 2160])
+    // Native locks 1:1 render + swapchain even on 5K (2560x1440 @ dpr=2).
+    const native5k = renderRes(SCENE_GPU | SCENE_RES_NATIVE, 2560, 1440, 2)
+    assert.equal(native5k.stats.width, 5120)
+    assert.equal(native5k.stats.height, 2880)
+    assert.equal(native5k.stats.renderScale, 1)
+    assert.deepEqual(native5k.disp, [5120, 2880])
+    // 75% and 50% lock internal scale while keeping a crisp 4K swapchain.
+    const r75 = renderRes(SCENE_GPU | SCENE_RES_75, 1920, 1080, 2)
+    assert.equal(r75.stats.width, 2880)
+    assert.equal(r75.stats.height, 1620)
+    assert.deepEqual(r75.disp, [3840, 2160])
+    const r50 = renderRes(SCENE_GPU | SCENE_RES_50, 1920, 1080, 2)
+    assert.equal(r50.stats.width, 1920)
+    assert.equal(r50.stats.height, 1080)
+    assert.deepEqual(r50.disp, [3840, 2160])
     gr.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext

@@ -8,6 +8,40 @@ const STEP: f64 = 0.92;
 const WINDOW_MS: f64 = 500.0;
 const PAUSE_DT_MS: f64 = 1000.0;
 const SEVERE_MS: f64 = 32.0;
+const SCENE_RES_SHIFT: u32 = 10;
+
+/// 2-bit internal 3D render-resolution mode packed in `SceneState.flags [10..12]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum ResolutionMode {
+    #[default]
+    Auto = 0,
+    Native = 1,
+    Pct75 = 2,
+    Pct50 = 3,
+}
+
+impl ResolutionMode {
+    #[inline]
+    pub const fn from_scene_flags(flags: u32) -> Self {
+        match (flags >> SCENE_RES_SHIFT) & 3 {
+            1 => Self::Native,
+            2 => Self::Pct75,
+            3 => Self::Pct50,
+            _ => Self::Auto,
+        }
+    }
+
+    #[inline]
+    const fn fixed_scale(self) -> Option<f64> {
+        match self {
+            Self::Auto => None,
+            Self::Native => Some(1.0),
+            Self::Pct75 => Some(0.75),
+            Self::Pct50 => Some(0.50),
+        }
+    }
+}
 
 pub(super) struct RenderScale {
     last: Option<Instant>,
@@ -16,8 +50,11 @@ pub(super) struct RenderScale {
     slow: u32,
     fast: u32,
     level: i32,
+    mode: ResolutionMode,
     recover_windows: u32,
+    boost_windows: u32,
     since_recover_ms: f64,
+    since_boost_ms: f64,
     trial_ms: f64,
     trial_level: i32,
     held_ms: f64,
@@ -88,8 +125,11 @@ impl RenderScale {
             slow: 0,
             fast: 0,
             level: 0,
+            mode: ResolutionMode::Auto,
             recover_windows: 6,
+            boost_windows: 16,
             since_recover_ms: 60_000.0,
+            since_boost_ms: 60_000.0,
             trial_ms: 0.0,
             trial_level: 0,
             held_ms: 0.0,
@@ -115,17 +155,54 @@ impl RenderScale {
         self.fast = 0;
     }
 
+    #[allow(dead_code)]
     pub fn update(&mut self, w: u32, h: u32) -> (u32, u32) {
+        self.update_mode(w, h, ResolutionMode::Auto)
+    }
+
+    pub fn update_mode(&mut self, w: u32, h: u32, mode: ResolutionMode) -> (u32, u32) {
         let now = Instant::now();
         let dt_ms = self
             .last
             .map(|prev| now.duration_since(prev).as_secs_f64() * 1000.0);
         self.last = Some(now);
-        self.update_dt(dt_ms, w, h)
+        self.update_dt_mode(dt_ms, w, h, mode)
     }
 
+    #[cfg(test)]
     fn update_dt(&mut self, dt_ms: Option<f64>, w: u32, h: u32) -> (u32, u32) {
-        if w != self.width || h != self.height {
+        self.update_dt_mode(dt_ms, w, h, ResolutionMode::Auto)
+    }
+
+    fn update_dt_mode(
+        &mut self,
+        dt_ms: Option<f64>,
+        w: u32,
+        h: u32,
+        mode: ResolutionMode,
+    ) -> (u32, u32) {
+        if let Some(fixed) = mode.fixed_scale() {
+            self.pause();
+            self.trial_ms = 0.0;
+            self.held_ms = 0.0;
+            self.level = 0;
+            self.recover_windows = 6;
+            self.boost_windows = 16;
+            self.since_recover_ms = 60_000.0;
+            self.since_boost_ms = 60_000.0;
+            self.mode = mode;
+            self.width = w;
+            self.height = h;
+            self.scale = fixed;
+            let ow = ((w as f64 * fixed).round() as u32).max(1);
+            let oh = ((h as f64 * fixed).round() as u32).max(1);
+            return (ow, oh);
+        }
+        let was_fixed = self.mode != ResolutionMode::Auto;
+        if was_fixed {
+            self.mode = ResolutionMode::Auto;
+        }
+        if w != self.width || h != self.height || was_fixed {
             self.pause();
             self.trial_ms = 0.0;
             self.held_ms = 0.0;
@@ -142,7 +219,9 @@ impl RenderScale {
             self.soft_floor = fit(floor_ref) * ratio(self.soft_pixels);
             self.level = 0;
             self.recover_windows = 6;
+            self.boost_windows = 16;
             self.since_recover_ms = 60_000.0;
+            self.since_boost_ms = 60_000.0;
         }
         match dt_ms {
             None => self.pause(),
@@ -150,19 +229,22 @@ impl RenderScale {
             Some(dt) if dt > 0.0 => {
                 self.elapsed_ms += dt;
                 self.since_recover_ms = (self.since_recover_ms + dt).min(60_000.0);
+                self.since_boost_ms = (self.since_boost_ms + dt).min(60_000.0);
                 self.frames += 1;
                 if self.elapsed_ms >= WINDOW_MS {
                     let mean = self.elapsed_ms / self.frames as f64;
                     let above_base = self.scale > self.base + 1e-4;
                     let recovering = self.scale < self.base - 1e-4;
-                    let slow_limit = if above_base { 18.0 } else { 20.0 };
+                    let slow_limit = if above_base { 17.6 } else { 20.0 };
                     let severe = mean > SEVERE_MS;
                     self.slow = if mean > slow_limit {
                         self.slow + if severe { 2 } else { 1 }
                     } else {
                         0
                     };
-                    let fast_limit = if recovering { 17.4 } else { 16.5 };
+                    // 60 Hz vsync reads ~16.67 ms regardless of GPU headroom, so allow locked 60 Hz
+                    // (<17.1 ms) to trial-climb toward native 4K while backing off steeply on stall.
+                    let fast_limit = if recovering { 17.4 } else { 17.1 };
                     self.fast = if mean < fast_limit {
                         self.fast + 1
                     } else {
@@ -189,8 +271,12 @@ impl RenderScale {
                             self.trial_ms = mean;
                             self.trial_level = self.level;
                         }
-                        if self.since_recover_ms < 12_000.0 {
-                            self.recover_windows = (self.recover_windows * 3).min(60);
+                        if above_base {
+                            if self.since_boost_ms < 16_000.0 {
+                                self.boost_windows = (self.boost_windows * 4).min(240);
+                            }
+                        } else if self.since_recover_ms < 12_000.0 {
+                            self.recover_windows = (self.recover_windows * 2).min(24);
                         }
                         let step_count = if mean > 120.0 {
                             9
@@ -209,14 +295,22 @@ impl RenderScale {
                         self.level = (self.level + step_count).min(max_level);
                         self.pause();
                     } else if self.scale < self.ceiling {
-                        let need = if recovering { self.recover_windows } else { 16 };
+                        let need = if recovering {
+                            self.recover_windows
+                        } else {
+                            self.boost_windows
+                        };
                         if self.fast >= need {
                             self.level -= 1;
                             self.trial_ms = 0.0;
                             self.held_ms = 0.0;
-                            self.since_recover_ms = 0.0;
-                            if self.level <= 0 {
-                                self.recover_windows = 6;
+                            if recovering {
+                                self.since_recover_ms = 0.0;
+                                if self.level <= 0 {
+                                    self.recover_windows = 6;
+                                }
+                            } else {
+                                self.since_boost_ms = 0.0;
                             }
                             self.pause();
                         }
@@ -366,5 +460,85 @@ mod tests {
             cur = s.update_dt(Some(10.0), 1536, 1020);
         }
         assert_eq!(cur, (1536, 1020));
+    }
+
+    #[test]
+    fn fixed_resolution_modes_override_drs_and_reset_cleanly_on_auto() {
+        assert_eq!(ResolutionMode::from_scene_flags(0), ResolutionMode::Auto);
+        assert_eq!(
+            ResolutionMode::from_scene_flags(1 << 10),
+            ResolutionMode::Native
+        );
+        assert_eq!(
+            ResolutionMode::from_scene_flags(2 << 10),
+            ResolutionMode::Pct75
+        );
+        assert_eq!(
+            ResolutionMode::from_scene_flags(3 << 10),
+            ResolutionMode::Pct50
+        );
+
+        let mut s = RenderScale::with_floors(
+            (2560 * 1440) as f64,
+            (3840 * 2160) as f64,
+            (1280 * 720) as f64,
+            (1600 * 900) as f64,
+        );
+        // Native stays 1:1 even on 5K and under sustained 50 ms load.
+        for _ in 0..40 {
+            assert_eq!(
+                s.update_dt_mode(Some(50.0), 5120, 2880, ResolutionMode::Native),
+                (5120, 2880)
+            );
+        }
+        assert_eq!(
+            s.update_dt_mode(Some(50.0), 3840, 2160, ResolutionMode::Pct75),
+            (2880, 1620)
+        );
+        assert_eq!(
+            s.update_dt_mode(Some(50.0), 3840, 2160, ResolutionMode::Pct50),
+            (1920, 1080)
+        );
+        // Switching back to Auto starts fresh at base (1440p) with no stale slow-frame state.
+        assert_eq!(
+            s.update_dt_mode(Some(16.67), 3840, 2160, ResolutionMode::Auto),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn sixty_hz_4k_climbs_to_native_and_backs_off_when_above_base_stalls() {
+        let mut fast = RenderScale::with_floors(
+            (2560 * 1440) as f64,
+            (3840 * 2160) as f64,
+            (1280 * 720) as f64,
+            (1600 * 900) as f64,
+        );
+        let mut out = fast.update_dt(None, 3840, 2160);
+        assert_eq!(out, (2560, 1440));
+        for _ in 0..3200 {
+            out = fast.update_dt(Some(16.67), 3840, 2160);
+        }
+        assert_eq!(out, (3840, 2160), "fast 60 Hz GPU must reach native 4K");
+
+        // GPU that holds 60 Hz at 1440p but slows to 22 ms above 1440p steps back and backs off.
+        let mut capped = RenderScale::with_floors(
+            (2560 * 1440) as f64,
+            (3840 * 2160) as f64,
+            (1280 * 720) as f64,
+            (1600 * 900) as f64,
+        );
+        let mut cur = capped.update_dt(None, 3840, 2160);
+        let mut flips = 0u32;
+        for _ in 0..180 * 60 {
+            let dt = if cur.0 > 2560 { 22.0 } else { 16.67 };
+            let next = capped.update_dt(Some(dt), 3840, 2160);
+            if next != cur {
+                flips += 1;
+                cur = next;
+            }
+        }
+        assert_eq!(cur, (2560, 1440));
+        assert!(flips <= 6, "60 Hz boost backoff must prevent oscillation, got {flips} changes");
     }
 }

@@ -9,10 +9,11 @@ import {
   MAX_GPU_UNIFORMS,
   MESH_ALPHA_CUTOUT,
   MESH_SKINNED,
+  SCENE_RES_SHIFT,
   SKINNED_VERTEX_BYTES,
   VERTEX_BYTES,
 } from '../abi.ts'
-import { RenderScale } from './scale.ts'
+import { RES_MODE_NATIVE, RenderScale } from './scale.ts'
 
 const hdr = 'rgba16float'
 const depthFormat = 'depth24plus'
@@ -163,6 +164,7 @@ export class Studio {
       this.lightsBuffer = this.buffer(this.lightsBytes, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, this.lightsBytes)
     }
     const mobile = matchMedia('(pointer: coarse)').matches
+    this.mobile = mobile
     this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
     this.geometryBudget = (mobile ? 256 : 512) * 1024 * 1024
     const shadowSize = mobile ? 1024 : 2048
@@ -1383,12 +1385,17 @@ export class Studio {
     slot = this.packList(overlays, u, f, slot)
     for (let k = count; k < this.lastDraws; k++) pool[k].mesh = null
 
-    this.scale.updateSize(performance.now(), w, h)
-    // Keep presentation swapchain crisp (up to 2560x1440) even when dynamic 3D scale drops,
-    // so lens CAS upscales cleanly instead of letting the browser bilinear-blur low-res frames.
-    const dispFit = Math.min(1, Math.sqrt((2560 * 1440) / Math.max(1, w * h)))
-    const dispW = Math.max(this.scale.outW, Math.round(w * dispFit))
-    const dispH = Math.max(this.scale.outH, Math.round(h * dispFit))
+    const maxDim = Math.max(1, this.device.limits?.maxTextureDimension2D || 8192)
+    const capW = Math.min(maxDim, Math.max(1, w))
+    const capH = Math.min(maxDim, Math.max(1, h))
+    const resMode = ((scene.flags || 0) >>> SCENE_RES_SHIFT) & 3
+    this.scale.updateSize(performance.now(), capW, capH, resMode)
+    // Present at crisp display resolution (native when Native mode is selected, up to 4K desktop /
+    // 1440p mobile otherwise) so lens CAS upscales in one pass without browser bilinear stretch.
+    const dispPixels = this.mobile ? 2560 * 1440 : 3840 * 2160
+    const dispFit = resMode === RES_MODE_NATIVE ? 1 : Math.min(1, Math.sqrt(dispPixels / Math.max(1, capW * capH)))
+    const dispW = Math.min(maxDim, Math.max(this.scale.outW, Math.round(capW * dispFit)))
+    const dispH = Math.min(maxDim, Math.max(this.scale.outH, Math.round(capH * dispFit)))
     this.resize(this.scale.outW, this.scale.outH, dispW, dispH)
     this.globals.set(scene.viewProj)
     if (this.shaders.temporal) {

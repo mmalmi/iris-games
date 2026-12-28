@@ -7,7 +7,7 @@ use self::{
     pipelines::{
         GBUF, HDR, StudioPipelines, Targets, color_att, depth_att, gbuf_att, mip_chain, tex2d,
     },
-    scale::RenderScale,
+    scale::{RenderScale, ResolutionMode},
 };
 use super::{DEPTH, Geometry, Image, MAX_DRAWS, MAX_ELEMENTS, MAX_TEXTURES};
 use crate::frame::Frame;
@@ -1411,7 +1411,11 @@ impl Studio {
         pack(&mut self.mist_list);
         pack(&mut self.overlay_list);
 
-        let (width, height) = self.scale.update(surface_w, surface_h);
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let cap_w = surface_w.clamp(1, max_dim);
+        let cap_h = surface_h.clamp(1, max_dim);
+        let res_mode = ResolutionMode::from_scene_flags(frame.scene[19]);
+        let (width, height) = self.scale.update_mode(cap_w, cap_h, res_mode);
         self.ensure_targets(device, &white.view, width, height);
         // Header: mat4x4f viewProj (64 B) + vec4f(camera.xyz, width) (16 B) + game uniforms.
         let mut vp = [0f32; 16];
