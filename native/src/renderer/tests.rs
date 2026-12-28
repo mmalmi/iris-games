@@ -902,6 +902,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         gi_half: true,
         lamp_cull: true,
         cutout_solid: true,
+        cutout_prepass: false,
         split_solid: false,
     }));
     assert!(

@@ -346,7 +346,8 @@ impl StudioPipelines {
                 clamp: 0.0,
             },
         };
-        let use_prepass = shaders.cutout_solid;
+        // Equal depth needs a position that is `@invariant`, so only games that ask for either pass get the prepass.
+        let use_prepass = shaders.cutout_solid && (shaders.cutout_prepass || shaders.split_solid);
         let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
         let solid_depth = || gpu::DepthStencilState {
             format: DEPTH,

@@ -1358,7 +1358,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       {
         world: 'w'.repeat(128 * 1024), lens: 'l'.repeat(20 * 1024), reflection: false, localShadow: true, field: true, cutoutShadow: true,
         skinning: true, auxTexture: false, gbuffer: true, postScene: true, lights: true,
-        lampShadow: true, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true,
+        lampShadow: true, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true, cutoutPrepass: true,
       },
       (frac, info) => {
         progress.push(frac)
@@ -1417,8 +1417,8 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     // rare skinMist and skinCutout stay lazy.
     assert.equal(
       pendingResolvers.length,
-      9,
-      'Phase 2 launches 9 surface/skinned background pipelines while keeping rare skinMist/skinCutout lazy',
+      11,
+      'Phase 2 launches 11 surface/skinned background pipelines while keeping rare skinMist/skinCutout lazy',
     )
     const bgEntries = pendingResolvers.map((p) => p.entry)
     assert.equal(

@@ -456,7 +456,9 @@ export class Studio {
     const prepassLayout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout] })
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
     const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
-    const usePrepass = this.shaders.cutoutSolid === true
+    // Equal depth needs a position that is `@invariant`, so only games that ask for either pass get the prepass.
+    const usePrepass =
+      this.shaders.cutoutSolid === true && (this.shaders.cutoutPrepass === true || this.shaders.splitSolid === true)
     const useCutoutPrepass = usePrepass && this.shaders.cutoutPrepass === true
     const solidDepthStencil = usePrepass
       ? { format: depthFormat, depthWriteEnabled: false, depthCompare: 'equal' }
