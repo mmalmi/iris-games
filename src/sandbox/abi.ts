@@ -104,6 +104,7 @@ export const DRAW_DOUBLE_SIDED = 1 << 2
 export const DRAW_OVERLAY = 1 << 3
 export const DRAW_ALPHA_CUTOUT = 1 << 4
 export const DRAW_LINES = 1 << 5
+export const DRAW_ALT_SOLID = 1 << 6
 
 export const TEX_NEAREST = 1 << 0
 export const TEX_REPEAT = 1 << 1

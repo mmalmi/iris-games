@@ -26,12 +26,15 @@ pub struct GameShaders {
     pub post_scene: bool,
     pub lights: bool,
     pub lamp_shadow: bool,
+    pub lamps: u32,
     pub uniform_bytes: usize,
     pub lights_bytes: usize,
     pub temporal: bool,
     pub gi_half: bool,
     pub lamp_cull: bool,
     pub cutout_solid: bool,
+    pub cutout_prepass: bool,
+    pub split_solid: bool,
 }
 
 #[derive(Deserialize)]
@@ -60,6 +63,8 @@ struct RawShaders {
     #[serde(default)]
     lamp_shadow: bool,
     #[serde(default)]
+    lamps: Option<serde_json::Value>,
+    #[serde(default)]
     uniform_bytes: Option<usize>,
     #[serde(default)]
     lights_bytes: Option<usize>,
@@ -71,6 +76,10 @@ struct RawShaders {
     lamp_cull: bool,
     #[serde(default)]
     cutout_solid: bool,
+    #[serde(default)]
+    cutout_prepass: bool,
+    #[serde(default)]
+    split_solid: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -186,6 +195,13 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         Some(n) if (16..=MAX_GPU_LIGHTS).contains(&n) && n.is_multiple_of(16) => n,
         Some(_) => return None,
     };
+    let lamps = raw
+        .lamps
+        .as_ref()
+        .and_then(|v| v.as_f64())
+        .and_then(|v| (v.is_finite() && v >= 1.0).then_some(v.floor() as u32))
+        .unwrap_or(1)
+        .clamp(1, 4);
     Some(GameShaders {
         world: bounded_shader(raw.world.as_deref()?)?,
         lens: bounded_shader(raw.lens.as_deref()?)?,
@@ -199,12 +215,15 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         post_scene: raw.post_scene,
         lights: raw.lights,
         lamp_shadow: raw.lamp_shadow,
+        lamps,
         uniform_bytes,
         lights_bytes,
         temporal: raw.temporal,
         gi_half: raw.gi_half,
         lamp_cull: raw.lamp_cull,
         cutout_solid: raw.cutout_solid,
+        cutout_prepass: raw.cutout_prepass && raw.cutout_solid,
+        split_solid: raw.split_solid,
     })
 }
 
@@ -255,8 +274,26 @@ mod tests {
         );
         let parsed_next = game_shaders(&next_gen).expect("valid next-gen iris.gpu.v1");
         assert!(parsed_next.gbuffer && parsed_next.post_scene && parsed_next.lights);
+        assert_eq!(parsed_next.lamps, 1);
+        assert!(!parsed_next.cutout_prepass);
+        assert!(!parsed_next.split_solid);
         assert_eq!(parsed_next.uniform_bytes, DEFAULT_GPU_UNIFORMS);
         assert_eq!(parsed_next.lights_bytes, DEFAULT_GPU_LIGHTS);
+        // cutoutPrepass requires cutoutSolid to be active.
+        let cp_only = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","cutoutPrepass":true}"#);
+        assert!(!game_shaders(&cp_only).unwrap().cutout_prepass);
+        let cp_both = pack(
+            r#"{"world":"fn f(){}","lens":"fn g(){}","cutoutSolid":true,"cutoutPrepass":true}"#,
+        );
+        assert!(game_shaders(&cp_both).unwrap().cutout_prepass);
+        for (raw_lamps, expected) in [("4", 4), ("9", 4), ("0", 1), (r#""x""#, 1), ("2.9", 2)] {
+            let p = pack(&format!(
+                r#"{{"world":"fn f(){{}}","lens":"fn g(){{}}","lampShadow":true,"lamps":{raw_lamps},"splitSolid":true}}"#
+            ));
+            let parsed_l = game_shaders(&p).expect("valid lamps/splitSolid");
+            assert_eq!(parsed_l.lamps, expected, "lamps={raw_lamps}");
+            assert!(parsed_l.split_solid);
+        }
         let wide = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","uniformBytes":65456,"lightsBytes":65536}"#);
         let parsed_wide = game_shaders(&wide).expect("64 KiB uniforms and lights");
         assert_eq!(parsed_wide.uniform_bytes, 65456);

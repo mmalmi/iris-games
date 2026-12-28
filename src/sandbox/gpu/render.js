@@ -205,7 +205,11 @@ class GameRenderer extends Original {
         this.fail(e)
       }
       if (!show || document.hidden) this.studio?.scale.pause()
-      this.setPreview(show, this.studio ? (show ? 'on' : 'off') : undefined)
+      if (!this.studio) {
+        this.setPreview(false)
+        return super.render(frame, width, height, dpr, names)
+      }
+      if (show) this.setPreview(true, 'on')
       if (frame.draws) recyclable.push(frame.draws)
       const uBuf = frame.scene.uniforms?.buffer
       if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)

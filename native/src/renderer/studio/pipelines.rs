@@ -43,9 +43,12 @@ pub(super) struct StudioPipelines {
     pub lens_layout: Option<gpu::BindGroupLayout>,
     pub depth: gpu::RenderPipeline,
     pub spot: Option<gpu::RenderPipeline>,
-    pub lamp_depth: Option<gpu::RenderPipeline>,
+    pub lamp_depth: Vec<gpu::RenderPipeline>,
     pub cutout: Option<gpu::RenderPipeline>,
+    pub prepass: Option<gpu::RenderPipeline>,
+    pub cutout_prepass: Option<gpu::RenderPipeline>,
     pub solid: gpu::RenderPipeline,
+    pub alt_solid: Option<gpu::RenderPipeline>,
     pub solid_cutout: Option<gpu::RenderPipeline>,
     pub field: Option<gpu::RenderPipeline>,
     pub mirror_solid: Option<gpu::RenderPipeline>,
@@ -54,9 +57,12 @@ pub(super) struct StudioPipelines {
     pub mist: gpu::RenderPipeline,
     pub skin_depth: Option<gpu::RenderPipeline>,
     pub skin_spot: Option<gpu::RenderPipeline>,
-    pub skin_lamp_depth: Option<gpu::RenderPipeline>,
+    pub skin_lamp_depth: Vec<gpu::RenderPipeline>,
     pub skin_cutout: Option<gpu::RenderPipeline>,
+    pub skin_prepass: Option<gpu::RenderPipeline>,
+    pub skin_cutout_prepass: Option<gpu::RenderPipeline>,
     pub skin_solid: Option<gpu::RenderPipeline>,
+    pub skin_alt_solid: Option<gpu::RenderPipeline>,
     pub skin_solid_cutout: Option<gpu::RenderPipeline>,
     pub skin_mirror: Option<gpu::RenderPipeline>,
     pub skin_mist: Option<gpu::RenderPipeline>,
@@ -304,6 +310,7 @@ impl StudioPipelines {
         };
         let shadow_layout = pipe_layout(&[&shadow_scene_layout]);
         let cutout_layout = pipe_layout(&[&shadow_scene_layout, &material_layout]);
+        let prepass_layout = pipe_layout(&[&world_scene_layout]);
         let world_layout = pipe_layout(&[&world_scene_layout, &material_layout]);
 
         const STATIC_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
@@ -338,6 +345,31 @@ impl StudioPipelines {
                 slope_scale: slope,
                 clamp: 0.0,
             },
+        };
+        let use_prepass = shaders.cutout_solid;
+        let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
+        let solid_depth = || gpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: !use_prepass,
+            depth_compare: if use_prepass {
+                gpu::CompareFunction::Equal
+            } else {
+                gpu::CompareFunction::LessEqual
+            },
+            stencil: Default::default(),
+            bias: gpu::DepthBiasState::default(),
+        };
+        let cutout_depth = || {
+            if use_cutout_prepass {
+                solid_depth()
+            } else {
+                depth_state(true, 0, 0.0)
+            }
+        };
+        let solid_entry = if shaders.split_solid {
+            "solidFragment"
+        } else {
+            "fragment"
         };
         let hdr_target_only = [Some(gpu::ColorTargetState {
             format: HDR,
@@ -538,17 +570,17 @@ impl StudioPipelines {
                 })
             };
 
-        // Probe `solid` first: populates the Vulkan PipelineCache for `fragment` before
-        // `skinSolid` runs, and fails fast (~3 s instead of ~25 s) on mobile drivers
-        // (e.g. PowerVR) that reject monolithic world shaders with VK_ERROR_UNKNOWN.
+        // Probe `solid` first: populates the Vulkan PipelineCache before remaining pipelines
+        // run, and fails fast (~3 s instead of ~25 s) on mobile drivers (e.g. PowerVR)
+        // that reject monolithic world shaders with VK_ERROR_UNKNOWN.
         let solid = make_world(
             "solid",
             &world_layout,
             "vertex",
             &STATIC_VBUF,
-            Some("fragment"),
+            Some(solid_entry),
             solid_targets,
-            depth_state(true, 0, 0.0),
+            solid_depth(),
         );
         if device_lost.load(Ordering::Acquire) {
             return None;
@@ -556,10 +588,49 @@ impl StudioPipelines {
 
         // Compile remaining Studio pipelines in parallel (longest fragment shaders first) across
         // CPU cores so cold Vulkan/Metal/DX12 shader compilation doesn't stall on one core.
-        const N_SLOTS: usize = 25;
+        const LAMP_ENTRIES: [&str; 4] = ["lampShadow", "lampShadow1", "lampShadow2", "lampShadow3"];
+        const SKIN_LAMP_ENTRIES: [&str; 4] = [
+            "skinLampShadow",
+            "skinLampShadow1",
+            "skinLampShadow2",
+            "skinLampShadow3",
+        ];
+        const N_SLOTS: usize = 37;
         type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
         // Heavy world fragment shaders first (LPT scheduling).
+        if shaders.split_solid {
+            jobs.push((
+                33,
+                Box::new(|| {
+                    make_world(
+                        "altSolid",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("altSolidFragment"),
+                        solid_targets,
+                        solid_depth(),
+                    )
+                }),
+            ));
+            if skin_layouts.is_some() {
+                jobs.push((
+                    34,
+                    Box::new(|| {
+                        make_world(
+                            "skinAltSolid",
+                            &world_layout,
+                            "skinVertex",
+                            &SKIN_VBUF,
+                            Some("altSolidFragment"),
+                            solid_targets,
+                            solid_depth(),
+                        )
+                    }),
+                ));
+            }
+        }
         if skin_layouts.is_some() {
             jobs.push((
                 15,
@@ -569,12 +640,76 @@ impl StudioPipelines {
                         &world_layout,
                         "skinVertex",
                         &SKIN_VBUF,
-                        Some("fragment"),
+                        Some(solid_entry),
                         solid_targets,
+                        solid_depth(),
+                    )
+                }),
+            ));
+        }
+        if use_prepass {
+            jobs.push((
+                31,
+                Box::new(|| {
+                    make_world(
+                        "prepass",
+                        &prepass_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        None,
+                        &[],
                         depth_state(true, 0, 0.0),
                     )
                 }),
             ));
+            if skin_layouts.is_some() {
+                jobs.push((
+                    32,
+                    Box::new(|| {
+                        make_world(
+                            "skinPrepass",
+                            &prepass_layout,
+                            "skinVertex",
+                            &SKIN_VBUF,
+                            None,
+                            &[],
+                            depth_state(true, 0, 0.0),
+                        )
+                    }),
+                ));
+            }
+        }
+        if use_cutout_prepass {
+            jobs.push((
+                35,
+                Box::new(|| {
+                    make_world(
+                        "cutoutPrepass",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("cutoutPrepassFragment"),
+                        &[],
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+            if skin_layouts.is_some() {
+                jobs.push((
+                    36,
+                    Box::new(|| {
+                        make_world(
+                            "skinCutoutPrepass",
+                            &world_layout,
+                            "skinVertex",
+                            &SKIN_VBUF,
+                            Some("cutoutPrepassFragment"),
+                            &[],
+                            depth_state(true, 0, 0.0),
+                        )
+                    }),
+                ));
+            }
         }
         if shaders.cutout_solid {
             jobs.push((
@@ -587,7 +722,7 @@ impl StudioPipelines {
                         &STATIC_VBUF,
                         Some("cutoutSolidFragment"),
                         solid_targets,
-                        depth_state(true, 0, 0.0),
+                        cutout_depth(),
                     )
                 }),
             ));
@@ -602,7 +737,7 @@ impl StudioPipelines {
                             &SKIN_VBUF,
                             Some("cutoutSolidFragment"),
                             solid_targets,
-                            depth_state(true, 0, 0.0),
+                            cutout_depth(),
                         )
                     }),
                 ));
@@ -758,14 +893,22 @@ impl StudioPipelines {
                 }),
             ));
         }
-        if shaders.lamp_shadow {
+        let lamp_count = if shaders.lamp_shadow {
+            shaders.lamps.clamp(1, 4) as usize
+        } else {
+            0
+        };
+        let shadow_layout_ref = &shadow_layout;
+        for k in 0..lamp_count {
+            let entry = LAMP_ENTRIES[k];
+            let slot = if k == 0 { 2 } else { 24 + k };
             jobs.push((
-                2,
-                Box::new(|| {
+                slot,
+                Box::new(move || {
                     make_world(
-                        "lampShadow",
-                        &shadow_layout,
-                        "lampShadow",
+                        entry,
+                        shadow_layout_ref,
+                        entry,
                         &STATIC_VBUF,
                         None,
                         &[],
@@ -821,14 +964,16 @@ impl StudioPipelines {
                     }),
                 ));
             }
-            if shaders.lamp_shadow {
+            for k in 0..lamp_count {
+                let entry = SKIN_LAMP_ENTRIES[k];
+                let slot = if k == 0 { 13 } else { 27 + k };
                 jobs.push((
-                    13,
+                    slot,
                     Box::new(move || {
                         make_world(
-                            "skinLampShadow",
+                            entry,
                             skin_shadow_layout,
-                            "skinLampShadow",
+                            entry,
                             &SKIN_VBUF,
                             None,
                             &[],
@@ -896,6 +1041,19 @@ impl StudioPipelines {
         let mut slots = results.into_inner().unwrap();
         let mut take = |idx: usize| slots[idx].take();
 
+        let mut lamp_depth = Vec::with_capacity(lamp_count);
+        for k in 0..lamp_count {
+            let slot = if k == 0 { 2 } else { 24 + k };
+            lamp_depth.push(take(slot)?);
+        }
+        let mut skin_lamp_depth = Vec::new();
+        if skin_layouts.is_some() {
+            skin_lamp_depth.reserve(lamp_count);
+            for k in 0..lamp_count {
+                let slot = if k == 0 { 13 } else { 27 + k };
+                skin_lamp_depth.push(take(slot)?);
+            }
+        }
         Some(Self {
             material_layout,
             shadow_scene_layout,
@@ -906,9 +1064,12 @@ impl StudioPipelines {
             lens_layout,
             depth: take(0)?,
             spot: take(1),
-            lamp_depth: take(2),
+            lamp_depth,
             cutout: take(3),
+            prepass: take(31),
+            cutout_prepass: take(35),
             solid,
+            alt_solid: take(33),
             solid_cutout: take(5),
             field: take(6),
             mirror_solid: take(7),
@@ -917,9 +1078,12 @@ impl StudioPipelines {
             mist: take(10)?,
             skin_depth: take(11),
             skin_spot: take(12),
-            skin_lamp_depth: take(13),
+            skin_lamp_depth,
             skin_cutout: take(14),
+            skin_prepass: take(32),
+            skin_cutout_prepass: take(36),
             skin_solid: take(15),
+            skin_alt_solid: take(34),
             skin_solid_cutout: take(16),
             skin_mirror: take(17),
             skin_mist: take(18),

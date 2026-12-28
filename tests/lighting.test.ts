@@ -4,6 +4,8 @@ import { gameShaders } from '../src/sandbox/lighting.ts'
 import {
   DEFAULT_GPU_LIGHTS,
   DEFAULT_GPU_UNIFORMS,
+  DRAW_ALPHA_CUTOUT,
+  DRAW_ALT_SOLID,
   DRAW_BYTES,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
@@ -67,6 +69,11 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   for (const badL of [0, 8, 24, 65552, -16, 1024.5, '1024', true, null])
     assert.equal(gameShaders(pack(body, body, { lightsBytes: badL })), undefined, String(badL))
   assert.equal(fullGen.temporal, true)
+  assert.equal(fullGen.cutoutPrepass, false)
+  assert.equal(gameShaders(pack(body, body, { cutoutPrepass: true }))!.cutoutPrepass, false)
+  assert.equal(gameShaders(pack(body, body, { cutoutSolid: true, cutoutPrepass: true }))!.cutoutPrepass, true)
+  assert.equal(fullGen.splitSolid, false)
+  assert.equal(gameShaders(pack(body, body, { splitSolid: true }))!.splitSolid, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -758,6 +765,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       fs?: string
       layout: unknown
       targets?: Array<{ format: string; blend?: unknown }>
+      depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string }
     }> = []
     const bindGroupLayouts: Array<{ entries: Array<{ binding: number; visibility: number; buffer?: unknown; texture?: unknown; sampler?: unknown }> }> = []
     const bindGroups: Array<{ layout: unknown; entries: Array<{ binding: number; resource: unknown }> }> = []
@@ -786,12 +794,14 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
         layout: unknown
         vertex: { entryPoint: string }
         fragment?: { entryPoint: string; targets: Array<{ format: string; blend?: unknown }> }
+        depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string }
       }) => {
         nextPipelines.push({
           vs: desc.vertex.entryPoint,
           fs: desc.fragment?.entryPoint,
           layout: desc.layout,
           targets: desc.fragment?.targets,
+          depthStencil: desc.depthStencil,
         })
         return {
           getBindGroupLayout: () => ({ autoFor: desc.fragment?.entryPoint ?? desc.vertex.entryPoint }),
@@ -1087,12 +1097,17 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.ok(!nextPipelines.some((p) => p.vs === 'lampShadow1'), 'one lamp needs one pipeline')
     tr.dispose()
 
-    // Verify giHalf + lampCull + cutoutSolid: creates half-res `gi` + `cutoutSolidFragment` pipelines.
+    // Verify giHalf + lampCull + cutoutSolid + splitSolid: creates half-res `gi`, `cutoutSolidFragment`,
+    // depth prepass, and `solidFragment` + `altSolidFragment` pipelines, routes DRAW_ALT_SOLID draws,
+    // and signals `-1` in `temporal.info.z` until history has been written at least once.
     nextPipelines.length = 0
+    createdBuffers.length = 0
+    bufferWrites.length = 0
+    renderPasses.length = 0
     const ClsGiHalf = gameRenderer({
       world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
       skinning: false, auxTexture: false, gbuffer: true, postScene: true, lights: true,
-      lampShadow: true, lamps: 4, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true,
+      lampShadow: true, lamps: 4, temporal: true, giHalf: true, lampCull: true, cutoutSolid: true, cutoutPrepass: true, splitSolid: true,
     })
     const gr = new ClsGiHalf(fakeGlCanvas, fakeHudCanvas)
     await gr.ready
@@ -1104,35 +1119,81 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const rPipe = nextPipelines.find((p) => p.vs === 'screen' && p.fs === 'resolve')!
     const rLayout = (rPipe.layout as { bindGroupLayouts: Array<{ entries: Array<{ binding: number }> }> }).bindGroupLayouts[0]
     assert.deepEqual(rLayout.entries.map((e) => e.binding), [0, 1, 3, 4, 5, 6, 7, 8, 9])
-    assert.ok(nextPipelines.some((p) => p.vs === 'vertex' && p.fs === 'cutoutSolidFragment'), 'cutoutSolid creates cutoutSolidFragment pipeline')
+    const cutPrePipe = nextPipelines.find((p) => p.vs === 'vertex' && p.fs === 'cutoutPrepassFragment')!
+    const cutSolidPipe = nextPipelines.find((p) => p.vs === 'vertex' && p.fs === 'cutoutSolidFragment')!
+    const solidPipe = nextPipelines.find((p) => p.vs === 'vertex' && p.fs === 'solidFragment')!
+    const altSolidPipe = nextPipelines.find((p) => p.vs === 'vertex' && p.fs === 'altSolidFragment')!
+    assert.ok(cutPrePipe, 'cutoutPrepass creates cutoutPrepassFragment pipeline')
+    assert.deepEqual(cutPrePipe.targets, [], 'cutoutPrepassFragment writes depth only (no color targets)')
+    assert.equal(cutPrePipe.depthStencil?.depthWriteEnabled, true)
+    assert.equal(cutPrePipe.depthStencil?.depthCompare, 'less-equal')
+    assert.ok(cutSolidPipe, 'cutoutSolid creates cutoutSolidFragment pipeline')
+    assert.equal(cutSolidPipe.depthStencil?.depthWriteEnabled, false, 'cutoutPrepass disables depth write in cutoutSolidFragment')
+    assert.equal(cutSolidPipe.depthStencil?.depthCompare, 'equal', 'cutoutPrepass shades cutoutSolidFragment at equal depth')
+    assert.ok(nextPipelines.some((p) => p.vs === 'vertex' && !p.fs), 'cutoutSolid creates opaque depth prepass pipeline')
+    assert.ok(solidPipe, 'splitSolid creates solidFragment pipeline')
+    assert.equal(solidPipe.depthStencil?.depthCompare, 'equal')
+    assert.equal(solidPipe.depthStencil?.depthWriteEnabled, false)
+    assert.ok(altSolidPipe, 'splitSolid creates altSolidFragment pipeline')
+    assert.equal(altSolidPipe.depthStencil?.depthCompare, 'equal')
+    assert.equal(altSolidPipe.depthStencil?.depthWriteEnabled, false)
+    const temporalBuf = createdBuffers.find((b) => b.size === 208)!
+    assert.ok(temporalBuf, 'temporal creates 208 B temporal uniform buffer')
 
-    // Verify SceneState resolution flags (Auto 4K swapchain, Native 1:1 even on 5K, 75%, 50%).
+    // Verify SceneState resolution flags (Auto 4K swapchain, Native 1:1 even on 5K, 75%, 50%)
+    // plus DRAW_ALT_SOLID routing and temporal.info.z (-1 fresh, 1 valid, 0 camera jump).
     const resMesh = {
       op: MESH_OP_UPLOAD as typeof MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0,
       vertices: new ArrayBuffer(3 * VERTEX_BYTES), vertexCount: 3,
       indices: new ArrayBuffer(3 * 4), indexCount: 3,
     }
-    const renderRes = (flags: number, w: number, h: number, dpr: number, upload = false) => {
+    const splitDraws = new ArrayBuffer(3 * DRAW_BYTES)
+    const su = new Uint32Array(splitDraws)
+    su[0] = 1; su[1] = 0; su[2] = 0xffffffff; su[3] = 0
+    su[20] = 1; su[21] = DRAW_ALT_SOLID; su[22] = 0xffffffff; su[23] = 0
+    su[40] = 1; su[41] = DRAW_ALPHA_CUTOUT; su[42] = 0xffffffff; su[43] = 0
+    const renderRes = (flags: number, w: number, h: number, dpr: number, upload = false, camX = 0) => {
+      renderPasses.length = 0
+      bufferWrites.length = 0
       gr.render({
         stepFlags: 1,
-        scene: { ...baseScene, flags, uniforms: new Uint8Array(DEFAULT_GPU_UNIFORMS) },
-        draws: nextDraws.slice(0), drawsCount: 1,
+        scene: { ...baseScene, cameraPos: [camX, 0, 0], flags, uniforms: new Uint8Array(DEFAULT_GPU_UNIFORMS) },
+        draws: splitDraws.slice(0), drawsCount: 3,
         meshOps: upload ? [resMesh] : [],
         texOps: [], hudOps: [], audioCues: [],
       }, w, h, dpr)
       const preview = (gr as unknown as { preview: { width: number; height: number } }).preview
+      const tWrite = bufferWrites.find((bw) => bw.bufId === temporalBuf.id)!
+      const histFlag = new DataView(tWrite.bytes.buffer, tWrite.bytes.byteOffset, tWrite.bytes.byteLength).getFloat32(50 * 4, true)
       return {
         stats: gr.getStats(),
         disp: [preview.width, preview.height],
+        histFlag,
+        passes: renderPasses.slice(),
       }
     }
     // Auto on 4K canvas renders 3D at 1440p base while presenting on a 4K swapchain for single-pass CAS.
-    const auto4k = renderRes(SCENE_GPU, 1920, 1080, 2, true)
+    const auto4k = renderRes(SCENE_GPU, 1920, 1080, 2, true, 0)
     assert.equal(auto4k.stats.width, 2560)
     assert.equal(auto4k.stats.height, 1440)
     assert.deepEqual(auto4k.disp, [3840, 2160])
-    // Native locks 1:1 render + swapchain even on 5K (2560x1440 @ dpr=2).
-    const native5k = renderRes(SCENE_GPU | SCENE_RES_NATIVE, 2560, 1440, 2)
+    assert.equal(auto4k.histFlag, -1, 'fresh target signals -1 so shaders never sample uninitialized history')
+    const zPrePass = auto4k.passes.find((p) => p.colorAttachments.length === 0 && p.pipelines.includes('vertex'))!
+    assert.ok(zPrePass, 'depth prepass runs before color pass')
+    assert.ok(zPrePass.pipelines.includes('cutoutPrepassFragment'), 'depth prepass includes cutoutPrepassFragment for cutout draws')
+    const splitWorldPass = auto4k.passes.find((p) => p.colorAttachments.length === 2)!
+    assert.ok(splitWorldPass.pipelines.includes('cutoutSolidFragment'), 'cutout draw runs cutoutSolidFragment')
+    assert.ok(splitWorldPass.pipelines.includes('solidFragment'), 'regular solid draw runs solidFragment')
+    assert.ok(splitWorldPass.pipelines.includes('altSolidFragment'), 'DRAW_ALT_SOLID draw runs altSolidFragment')
+    // Second frame at same resolution with small camera motion -> history valid (1).
+    const steady = renderRes(SCENE_GPU, 1920, 1080, 2, false, 1)
+    assert.equal(steady.histFlag, 1, 'steady frame marks history valid (1)')
+    // Large camera teleport (>10 m) at same resolution -> history exists but invalidated (0).
+    const jumped = renderRes(SCENE_GPU, 1920, 1080, 2, false, 50)
+    assert.equal(jumped.histFlag, 0, 'camera jump marks history invalid (0) while keeping valid history buffer')
+    // Native locks 1:1 render + swapchain even on 5K (2560x1440 @ dpr=2) and resets histFlag to -1 on resize.
+    const native5k = renderRes(SCENE_GPU | SCENE_RES_NATIVE, 2560, 1440, 2, false, 50)
+    assert.equal(native5k.histFlag, -1, 'resize recreates history targets and signals -1')
     assert.equal(native5k.stats.width, 5120)
     assert.equal(native5k.stats.height, 2880)
     assert.equal(native5k.stats.renderScale, 1)
@@ -1309,8 +1370,8 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     for (let i = 0; i < 6; i++) await Promise.resolve()
     assert.equal(
       pendingResolvers.length,
-      12,
-      'Phase 1 launches only the 12 core frame-1 pipelines concurrently before any resolves',
+      14,
+      'Phase 1 launches only the 14 core frame-1 pipelines (including Z-prepass) concurrently before any resolves',
     )
     // Resolve every core pipeline EXCEPT the heavy main world `fragment` pipeline first:
     // GPU progress must not prematurely surge past 65% before `fragment` compiles.
@@ -1323,7 +1384,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     for (let i = 0; i < 6; i++) await Promise.resolve()
     const beforeSolid = progress[progress.length - 1]
     const beforeInfo = infos[infos.length - 1]
-    assert.deepEqual(beforeInfo, { doneCount: 11, totalCount: 12 })
+    assert.deepEqual(beforeInfo, { doneCount: 13, totalCount: 14 })
     assert.ok(
       beforeSolid < 0.6,
       `large world shader must reserve substantial weight for main fragment pipeline (got ${beforeSolid})`,
@@ -1339,16 +1400,16 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       assets: 1,
       boot: 1,
     })
-    assert.equal(startupBeforeSolid.label, 'Preparing graphics (11/12)…')
+    assert.equal(startupBeforeSolid.label, 'Preparing graphics (13/14)…')
     assert.ok(
       startupBeforeSolid.percent < 68,
       `startup must not stall near 75% while main world shader still compiles (got ${startupBeforeSolid.percent}%)`,
     )
     solidItem.resolve({ getBindGroupLayout: () => ({}), entry: solidItem.entry })
     await renderer.ready
-    assert.ok(progress.length >= 13, 'progress ticks at device ready, build start, and per core pipeline')
+    assert.ok(progress.length >= 15, 'progress ticks at device ready, build start, and per core pipeline')
     assert.equal(progress[progress.length - 1], 1)
-    assert.deepEqual(infos[infos.length - 1], { doneCount: 12, totalCount: 12 })
+    assert.deepEqual(infos[infos.length - 1], { doneCount: 14, totalCount: 14 })
     for (let i = 1; i < progress.length; i++) {
       assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
     }
@@ -1394,7 +1455,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       ),
       true,
     )
-    assert.equal(solidBeforeWarmup.lastDrawCalls, 1, 'opaque DRAW_ALPHA_CUTOUT draw falls back to solid while cutout warms up')
+    assert.equal(solidBeforeWarmup.lastDrawCalls, 2, 'opaque DRAW_ALPHA_CUTOUT draw falls back to prepass + solid while cutout warms up')
 
     for (const item of pendingResolvers.splice(0)) {
       item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })

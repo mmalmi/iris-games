@@ -24,6 +24,7 @@ const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_FIELDS: usize = 32;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
+const DRAW_ALT_SOLID: u32 = 1 << 6;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const INV255: f32 = 1.0 / 255.0;
@@ -393,6 +394,8 @@ pub(super) struct Studio {
     lamp_shadow_view: gpu::TextureView,
     _spot_lamp: gpu::Texture,
     spot_lamp_view: gpu::TextureView,
+    spot_lamp_size: u32,
+    lamps: usize,
     pipes: StudioPipelines,
     depth_group: gpu::BindGroup,
     skin_depth_group: Option<gpu::BindGroup>,
@@ -413,6 +416,7 @@ pub(super) struct Studio {
     hist_valid: bool,
     frame_num: u32,
     world_list: Vec<Item>,
+    alt_world_list: Vec<Item>,
     world_cutout_list: Vec<Item>,
     field_list: Vec<Item>,
     sky_list: Vec<Item>,
@@ -589,7 +593,18 @@ impl Studio {
         };
         let lamp_shadow = tex2d(device, local_size, local_size, DEPTH, 1);
         let lamp_shadow_view = lamp_shadow.create_view(&Default::default());
-        let spot_lamp_size = if shaders.lamp_shadow { 512 } else { 1 };
+        let lamps = if shaders.lamp_shadow {
+            shaders.lamps.clamp(1, 4) as usize
+        } else {
+            0
+        };
+        let spot_lamp_size = if lamps > 1 {
+            if low_power_gpu { 1024 } else { 2048 }
+        } else if lamps == 1 {
+            512
+        } else {
+            1
+        };
         let spot_lamp = tex2d(device, spot_lamp_size, spot_lamp_size, DEPTH, 1);
         let spot_lamp_view = spot_lamp.create_view(&Default::default());
 
@@ -662,6 +677,8 @@ impl Studio {
             lamp_shadow_view,
             _spot_lamp: spot_lamp,
             spot_lamp_view,
+            spot_lamp_size,
+            lamps,
             pipes,
             depth_group,
             skin_depth_group,
@@ -682,6 +699,7 @@ impl Studio {
             hist_valid: false,
             frame_num: 0,
             world_list: Vec::new(),
+            alt_world_list: Vec::new(),
             world_cutout_list: Vec::new(),
             field_list: Vec::new(),
             sky_list: Vec::new(),
@@ -1186,6 +1204,7 @@ impl Studio {
         self.ensure_draw_capacity(device, &white.view, frame.draws.len());
 
         self.world_list.clear();
+        self.alt_world_list.clear();
         self.world_cutout_list.clear();
         self.field_list.clear();
         self.sky_list.clear();
@@ -1200,6 +1219,7 @@ impl Studio {
 
         let mut elements = 0u64;
         let mut world_unsorted = false;
+        let mut alt_world_unsorted = false;
         let mut world_cutout_unsorted = false;
         let mut mirror_unsorted = false;
         for (src, d) in frame.draws.iter().enumerate() {
@@ -1312,6 +1332,15 @@ impl Studio {
                     world_cutout_unsorted = true;
                 }
                 self.world_cutout_list.push(item);
+            } else if self.pipes.alt_solid.is_some() && flags & DRAW_ALT_SOLID != 0 {
+                if self
+                    .alt_world_list
+                    .last()
+                    .is_some_and(|prev| prev.key > key)
+                {
+                    alt_world_unsorted = true;
+                }
+                self.alt_world_list.push(item);
             } else {
                 if self.world_list.last().is_some_and(|prev| prev.key > key) {
                     world_unsorted = true;
@@ -1321,6 +1350,9 @@ impl Studio {
         }
         if world_unsorted {
             self.world_list.sort_by_key(|it| it.key);
+        }
+        if alt_world_unsorted {
+            self.alt_world_list.sort_by_key(|it| it.key);
         }
         if world_cutout_unsorted {
             self.world_cutout_list.sort_by_key(|it| it.key);
@@ -1333,6 +1365,7 @@ impl Studio {
         let mut prev_pair = (u32::MAX, u32::MAX);
         for list in [
             &self.world_list,
+            &self.alt_world_list,
             &self.world_cutout_list,
             &self.mirror_list,
             &self.field_list,
@@ -1403,6 +1436,7 @@ impl Studio {
             }
         };
         pack(&mut self.world_list);
+        pack(&mut self.alt_world_list);
         pack(&mut self.world_cutout_list);
         pack(&mut self.mirror_list);
         pack(&mut self.field_list);
@@ -1441,14 +1475,21 @@ impl Studio {
             let dx = eye[0] - self.prev_eye[0];
             let dy = eye[1] - self.prev_eye[1];
             let dz = eye[2] - self.prev_eye[2];
-            let valid = self.hist_valid && (dx * dx + dy * dy + dz * dz) < 100.0;
+            let hist_ready = self.hist_valid;
+            let valid = hist_ready && (dx * dx + dy * dy + dz * dz) < 100.0;
             let mut tdata = [0f32; 52];
             tdata[..16].copy_from_slice(&vp);
             tdata[16..32].copy_from_slice(if valid { &self.prev_vp } else { &vp });
             tdata[32..48].copy_from_slice(&invert_mat4(&vp));
             tdata[48] = jx;
             tdata[49] = jy;
-            tdata[50] = if valid { 1.0 } else { 0.0 };
+            tdata[50] = if valid {
+                1.0
+            } else if hist_ready {
+                0.0
+            } else {
+                -1.0
+            };
             tdata[51] = (self.frame_num & 1023) as f32;
             queue.write_buffer(tbuf, 0, bytemuck::cast_slice(&tdata));
             self.prev_vp = vp;
@@ -1591,7 +1632,7 @@ impl Studio {
             );
             self.spot_clear = self.spot_list.is_empty();
         }
-        if let Some(lamp) = &self.pipes.lamp_depth {
+        if !self.pipes.lamp_depth.is_empty() {
             let lamp_items = if self.shaders.lamp_cull {
                 &self.lamp_list
             } else {
@@ -1607,16 +1648,25 @@ impl Studio {
                     )),
                     ..Default::default()
                 });
-                ctx.batch(
-                    &mut pass,
-                    lamp,
-                    &self.depth_group,
-                    self.pipes.skin_lamp_depth.as_ref(),
-                    self.skin_depth_group.as_ref(),
-                    lamp_items,
-                    false,
-                    false,
-                );
+                let quad = self.spot_lamp_size / 2;
+                for k in 0..self.lamps {
+                    if self.lamps > 1 {
+                        let x = (k as u32 & 1) * quad;
+                        let y = (k as u32 >> 1) * quad;
+                        pass.set_viewport(x as f32, y as f32, quad as f32, quad as f32, 0.0, 1.0);
+                        pass.set_scissor_rect(x, y, quad, quad);
+                    }
+                    ctx.batch(
+                        &mut pass,
+                        &self.pipes.lamp_depth[k],
+                        &self.depth_group,
+                        self.pipes.skin_lamp_depth.get(k),
+                        self.skin_depth_group.as_ref(),
+                        lamp_items,
+                        false,
+                        false,
+                    );
+                }
                 self.lamp_clear = lamp_items.is_empty();
             }
         }
@@ -1665,6 +1715,78 @@ impl Studio {
                 self.mirror_clear = !has_mirror;
             }
         }
+        fn load_depth_with(
+            view: &gpu::TextureView,
+            store: gpu::StoreOp,
+        ) -> gpu::RenderPassDepthStencilAttachment<'_> {
+            gpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(gpu::Operations {
+                    load: gpu::LoadOp::Load,
+                    store,
+                }),
+                stencil_ops: None,
+            }
+        }
+        let has_prepass = self.pipes.prepass.is_some();
+        if let Some(prepass) = &self.pipes.prepass {
+            let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
+                label: Some("Studio z-prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(depth_att(&targets.z, gpu::StoreOp::Store)),
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
+            ctx.batch(
+                &mut pass,
+                prepass,
+                &targets.world,
+                self.pipes.skin_prepass.as_ref(),
+                Some(&targets.world),
+                &self.world_list,
+                false,
+                false,
+            );
+            if !self.alt_world_list.is_empty() {
+                ctx.batch(
+                    &mut pass,
+                    prepass,
+                    &targets.world,
+                    self.pipes.skin_prepass.as_ref(),
+                    Some(&targets.world),
+                    &self.alt_world_list,
+                    false,
+                    false,
+                );
+            }
+            if let Some(cutout_prepass) = &self.pipes.cutout_prepass
+                && !self.world_cutout_list.is_empty()
+            {
+                ctx.batch(
+                    &mut pass,
+                    cutout_prepass,
+                    &targets.world,
+                    self.pipes.skin_cutout_prepass.as_ref(),
+                    Some(&targets.world),
+                    &self.world_cutout_list,
+                    true,
+                    false,
+                );
+            }
+            if !self.overlay_list.is_empty() {
+                pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 0.02);
+                ctx.batch(
+                    &mut pass,
+                    prepass,
+                    &targets.world,
+                    self.pipes.skin_prepass.as_ref(),
+                    Some(&targets.world),
+                    &self.overlay_list,
+                    false,
+                    false,
+                );
+            }
+        }
         {
             let color_attachments = [
                 color_att(&targets.color),
@@ -1680,13 +1802,33 @@ impl Studio {
             } else {
                 gpu::StoreOp::Discard
             };
+            let z_att = if has_prepass {
+                load_depth_with(&targets.z, z_store)
+            } else {
+                depth_att(&targets.z, z_store)
+            };
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio world"),
                 color_attachments: att_slice,
-                depth_stencil_attachment: Some(depth_att(&targets.z, z_store)),
+                depth_stencil_attachment: Some(z_att),
                 ..Default::default()
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
+            if has_prepass
+                && let Some(solid_cutout) = &self.pipes.solid_cutout
+                && !self.world_cutout_list.is_empty()
+            {
+                ctx.batch(
+                    &mut pass,
+                    solid_cutout,
+                    &targets.world,
+                    self.pipes.skin_solid_cutout.as_ref(),
+                    Some(&targets.world),
+                    &self.world_cutout_list,
+                    true,
+                    false,
+                );
+            }
             ctx.batch(
                 &mut pass,
                 &self.pipes.solid,
@@ -1697,7 +1839,22 @@ impl Studio {
                 true,
                 false,
             );
-            if let Some(solid_cutout) = &self.pipes.solid_cutout
+            if let Some(alt_solid) = &self.pipes.alt_solid
+                && !self.alt_world_list.is_empty()
+            {
+                ctx.batch(
+                    &mut pass,
+                    alt_solid,
+                    &targets.world,
+                    self.pipes.skin_alt_solid.as_ref(),
+                    Some(&targets.world),
+                    &self.alt_world_list,
+                    true,
+                    false,
+                );
+            }
+            if !has_prepass
+                && let Some(solid_cutout) = &self.pipes.solid_cutout
                 && !self.world_cutout_list.is_empty()
             {
                 ctx.batch(
