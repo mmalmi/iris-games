@@ -346,20 +346,19 @@ impl StudioPipelines {
                 clamp: 0.0,
             },
         };
-        // Equal depth needs a position that is `@invariant`, so only games that ask for either pass get the prepass.
+        // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
         let use_prepass = shaders.cutout_solid && (shaders.cutout_prepass || shaders.split_solid);
         let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
         let solid_depth = || gpu::DepthStencilState {
             format: DEPTH,
             depth_write_enabled: !use_prepass,
-            depth_compare: if use_prepass {
-                gpu::CompareFunction::Equal
-            } else {
-                gpu::CompareFunction::LessEqual
-            },
+            depth_compare: gpu::CompareFunction::LessEqual,
             stencil: Default::default(),
             bias: gpu::DepthBiasState::default(),
         };
+        // Some drivers round the same position differently from pipeline to pipeline, `@invariant` or not, and a test
+        // for equal depth then leaves black holes. So the prepass lies a hair behind what is shaded afterwards.
+        let prepass_depth = || depth_state(true, 4, 0.1);
         let cutout_depth = || {
             if use_cutout_prepass {
                 solid_depth()
@@ -659,7 +658,7 @@ impl StudioPipelines {
                         &STATIC_VBUF,
                         None,
                         &[],
-                        depth_state(true, 0, 0.0),
+                        prepass_depth(),
                     )
                 }),
             ));
@@ -674,7 +673,7 @@ impl StudioPipelines {
                             &SKIN_VBUF,
                             None,
                             &[],
-                            depth_state(true, 0, 0.0),
+                            prepass_depth(),
                         )
                     }),
                 ));
@@ -691,7 +690,7 @@ impl StudioPipelines {
                         &STATIC_VBUF,
                         Some("cutoutPrepassFragment"),
                         &[],
-                        depth_state(true, 0, 0.0),
+                        prepass_depth(),
                     )
                 }),
             ));
@@ -706,7 +705,7 @@ impl StudioPipelines {
                             &SKIN_VBUF,
                             Some("cutoutPrepassFragment"),
                             &[],
-                            depth_state(true, 0, 0.0),
+                            prepass_depth(),
                         )
                     }),
                 ));

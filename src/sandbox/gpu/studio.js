@@ -456,13 +456,16 @@ export class Studio {
     const prepassLayout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout] })
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
     const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
-    // Equal depth needs a position that is `@invariant`, so only games that ask for either pass get the prepass.
+    // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
     const usePrepass =
       this.shaders.cutoutSolid === true && (this.shaders.cutoutPrepass === true || this.shaders.splitSolid === true)
     const useCutoutPrepass = usePrepass && this.shaders.cutoutPrepass === true
     const solidDepthStencil = usePrepass
-      ? { format: depthFormat, depthWriteEnabled: false, depthCompare: 'equal' }
+      ? { ...depthStencil, depthWriteEnabled: false }
       : depthStencil
+    // Some drivers round the same position differently from pipeline to pipeline, `@invariant` or not, and a test for
+    // equal depth then leaves black holes. So the prepass lies a hair behind the surfaces that are shaded afterwards.
+    const prepassDepth = { ...depthStencil, depthBias: 4, depthBiasSlopeScale: 0.1 }
     const cutoutDepthStencil = useCutoutPrepass ? solidDepthStencil : depthStencil
     this.cutoutPrepass = null
     this.skinCutoutPrepass = null
@@ -483,7 +486,7 @@ export class Studio {
         {
           layout: prepassLayout,
           vertex,
-          depthStencil,
+          depthStencil: prepassDepth,
         },
         0.5,
         (p) => {
@@ -523,7 +526,7 @@ export class Studio {
           layout,
           vertex,
           fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
-          depthStencil,
+          depthStencil: prepassDepth,
         },
         (p) => {
           this.cutoutPrepass = p
@@ -667,7 +670,7 @@ export class Studio {
           {
             layout: prepassLayout,
             vertex: skinVertex,
-            depthStencil,
+            depthStencil: prepassDepth,
           },
           0.5,
           (p) => {
@@ -706,7 +709,7 @@ export class Studio {
             layout,
             vertex: skinVertex,
             fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
-            depthStencil,
+            depthStencil: prepassDepth,
           },
           (p) => {
             this.skinCutoutPrepass = p

@@ -765,7 +765,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
       fs?: string
       layout: unknown
       targets?: Array<{ format: string; blend?: unknown }>
-      depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string }
+      depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string; depthBias?: number }
     }> = []
     const bindGroupLayouts: Array<{ entries: Array<{ binding: number; visibility: number; buffer?: unknown; texture?: unknown; sampler?: unknown }> }> = []
     const bindGroups: Array<{ layout: unknown; entries: Array<{ binding: number; resource: unknown }> }> = []
@@ -794,7 +794,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
         layout: unknown
         vertex: { entryPoint: string }
         fragment?: { entryPoint: string; targets: Array<{ format: string; blend?: unknown }> }
-        depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string }
+        depthStencil?: { depthWriteEnabled?: boolean; depthCompare?: string; depthBias?: number }
       }) => {
         nextPipelines.push({
           vs: desc.vertex.entryPoint,
@@ -1129,13 +1129,14 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(cutPrePipe.depthStencil?.depthCompare, 'less-equal')
     assert.ok(cutSolidPipe, 'cutoutSolid creates cutoutSolidFragment pipeline')
     assert.equal(cutSolidPipe.depthStencil?.depthWriteEnabled, false, 'cutoutPrepass disables depth write in cutoutSolidFragment')
-    assert.equal(cutSolidPipe.depthStencil?.depthCompare, 'equal', 'cutoutPrepass shades cutoutSolidFragment at equal depth')
+    const lift = (p: typeof cutPrePipe) => p.depthStencil?.depthBias ?? 0
+    assert.ok(lift(cutPrePipe) > 0 && lift(cutSolidPipe) === 0, 'the prepass lies a hair behind what is shaded afterwards')
     assert.ok(nextPipelines.some((p) => p.vs === 'vertex' && !p.fs), 'cutoutSolid creates opaque depth prepass pipeline')
     assert.ok(solidPipe, 'splitSolid creates solidFragment pipeline')
-    assert.equal(solidPipe.depthStencil?.depthCompare, 'equal')
+    assert.equal(solidPipe.depthStencil?.depthCompare, 'less-equal', 'equal depth leaves holes where a driver rounds differently')
     assert.equal(solidPipe.depthStencil?.depthWriteEnabled, false)
     assert.ok(altSolidPipe, 'splitSolid creates altSolidFragment pipeline')
-    assert.equal(altSolidPipe.depthStencil?.depthCompare, 'equal')
+    assert.equal(altSolidPipe.depthStencil?.depthCompare, 'less-equal')
     assert.equal(altSolidPipe.depthStencil?.depthWriteEnabled, false)
     const temporalBuf = createdBuffers.find((b) => b.size === 208)!
     assert.ok(temporalBuf, 'temporal creates 208 B temporal uniform buffer')
