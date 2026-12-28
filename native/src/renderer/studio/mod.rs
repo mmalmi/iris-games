@@ -452,6 +452,13 @@ impl Studio {
         if adapter_info.backend == gpu::Backend::Gl && shaders.temporal {
             return None;
         }
+        // WARP compiles and executes the full lighting pipeline on the CPU.
+        // Large games can spend minutes here before presenting a single frame.
+        if adapter_info.backend == gpu::Backend::Dx12
+            && adapter_info.device_type == gpu::DeviceType::Cpu
+        {
+            return None;
+        }
         let skip_path = studio_skip_path(cache_dir, adapter_info, &shaders);
         if skip_path.as_ref().is_some_and(|p| p.is_file()) {
             return None;
