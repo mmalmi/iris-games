@@ -11,12 +11,17 @@ Object.assign(globalThis, { self: scope })
 await import('../src/sandbox/worker.ts')
 
 // Every other reading of the clock ends a step, so a step appears to take `stepMs`.
-async function play(steps: number, dtMs: number, stepMs: number) {
+async function play(steps: number, dtMs: number, stepMs: number, initMs = 0) {
   const real = performance.now
   let clock = 0
   let reading = 0
   posts.length = 0
-  await scope.onmessage({ data: { type: 'init', wasm: buildTestWasm(), seed: 1, role: 0 } })
+  performance.now = () => (clock += initMs)
+  try {
+    await scope.onmessage({ data: { type: 'init', wasm: buildTestWasm(), seed: 1, role: 0 } })
+  } finally {
+    performance.now = real
+  }
   assert.equal(posts.at(-1)?.type, 'ready', posts.at(-1)?.message)
   performance.now = () => (clock += reading++ % 2 ? stepMs : 0)
   try {
@@ -35,8 +40,11 @@ test('a slow device that keeps up at 15 frames a second is not stopped', async (
   assert.deepEqual(await play(2000, 1000 / 15, 45), { stoppedAt: -1, message: '' })
 })
 
-test('a game that needs far more time than passes is still stopped', async () => {
-  const { stoppedAt, message } = await play(2000, 1000 / 60, 200)
-  assert.ok(stoppedAt > 5 && stoppedAt < 30, String(stoppedAt))
-  assert.match(message ?? '', /more speed than this device/)
+test('sustained slow steps and multi-second bursts never kill the game', async () => {
+  assert.deepEqual(await play(500, 1000 / 60, 200), { stoppedAt: -1, message: '' })
+  assert.deepEqual(await play(10, 160, 5000), { stoppedAt: -1, message: '' })
+})
+
+test('slow startup initialization never hits a hard deadline', async () => {
+  assert.deepEqual(await play(5, 16.67, 10, 15000), { stoppedAt: -1, message: '' })
 })

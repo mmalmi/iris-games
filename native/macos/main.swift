@@ -680,6 +680,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       topRightHud.topAnchor.constraint(equalTo: container.topAnchor),
       topRightHud.trailingAnchor.constraint(equalTo: container.trailingAnchor),
     ])
+
+    let slowHud = InteractiveHudHostingView(
+      rootView: HudSlowBannerView(
+        session: session,
+        onWait: { [weak session] in session?.waitOnSlowGame() },
+        onStop: { [weak self] in self?.finish(nil) }))
+    slowHud.isInteractive = { [weak session] in
+      guard let session else { return false }
+      return session.slowGame && !session.slowSnoozed && !session.overlayOpen
+    }
+    slowHud.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(slowHud)
+    NSLayoutConstraint.activate([
+      slowHud.topAnchor.constraint(equalTo: container.topAnchor),
+      slowHud.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+    ])
     window.toolbar = nil
     window.titleVisibility = .visible
     window.contentView = container
@@ -835,6 +851,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       session?.windowFocused = focused
     }
     view.onFps = { [weak session] fps in session?.fps = fps }
+    view.onSlow = { [weak session] slow in session?.setSlowGame(slow) }
     view.playerRowsMode = { [weak self, weak session] in
       guard let self, let session else { return 0 }
       if session.overlayOpen {

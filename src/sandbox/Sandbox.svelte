@@ -149,7 +149,7 @@
     type FramePacket,
     type InputPacket,
   } from './abi'
-  import { SandboxRuntime, type SandboxBinaryAsset } from './runtime'
+  import { SandboxRuntime, type SandboxBinaryAsset, type SandboxSlowPhase } from './runtime'
   import { effectiveMaxPlayers } from './spec'
   import { SandboxAudio, SandboxRenderer } from './renderer'
   import { gameShaders } from './lighting.ts'
@@ -478,6 +478,9 @@
   let audioStream: MediaStream | undefined
   let muted = false
   let failure = ''
+  let slowPhase: SandboxSlowPhase | null = null
+  let slowSnoozed = false
+  let slowSnoozeTimer: ReturnType<typeof setTimeout> | undefined
   let rejectedSave:
     | { bytes: Uint8Array; seed: number; role: number; slot: string; pubkey?: string; isLocal: boolean }
     | undefined
@@ -3726,8 +3729,49 @@
       stopped(reason: string) {
         if (game === runtime) failure = reason
       },
+      slow(phase: SandboxSlowPhase | null) {
+        if (game !== runtime) return
+        slowPhase = phase
+        if (phase === null) {
+          slowSnoozed = false
+          clearTimeout(slowSnoozeTimer)
+          slowSnoozeTimer = undefined
+        } else if (!slowSnoozed && document.pointerLockElement) {
+          document.exitPointerLock?.()
+        }
+      },
     })
     return game
+  }
+
+  function clearSlowBanner() {
+    slowPhase = null
+    slowSnoozed = false
+    clearTimeout(slowSnoozeTimer)
+    slowSnoozeTimer = undefined
+  }
+
+  function waitOnSlowGame() {
+    slowSnoozed = true
+    clearTimeout(slowSnoozeTimer)
+    slowSnoozeTimer = setTimeout(() => {
+      slowSnoozeTimer = undefined
+      if (slowPhase !== null) slowSnoozed = false
+    }, 15_000)
+  }
+
+  function stopSlowGame() {
+    clearSlowBanner()
+    quitting = false
+    stopRuntime()
+    failure = 'Stopped by player.'
+  }
+
+  function slowBannerText(phase: SandboxSlowPhase): string {
+    if (phase === 'save') return 'Saving is taking a while…'
+    if (phase === 'load') return 'Loading save is taking a while…'
+    if (phase === 'asset') return 'Loading game files…'
+    return 'Game is taking a while…'
   }
 
   // A rejected restore must leave both the running game and its save slot intact.
@@ -3787,6 +3831,7 @@
   }
 
   function stopRuntime() {
+    clearSlowBanner()
     pendingRestore?.stop()
     pendingRestore = undefined
     runtime?.stop()
@@ -5203,7 +5248,7 @@
         startupDone = true
       } catch (err) {
         startupDone = true
-        if (!cancelled) {
+        if (!cancelled && !failure) {
           failure = err instanceof Error ? err.message : 'Could not start game.'
         }
       }
@@ -5329,6 +5374,7 @@
       clearTimeout(noticeTimer)
       clearTimeout(gpuSlowTimer)
       clearTimeout(rtsLongTimer)
+      clearSlowBanner()
       clearSlowJoin()
       stopOpenSessions()
       hostAbort?.abort()
@@ -6247,7 +6293,7 @@
             ? 'Still trying to reach the host. The session may have ended.'
             : bundle.spec.objective}
         </p>
-        <ProgressBar label={loadLabel} value={loadPercent} active={loadActive} />
+        <ProgressBar label={loadLabel} value={loadPercent} active={loadActive || slowPhase === 'init'} />
         {#if showSlowJoinSessions && sessionsGameKey}
           {@render fallbackSessions(true)}
         {/if}
@@ -6266,7 +6312,21 @@
             {/if}
             <a href={gameLibrary} onclick={handleBackToGames}>Iris Games</a>
           </div>
+        {:else if slowPhase === 'init'}
+          <p class="save-recovery-note">Still starting…</p>
+          <div class="row">
+            <button class="secondary" onclick={stopSlowGame}>Stop</button>
+            <a class="secondary" href={gameLibrary} onclick={handleBackToGames}>Back to Games</a>
+          </div>
         {/if}
+      </div>
+    </div>
+  {:else if slowPhase && !slowSnoozed && !minimized}
+    <div class="slow-banner" role="status" aria-live="polite">
+      <span>{slowBannerText(slowPhase)}</span>
+      <div class="slow-banner-actions">
+        <button type="button" class="slow-wait" onclick={waitOnSlowGame}>Wait</button>
+        <button type="button" class="slow-stop" onclick={stopSlowGame}>Stop</button>
       </div>
     </div>
   {/if}
@@ -7827,6 +7887,62 @@
     place-items: center;
     background: #080a18c8;
     z-index: 10;
+  }
+  .slow-banner {
+    position: absolute;
+    top: max(12px, env(safe-area-inset-top));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    max-width: calc(100vw - 24px);
+    padding: 8px 10px 8px 14px;
+    border-radius: 999px;
+    background: #14172feb;
+    border: 1px solid #ffffff28;
+    box-shadow: 0 10px 28px #00000070;
+    backdrop-filter: blur(10px);
+    color: #fff;
+    font-size: 13.5px;
+    font-weight: 550;
+  }
+  .slow-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .slow-banner button {
+    border: 1px solid #ffffff24;
+    border-radius: 999px;
+    height: 30px;
+    min-height: 0;
+    padding: 0 12px;
+    font: inherit;
+    font-size: 12.5px;
+    line-height: 1;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .slow-wait {
+    background: #ffffff14;
+    color: #fff;
+  }
+  .slow-wait:hover,
+  .slow-wait:focus-visible {
+    background: #ffffff24;
+  }
+  .slow-stop {
+    background: #f8717126;
+    border-color: #f8717166;
+    color: #fecaca;
+  }
+  .slow-stop:hover,
+  .slow-stop:focus-visible {
+    background: #f871713d;
+    color: #fff;
   }
   .card {
     box-sizing: border-box;

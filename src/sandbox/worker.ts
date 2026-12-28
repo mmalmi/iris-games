@@ -62,9 +62,6 @@ const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transf
 
 let exportsObj: GameExports | undefined
 let headerBase = 0
-const MAX_STEP_CREDIT_MS = 2500 // ms burst allowance for world/level generation on mobile
-const MIN_STEP_EARN_MS = 16
-let credit = MAX_STEP_CREDIT_MS
 let cachedMemBuf: ArrayBuffer | undefined
 let cachedMemView: DataView | undefined
 let cachedMemBytes: Uint8Array | undefined
@@ -122,7 +119,6 @@ async function handleInit(req: InitRequest) {
   const module = await WebAssembly.compile(req.wasm as BufferSource)
   const instance = await WebAssembly.instantiate(module, {})
   exportsObj = instance.exports as unknown as GameExports
-  const start = performance.now()
   if (req.assets?.length) {
     if (!exportsObj.alloc_asset || !exportsObj.load_asset) throw Error('Missing binary asset exports')
     for (const asset of req.assets) {
@@ -135,7 +131,6 @@ async function handleInit(req: InitRequest) {
     }
   }
   headerBase = exportsObj.init(req.seed | 0, req.role | 0) >>> 0
-  if (performance.now() - start > 6000) throw Error('Game init exceeded deadline')
   const { view, bytes } = memView()
   const header = readHeader(view, headerBase)
   if (req.save?.byteLength) {
@@ -183,9 +178,6 @@ function handleStep(req: StepRequest) {
     }
   }
   const dt = Math.max(0, Math.min(160, Number.isFinite(req.dtMs) ? req.dtMs : 16.67))
-  // A step earns the time it covers. On a slow device frames are longer and each one holds more work, so a
-  // fixed sum per step would stop games that keep up. `dt` is capped, so a pause earns next to nothing.
-  credit = Math.min(MAX_STEP_CREDIT_MS, credit + Math.max(MIN_STEP_EARN_MS, dt))
 
   let { view, bytes } = memView()
   let header = readHeader(view, headerBase)
@@ -210,8 +202,6 @@ function handleStep(req: StepRequest) {
   const t0 = performance.now()
   let stepFlags = exportsObj.step(dt) | 0
   const stepMs = performance.now() - t0
-  credit -= stepMs
-  if (credit < 0) throw Error('This game needs more speed than this device has right now.')
 
   // Check the original input packet, never the game's writable copy. A held
   // button or a standing request must not reopen a dismissed dialog.

@@ -8,20 +8,34 @@ import {
   type NetInMessage,
 } from './abi.ts'
 
+export type SandboxSlowPhase = 'init' | 'step' | 'save' | 'load' | 'asset'
+
 export type SandboxCallbacks = {
   frame(frame: FramePacket): void
   stopped(reason: string): void
+  slow?(phase: SandboxSlowPhase | null): void
+}
+
+export type SandboxRuntimeOptions = {
+  slowThresholdMs?: number
 }
 
 export type SandboxBinaryAsset = { slot: number; bytes: Blob }
 
+const DEFAULT_SLOW_THRESHOLD_MS = 4000
+
 export class SandboxRuntime {
   private worker?: Worker
   private cancelInit?: (error: Error) => void
+  private initSince = 0
   private pending = false
   private pendingSince = 0
-  private deadline?: ReturnType<typeof setTimeout>
-  private watchdog?: ReturnType<typeof setInterval>
+  private saveSince = 0
+  private loadSince = 0
+  private assetSince = 0
+  private slowPhase: SandboxSlowPhase | null = null
+  private slowThresholdMs: number
+  private monitor?: ReturnType<typeof setInterval>
   private recycleQueue: ArrayBuffer[] = []
   private recycleBytes = 0
   private saving?: Promise<Uint8Array | null>
@@ -35,8 +49,9 @@ export class SandboxRuntime {
   private _ioInCap = 0
   private _memoryBytes = 0
 
-  constructor(callbacks: SandboxCallbacks) {
+  constructor(callbacks: SandboxCallbacks, options?: SandboxRuntimeOptions) {
     this.callbacks = callbacks
+    this.slowThresholdMs = Math.max(50, options?.slowThresholdMs ?? DEFAULT_SLOW_THRESHOLD_MS)
   }
 
   async start(
@@ -58,7 +73,8 @@ export class SandboxRuntime {
 
     await new Promise<void>((resolve, reject) => {
       this.cancelInit = reject
-      this.deadline = setTimeout(() => this.fail('Game failed to initialize in time.'), 8000)
+      this.initSince = performance.now()
+      this.startMonitor(worker)
       worker.onerror = () => {
         if (this.worker === worker) this.fail('Game worker crashed.')
       }
@@ -68,10 +84,10 @@ export class SandboxRuntime {
           this._netInCap = typeof data.netInCap === 'number' && data.netInCap > 0 ? data.netInCap : 0
           this._ioInCap = typeof data.ioInCap === 'number' && data.ioInCap > 0 ? data.ioInCap : 0
           this._memoryBytes = typeof data.memoryBytes === 'number' && data.memoryBytes > 0 ? data.memoryBytes : 0
-          this.clearDeadline()
+          this.initSince = 0
           this.cancelInit = undefined
+          this.syncSlowState()
           this.attachHandlers(worker)
-          this.startWatchdog(worker)
           resolve()
         } else if (data?.type === 'error') {
           this.fail(data.message || 'Game init failed')
@@ -95,17 +111,22 @@ export class SandboxRuntime {
       if (data?.type === 'frame') {
         this.pending = false
         this.pendingSince = 0
+        this.syncSlowState()
         const frame = data.frame as FramePacket
         if (typeof frame.memoryBytes === 'number' && frame.memoryBytes > 0) {
           this._memoryBytes = frame.memoryBytes
         }
         this.callbacks.frame(frame)
       } else if (data?.type === 'saved') {
+        this.saveSince = 0
+        this.syncSlowState()
         const waiter = this.saveWaiter
         this.saveWaiter = undefined
         waiter?.(data.data ? new Uint8Array(data.data as ArrayBuffer) : null)
       } else if (data?.type === 'loaded') {
         const waiter = this.loadWaiters.shift()
+        if (this.loadWaiters.length === 0) this.loadSince = 0
+        this.syncSlowState()
         waiter?.(Boolean(data.ok))
       } else if (data?.type === 'assetDelivered') {
         if (typeof data.memoryBytes === 'number' && data.memoryBytes > 0) {
@@ -114,6 +135,8 @@ export class SandboxRuntime {
         const waiter = this.assetWaiters.get(data.reqId as number)
         if (waiter) {
           this.assetWaiters.delete(data.reqId as number)
+          if (this.assetWaiters.size === 0) this.assetSince = 0
+          this.syncSlowState()
           waiter(Boolean(data.ok))
         }
       } else if (data?.type === 'error') {
@@ -201,11 +224,8 @@ export class SandboxRuntime {
     if (!blob.size) return false
     const reqId = this.nextAssetReqId++
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (this.assetWaiters.delete(reqId)) resolve(false)
-      }, 6000)
+      if (this.assetSince === 0) this.assetSince = performance.now()
       this.assetWaiters.set(reqId, (ok) => {
-        clearTimeout(timer)
         resolve(ok)
       })
       this.worker?.postMessage({ type: 'deliverAsset', reqId, slot, bytes: blob })
@@ -216,9 +236,8 @@ export class SandboxRuntime {
     if (!this.worker || this.cancelInit) return null
     if (this.saving) return this.saving
     this.saving = new Promise((resolve) => {
-      const timer = setTimeout(() => this.fail('Game save timed out.'), 1000)
+      this.saveSince = performance.now()
       this.saveWaiter = (bytes) => {
-        clearTimeout(timer)
         this.saving = undefined
         resolve(bytes)
       }
@@ -230,37 +249,40 @@ export class SandboxRuntime {
   async applySave(bytes: Uint8Array): Promise<boolean> {
     if (!this.worker || this.cancelInit || !bytes.byteLength || bytes.byteLength > MAX_SAVE_BYTES) return false
     return new Promise((resolve) => {
-      const done = (ok: boolean) => {
-        clearTimeout(timer)
-        resolve(ok)
-      }
-      const timer = setTimeout(() => this.fail('Game load timed out.'), 2000)
-      this.loadWaiters.push(done)
+      if (this.loadSince === 0) this.loadSince = performance.now()
+      this.loadWaiters.push(resolve)
       const copy = new Uint8Array(bytes)
       this.worker?.postMessage({ type: 'loadSave', data: copy }, [copy.buffer])
     })
   }
 
-  private startWatchdog(worker: Worker) {
-    this.clearWatchdog()
-    this.watchdog = setInterval(() => {
-      if (this.worker === worker && this.pending && this.pendingSince > 0 && performance.now() - this.pendingSince > 3000) {
-        this.fail('Game simulation timed out.')
-      }
-    }, 1000)
+  private startMonitor(worker: Worker) {
+    this.clearMonitor()
+    const pollMs = Math.min(1000, Math.max(50, Math.floor(this.slowThresholdMs / 4)))
+    this.monitor = setInterval(() => {
+      if (this.disposed || this.worker !== worker) return
+      this.syncSlowState()
+    }, pollMs)
   }
 
-  private clearWatchdog() {
-    if (this.watchdog !== undefined) {
-      clearInterval(this.watchdog)
-      this.watchdog = undefined
+  private syncSlowState(now = performance.now()) {
+    const threshold = this.slowThresholdMs
+    let next: SandboxSlowPhase | null = null
+    if (this.initSince > 0 && now - this.initSince >= threshold) next = 'init'
+    else if (this.saveSince > 0 && now - this.saveSince >= threshold) next = 'save'
+    else if (this.loadSince > 0 && now - this.loadSince >= threshold) next = 'load'
+    else if (this.pending && this.pendingSince > 0 && now - this.pendingSince >= threshold) next = 'step'
+    else if (this.assetSince > 0 && now - this.assetSince >= threshold) next = 'asset'
+    if (next !== this.slowPhase) {
+      this.slowPhase = next
+      this.callbacks.slow?.(next)
     }
   }
 
-  private clearDeadline() {
-    if (this.deadline !== undefined) {
-      clearTimeout(this.deadline)
-      this.deadline = undefined
+  private clearMonitor() {
+    if (this.monitor !== undefined) {
+      clearInterval(this.monitor)
+      this.monitor = undefined
     }
   }
 
@@ -276,17 +298,25 @@ export class SandboxRuntime {
     this.cancelInit?.(Error('Game start cancelled.'))
     this.cancelInit = undefined
     this.disposed = true
+    this.initSince = 0
     this.pending = false
     this.pendingSince = 0
+    this.saveSince = 0
+    this.loadSince = 0
+    this.assetSince = 0
     this.recycleQueue.length = 0
     this.recycleBytes = 0
     this._netInCap = 0
     this._ioInCap = 0
     this._memoryBytes = 0
-    this.clearDeadline()
-    this.clearWatchdog()
+    this.clearMonitor()
+    if (this.slowPhase !== null) {
+      this.slowPhase = null
+      this.callbacks.slow?.(null)
+    }
     this.saveWaiter?.(null)
     this.saveWaiter = undefined
+    this.saving = undefined
     for (const waiter of this.loadWaiters.splice(0)) waiter(false)
     for (const waiter of this.assetWaiters.values()) waiter(false)
     this.assetWaiters.clear()

@@ -89,12 +89,34 @@ final class GameSession: ObservableObject {
   @Published var pointerCaptured = false
   @Published var windowFocused = true
   @Published var overlayOpen = false
+  @Published var slowGame = false
+  @Published var slowSnoozed = false
   @Published var pttHeld = false
   @Published var micActivated = false
+  private var slowSnoozeTimer: Timer?
   let voice = VoiceEngine()
 
   let game: Game
   init(_ game: Game) { self.game = game }
+
+  func setSlowGame(_ slow: Bool) {
+    slowGame = slow
+    if !slow {
+      slowSnoozed = false
+      slowSnoozeTimer?.invalidate()
+      slowSnoozeTimer = nil
+    }
+  }
+
+  func waitOnSlowGame() {
+    slowSnoozed = true
+    slowSnoozeTimer?.invalidate()
+    slowSnoozeTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in
+      guard let self else { return }
+      self.slowSnoozeTimer = nil
+      if self.slowGame { self.slowSnoozed = false }
+    }
+  }
 
   func peerPubkey(_ peerId: Int, fallback: String? = nil) -> String? {
     fallback ?? status?.roster.first(where: { $0.peerId == peerId })?.pubkey
@@ -889,6 +911,42 @@ final class InteractiveHudHostingView<Content: View>: NSHostingView<Content> {
   var isInteractive: () -> Bool = { false }
   override func hitTest(_ point: NSPoint) -> NSView? {
     isInteractive() ? super.hitTest(point) : nil
+  }
+}
+
+struct HudSlowBannerView: View {
+  @ObservedObject var session: GameSession
+  let onWait: () -> Void
+  let onStop: () -> Void
+
+  var body: some View {
+    if session.slowGame && !session.slowSnoozed && !session.overlayOpen {
+      HStack(spacing: 10) {
+        Text("Game is taking a while…")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(.white)
+        Button("Wait", action: onWait)
+          .buttonStyle(.plain)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 11)
+          .padding(.vertical, 5)
+          .background(.white.opacity(0.14), in: Capsule())
+        Button("Stop", action: onStop)
+          .buttonStyle(.plain)
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(Color(red: 1.0, green: 0.78, blue: 0.78))
+          .padding(.horizontal, 11)
+          .padding(.vertical, 5)
+          .background(Color(red: 0.97, green: 0.44, blue: 0.44).opacity(0.24), in: Capsule())
+      }
+      .padding(.leading, 14)
+      .padding(.trailing, 8)
+      .padding(.vertical, 7)
+      .background(ink.opacity(0.92), in: Capsule())
+      .overlay(Capsule().strokeBorder(.white.opacity(0.18)))
+      .padding(.top, 12)
+    }
   }
 }
 

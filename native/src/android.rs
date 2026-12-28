@@ -298,6 +298,26 @@ unsafe extern "C" fn ig_frame(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn ig_busy_ms(game: *const Game) -> u32 {
+    if game.is_null() {
+        return 0;
+    }
+    let game = unsafe { &*game };
+    game.player
+        .busy_elapsed()
+        .map_or(0, |d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn ig_set_paused(game: *const Game, paused: bool) {
+    if game.is_null() {
+        return;
+    }
+    let game = unsafe { &*game };
+    game.player.set_paused(paused);
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn ig_mix(game: *mut Game, samples: *mut f32, frames: usize) {
     let out = unsafe { std::slice::from_raw_parts_mut(samples, frames * 2) };
     if guard(|| {

@@ -31,6 +31,8 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private TextView hudMicPill;
     private GameOverlay overlay;
     private TextView banner;
+    private LinearLayout slowBanner;
+    private long slowSnoozeUntil;
     private Runnable pendingMessage;
     private long lastJoin;
     private long lastChatNotice;
@@ -122,6 +124,30 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         micPos.rightMargin = ui.dp(70);
         hudMicPill.setVisibility(View.GONE);
         root.addView(hudMicPill, micPos);
+
+        slowBanner = ui.box(true);
+        slowBanner.setGravity(Gravity.CENTER_VERTICAL);
+        slowBanner.setPadding(ui.dp(14), ui.dp(6), ui.dp(8), ui.dp(6));
+        slowBanner.setBackground(ui.background(CARD, 24));
+        slowBanner.addView(ui.label("Game is taking a while…", 13, WHITE, true));
+        ui.gap(slowBanner, 8);
+        slowBanner.addView(ui.button("Wait", false, () -> {
+            slowSnoozeUntil = SystemClock.elapsedRealtime() + 15000L;
+            slowBanner.setVisibility(View.GONE);
+        }));
+        ui.gap(slowBanner, 6);
+        slowBanner.addView(ui.button("Stop", false, () -> {
+            clearAutostartOnClose = true;
+            synchronized (clock) {
+                running = false;
+                clock.notifyAll();
+            }
+            finish();
+        }));
+        FrameLayout.LayoutParams slowPos = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.CENTER_HORIZONTAL | Gravity.TOP);
+        slowPos.topMargin = ui.dp(14);
+        slowBanner.setVisibility(View.GONE);
+        root.addView(slowBanner, slowPos);
 
         voice = new Voice(this, this::onVoiceState);
         syncVoice();
@@ -762,6 +788,7 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
             int[] voiceMeta = new int[3];
             byte[] voiceBuf = new byte[Voice.MAX_VOICE_BYTES];
             boolean ready = false;
+            boolean reportedSlow = false;
             String previousStatus = null;
             while (running) {
                 long time;
@@ -770,13 +797,20 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 String chatToSend;
                 synchronized (clock) {
                     boolean waitedPaused = paused;
+                    if (paused) Native.setPaused(handle, true);
                     while (running && hostCommand == null && pendingChatText == null
                             && (pending == 0 || paused || width < 1 || height < 1)) {
-                        if (paused) waitedPaused = true;
+                        if (paused) {
+                            waitedPaused = true;
+                            Native.setPaused(handle, true);
+                        }
                         clock.wait();
                     }
                     if (!running) break;
-                    if (waitedPaused) previous = 0;
+                    if (waitedPaused) {
+                        Native.setPaused(handle, false);
+                        previous = 0;
+                    }
                     command = hostCommand;
                     hostCommand = null;
                     chatToSend = pendingChatText;
@@ -836,6 +870,26 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 previous = time;
                 controls.snapshot(w,h,time,menu || pinned,sensitivity);
                 int flags = Native.frame(handle,controls.packet,dt,w,h,ui.density);
+                boolean slow = Native.busyMs(handle) >= 4000;
+                if (slow != reportedSlow) {
+                    reportedSlow = slow;
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || isFinishing() || slowBanner == null) return;
+                        if (!slow) {
+                            slowSnoozeUntil = 0;
+                            slowBanner.setVisibility(View.GONE);
+                        } else if (SystemClock.elapsedRealtime() >= slowSnoozeUntil && !menu) {
+                            slowBanner.setVisibility(View.VISIBLE);
+                        }
+                    });
+                } else if (slow && slowSnoozeUntil != 0 && SystemClock.elapsedRealtime() >= slowSnoozeUntil) {
+                    runOnUiThread(() -> {
+                        if (!isDestroyed() && !isFinishing() && slowBanner != null && !menu) {
+                            slowSnoozeUntil = 0;
+                            slowBanner.setVisibility(View.VISIBLE);
+                        }
+                    });
+                }
                 sound.fill(handle,(flags & 2) != 0,muted || pinned);
                 if (online() && voice != null) {
                     Voice.OutPacket outPkt;

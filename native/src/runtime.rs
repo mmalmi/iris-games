@@ -21,7 +21,7 @@ use std::{
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, OptLevel, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc, WasmBacktraceDetails, WasmParams,
+    TypedFunc, UpdateDeadline, WasmBacktraceDetails, WasmParams,
 };
 
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
@@ -35,21 +35,13 @@ pub(crate) fn check_memory_mib(mib: u16) -> Result<()> {
     Ok(())
 }
 
-// 10 ms epoch quantum: ~1-3% overhead in tight loops while bounding runaway execution.
-const EPOCH_TICK_MS: u64 = 10;
+// 50 ms epoch quantum with 2-tick deadline: normal 60 fps steps never enter the
+// callback, while cancel/pause increment the epoch immediately for instant preemption.
+const EPOCH_TICK_MS: u64 = 50;
 const EPOCH_TICK: Duration = Duration::from_millis(EPOCH_TICK_MS);
+const EPOCH_STEP_TICKS: u64 = 2;
 const QUANTUM: Duration = Duration::from_millis(50);
 const SIM_STACK_BYTES: usize = 8 * 1024 * 1024;
-
-// Step execution budget mirrors web worker.ts with generous burst headroom for world gen
-// and level loads on slow CPUs while still trapping infinite loops deterministically.
-const MAX_STEP_CREDIT_MS: f64 = 4_000.0;
-const MIN_STEP_EARN_MS: f64 = 16.0;
-const BASE_INIT_MS: u64 = 10_000;
-const MAX_PACK_EXTRA_MS: u64 = 20_000;
-const RESTORE_DEADLINE_MS: u64 = 10_000;
-const SAVE_DEADLINE_MS: u64 = 1_000;
-const ASSET_DELIVER_DEADLINE_MS: u64 = 10_000;
 
 const STEP_POINTER_LOCK: u32 = 1 << 1;
 const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
@@ -57,13 +49,97 @@ const STEP_QUIT: u32 = 1 << 4;
 const INPUT_MULTIPLAYER_MENU: u32 = 1 << 4;
 const INPUT_QUIT: u32 = 1 << 5;
 
-fn pack_extra_ms(bytes: u64) -> u64 {
-    // Allow ~250 ms per MiB of binary packs up to 20 s extra for startup decompression.
-    (bytes / (4 * 1024)).min(MAX_PACK_EXTRA_MS)
+struct ControlState {
+    paused: bool,
+    cancelled: bool,
+    engine: Option<Engine>,
 }
 
-fn ms_to_ticks(ms: u64) -> u64 {
-    ms.div_ceil(EPOCH_TICK_MS).max(1)
+struct Control {
+    state: Mutex<ControlState>,
+    wake: Condvar,
+}
+
+#[derive(Clone)]
+pub struct CancelToken {
+    inner: Arc<Control>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Control {
+                state: Mutex::new(ControlState {
+                    paused: false,
+                    cancelled: false,
+                    engine: None,
+                }),
+                wake: Condvar::new(),
+            }),
+        }
+    }
+
+    pub fn cancel(&self) {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.cancelled = true;
+        if let Some(engine) = &guard.engine {
+            for _ in 0..EPOCH_STEP_TICKS {
+                engine.increment_epoch();
+            }
+        }
+        self.inner.wake.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.state.lock().unwrap().cancelled
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut guard = self.inner.state.lock().unwrap();
+        if guard.paused == paused {
+            return;
+        }
+        guard.paused = paused;
+        if paused {
+            if let Some(engine) = &guard.engine {
+                for _ in 0..EPOCH_STEP_TICKS {
+                    engine.increment_epoch();
+                }
+            }
+        } else {
+            self.inner.wake.notify_all();
+        }
+    }
+
+    fn attach_engine(&self, engine: &Engine) -> Result<()> {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.engine = Some(engine.clone());
+        if guard.cancelled {
+            for _ in 0..EPOCH_STEP_TICKS {
+                engine.increment_epoch();
+            }
+            bail!("Game stopped");
+        }
+        Ok(())
+    }
+
+    fn prepare_call(&self, store: &mut Store<StoreLimits>) -> Result<()> {
+        let mut guard = self.inner.state.lock().unwrap();
+        while guard.paused && !guard.cancelled {
+            guard = self.inner.wake.wait(guard).unwrap();
+        }
+        if guard.cancelled {
+            bail!("Game stopped");
+        }
+        store.set_epoch_deadline(EPOCH_STEP_TICKS);
+        Ok(())
+    }
 }
 
 fn step_action_mask(input: &[u8; 128]) -> u32 {
@@ -88,7 +164,7 @@ fn step_action_mask(input: &[u8; 128]) -> u32 {
 
 fn wasm_err(err: wasmtime::Error, label: &str) -> anyhow::Error {
     if err.downcast_ref::<Trap>() == Some(&Trap::Interrupt) {
-        return anyhow!("Game exhausted execution budget");
+        return anyhow!("Game stopped");
     }
     anyhow!("{label}: {err}")
 }
@@ -198,21 +274,22 @@ impl Drop for EpochGuard {
     }
 }
 
-fn timed_call<P: WasmParams>(
+fn run_call<P: WasmParams>(
     store: &mut Store<StoreLimits>,
     engine: &Engine,
+    cancel: &CancelToken,
     function: &TypedFunc<P, u32>,
     args: P,
-    deadline_ms: u64,
     label: &str,
 ) -> Result<u32> {
-    store.set_epoch_deadline(ms_to_ticks(deadline_ms));
+    cancel.prepare_call(store)?;
     let _guard = EpochGuard::enter(engine);
     function.call(store, args).map_err(|e| wasm_err(e, label))
 }
 
 struct Core {
     engine: Engine,
+    cancel: CancelToken,
     store: Store<StoreLimits>,
     memory: Memory,
     header: usize,
@@ -225,6 +302,7 @@ struct Core {
 }
 
 impl Core {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         wasm: &[u8],
         seed: u32,
@@ -233,21 +311,38 @@ impl Core {
         role: u32,
         memory_mib: u16,
         cache_dir: Option<&Path>,
+        cancel: CancelToken,
     ) -> Result<Self> {
         check_memory_mib(memory_mib)?;
+        ensure!(!cancel.is_cancelled(), "Game stopped");
         let engine = build_engine()?;
+        cancel.attach_engine(&engine)?;
         let module = cache::load_or_compile(&engine, wasm, memory_mib, cache_dir)?;
+        ensure!(!cancel.is_cancelled(), "Game stopped");
         let limits = StoreLimitsBuilder::new()
             .memories(1)
             .memory_size(usize::from(memory_mib) * 1024 * 1024)
             .build();
         let mut store = Store::new(&engine, limits);
         store.limiter(|limits| limits);
-        store.epoch_deadline_trap();
-        store.set_epoch_deadline(ms_to_ticks(BASE_INIT_MS));
+        let ctrl = cancel.inner.clone();
+        store.epoch_deadline_callback(move |_store| {
+            let mut guard = ctrl.state.lock().unwrap();
+            while guard.paused && !guard.cancelled {
+                guard = ctrl.wake.wait(guard).unwrap();
+            }
+            if guard.cancelled {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            Ok(UpdateDeadline::Continue(EPOCH_STEP_TICKS))
+        });
 
-        let instance = Instance::new(&mut store, &module, &[])
-            .map_err(|e| wasm_err(e, "Game instantiation failed"))?;
+        let instance = {
+            cancel.prepare_call(&mut store)?;
+            let _guard = EpochGuard::enter(&engine);
+            Instance::new(&mut store, &module, &[])
+                .map_err(|e| wasm_err(e, "Game instantiation failed"))?
+        };
         let memory = instance
             .get_memory(&mut store, "memory")
             .context("Missing game memory")?;
@@ -290,15 +385,6 @@ impl Core {
             })
             .transpose()?;
 
-        let asset_bytes: u64 = assets.iter().map(|(_, data)| data.len() as u64).sum();
-        let init_budget_ms = BASE_INIT_MS + pack_extra_ms(asset_bytes);
-        let startup_started = Instant::now();
-        let remaining_init_ms = || -> Result<u64> {
-            let used = startup_started.elapsed().as_millis() as u64;
-            ensure!(used < init_budget_ms, "Game exhausted execution budget");
-            Ok(init_budget_ms - used)
-        };
-
         if !assets.is_empty() {
             let (alloc, load) = alloc_asset
                 .as_ref()
@@ -306,35 +392,35 @@ impl Core {
                 .context("Missing binary asset exports")?;
             for (slot, bytes) in assets {
                 let len = u32::try_from(bytes.len())?;
-                let ptr = timed_call(
+                let ptr = run_call(
                     &mut store,
                     &engine,
+                    &cancel,
                     alloc,
                     len,
-                    remaining_init_ms()?,
                     "Game asset allocation failed",
                 )?;
                 memory
                     .write(&mut store, ptr as usize, bytes)
                     .map_err(|e| anyhow!("Asset memory write failed: {e}"))?;
-                let accepted = timed_call(
+                let accepted = run_call(
                     &mut store,
                     &engine,
+                    &cancel,
                     load,
                     (*slot, ptr, len),
-                    remaining_init_ms()?,
                     "Game asset loading failed",
                 )?;
                 ensure!(accepted != 0, "Game rejected binary asset");
             }
         }
 
-        let header = timed_call(
+        let header = run_call(
             &mut store,
             &engine,
+            &cancel,
             &init,
             (seed, role),
-            remaining_init_ms()?,
             "Game initialization failed",
         )? as usize;
 
@@ -347,12 +433,12 @@ impl Core {
             memory
                 .write(&mut store, h[20] as usize, data)
                 .map_err(|e| anyhow!("Save memory write failed: {e}"))?;
-            let accepted = timed_call(
+            let accepted = run_call(
                 &mut store,
                 &engine,
+                &cancel,
                 &load,
                 data.len() as u32,
-                RESTORE_DEADLINE_MS,
                 "Game save restoration failed",
             )?;
             ensure!(accepted != 0, "Game rejected save");
@@ -360,6 +446,7 @@ impl Core {
 
         Ok(Self {
             engine,
+            cancel,
             store,
             memory,
             header,
@@ -380,9 +467,8 @@ impl Core {
         inbox: &[u8],
         io_in: &[u8],
         allowed_actions: u32,
-        deadline_ms: u64,
         frame: &mut Frame,
-    ) -> Result<(u32, usize, usize, usize, f64)> {
+    ) -> Result<(u32, usize, usize, usize)> {
         let mem = self.memory.data_mut(&mut self.store);
         let h = abi::header(mem, self.header)?;
         let at = h[2] as usize;
@@ -425,16 +511,14 @@ impl Core {
             mem[self.header + offset..self.header + offset + 4].fill(0);
         }
 
-        let started = Instant::now();
-        let mut step_flags = timed_call(
+        let mut step_flags = run_call(
             &mut self.store,
             &self.engine,
+            &self.cancel,
             &self.step,
             step_dt,
-            deadline_ms,
             "Game step failed",
         )?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         // Check the host's original input packet, never the guest's writable copy.
         step_flags &= !(STEP_OPEN_MULTIPLAYER | STEP_QUIT) | allowed_actions;
@@ -443,25 +527,19 @@ impl Core {
         self.net_in_cap = h_after[15] as usize;
         self.io_in_cap = h_after[26] as usize;
         abi::decode_into(data, self.header, step_flags, frame)?;
-        Ok((
-            step_flags,
-            data.len(),
-            self.net_in_cap,
-            self.io_in_cap,
-            elapsed_ms,
-        ))
+        Ok((step_flags, data.len(), self.net_in_cap, self.io_in_cap))
     }
 
     fn execute_save(&mut self) -> Result<Option<Vec<u8>>> {
         let Some(ref write) = self.write_save else {
             return Ok(None);
         };
-        let len = timed_call(
+        let len = run_call(
             &mut self.store,
             &self.engine,
+            &self.cancel,
             write,
             (),
-            SAVE_DEADLINE_MS,
             "Game save failed",
         )? as usize;
         let mem = self.memory.data(&self.store);
@@ -479,24 +557,23 @@ impl Core {
             return Ok((false, self.memory.data(&self.store).len()));
         };
         let len = u32::try_from(bytes.len())?;
-        let deadline = ASSET_DELIVER_DEADLINE_MS.max(pack_extra_ms(bytes.len() as u64));
-        let ptr = timed_call(
+        let ptr = run_call(
             &mut self.store,
             &self.engine,
+            &self.cancel,
             alloc,
             len,
-            deadline,
             "Lazy asset allocation failed",
         )?;
         self.memory
             .write(&mut self.store, ptr as usize, bytes)
             .map_err(|e| anyhow!("Lazy asset memory write failed: {e}"))?;
-        let accepted = timed_call(
+        let accepted = run_call(
             &mut self.store,
             &self.engine,
+            &self.cancel,
             load,
             (slot, ptr, len),
-            deadline,
             "Lazy asset loading failed",
         )?;
         Ok((accepted != 0, self.memory.data(&self.store).len()))
@@ -509,7 +586,6 @@ struct StepRequest {
     inbox: Vec<u8>,
     io_in: Vec<u8>,
     allowed_actions: u32,
-    deadline_ms: u64,
     frame: Frame,
 }
 
@@ -530,7 +606,7 @@ enum WorkerCmd {
 
 enum WorkerReply {
     Step {
-        result: Result<(u32, usize, usize, usize, f64)>,
+        result: Result<(u32, usize, usize, usize)>,
         frame: Box<Frame>,
     },
     Save(Result<Option<Vec<u8>>>),
@@ -551,15 +627,21 @@ struct WorkerChannel {
     cancelled: AtomicBool,
 }
 
+enum BusyOp {
+    Step { started: Instant },
+    Save { started: Instant },
+}
+
 pub struct Runtime {
     engine: Engine,
+    cancel: CancelToken,
     channel: Arc<WorkerChannel>,
     worker: Option<JoinHandle<()>>,
     pending_io_in: Vec<u8>,
-    credit_ms: f64,
     pointer_lock: u32,
     pending_dt: f32,
-    stepping: bool,
+    busy: Option<BusyOp>,
+    completed_save: Option<Result<Option<Vec<u8>>>>,
     memory_bytes: usize,
     net_in_cap: usize,
     io_in_cap: usize,
@@ -596,7 +678,39 @@ impl Runtime {
         memory_mib: u16,
         cache_dir: Option<&Path>,
     ) -> Result<Self> {
-        let core = Core::new(wasm, seed, assets, save, role, memory_mib, cache_dir)?;
+        Self::with_options(
+            wasm,
+            seed,
+            assets,
+            save,
+            role,
+            memory_mib,
+            cache_dir,
+            CancelToken::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_options(
+        wasm: &[u8],
+        seed: u32,
+        assets: &[(u32, &[u8])],
+        save: Option<&[u8]>,
+        role: u32,
+        memory_mib: u16,
+        cache_dir: Option<&Path>,
+        cancel: CancelToken,
+    ) -> Result<Self> {
+        let core = Core::new(
+            wasm,
+            seed,
+            assets,
+            save,
+            role,
+            memory_mib,
+            cache_dir,
+            cancel.clone(),
+        )?;
         let engine = core.engine.clone();
         let memory_bytes = core.memory.data(&core.store).len();
         let net_in_cap = core.net_in_cap;
@@ -618,13 +732,14 @@ impl Runtime {
             .context("Failed to start simulation thread")?;
         Ok(Self {
             engine,
+            cancel,
             channel,
             worker: Some(worker),
             pending_io_in: Vec::new(),
-            credit_ms: MAX_STEP_CREDIT_MS,
             pointer_lock: 0,
             pending_dt: 0.0,
-            stepping: false,
+            busy: None,
+            completed_save: None,
             memory_bytes,
             net_in_cap,
             io_in_cap,
@@ -632,7 +747,21 @@ impl Runtime {
     }
 
     pub fn is_stepping(&self) -> bool {
-        self.stepping
+        self.busy.is_some()
+    }
+
+    pub fn busy_elapsed(&self) -> Option<Duration> {
+        self.busy.as_ref().map(|op| match op {
+            BusyOp::Step { started } | BusyOp::Save { started } => started.elapsed(),
+        })
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.cancel.set_paused(paused);
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.cancel();
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -647,8 +776,25 @@ impl Runtime {
         self.pending_io_in = slab;
     }
 
+    pub fn begin_save(&mut self) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        let mut guard = self.channel.state.lock().unwrap();
+        guard.cmd = Some(WorkerCmd::Save);
+        self.busy = Some(BusyOp::Save {
+            started: Instant::now(),
+        });
+        self.channel.cmd_ready.notify_one();
+        true
+    }
+
+    pub fn take_completed_save(&mut self) -> Option<Result<Option<Vec<u8>>>> {
+        self.completed_save.take()
+    }
+
     pub fn deliver_asset(&mut self, slot: u32, bytes: &[u8]) -> Result<bool> {
-        if self.stepping || bytes.is_empty() {
+        if self.busy.is_some() || bytes.is_empty() {
             return Ok(false);
         }
         let mut guard = self.channel.state.lock().unwrap();
@@ -717,14 +863,11 @@ impl Runtime {
         } else {
             16.67
         };
-        if !self.stepping {
+        if self.busy.is_none() {
             let allowed_actions = step_action_mask(input);
             let inbox = network(self.net_in_cap);
             ensure!(inbox.len() <= self.net_in_cap, "Network inbox overflow");
             let io_in = std::mem::take(&mut self.pending_io_in);
-            let earn = f64::from(incoming_dt).max(MIN_STEP_EARN_MS);
-            self.credit_ms = (self.credit_ms + earn).min(MAX_STEP_CREDIT_MS);
-            let deadline_ms = self.credit_ms.ceil().max(EPOCH_TICK_MS as f64) as u64;
             let total_dt = incoming_dt + self.pending_dt;
             let step_dt = total_dt.min(100.0);
             self.pending_dt = (total_dt - step_dt).min(100.0);
@@ -737,10 +880,11 @@ impl Runtime {
                 inbox,
                 io_in,
                 allowed_actions,
-                deadline_ms,
                 frame: taken_frame,
             })));
-            self.stepping = true;
+            self.busy = Some(BusyOp::Step {
+                started: Instant::now(),
+            });
             self.channel.cmd_ready.notify_one();
             drop(guard);
         } else {
@@ -778,7 +922,7 @@ impl Runtime {
             return Ok(());
         };
         drop(guard);
-        self.stepping = false;
+        self.busy = None;
 
         match reply {
             WorkerReply::Step {
@@ -786,12 +930,17 @@ impl Runtime {
                 frame: completed,
             } => {
                 *frame = *completed;
-                let (flags, mem_bytes, net_cap, io_cap, elapsed_ms) = result?;
+                let (flags, mem_bytes, net_cap, io_cap) = result?;
                 self.memory_bytes = mem_bytes;
                 self.net_in_cap = net_cap;
                 self.io_in_cap = io_cap;
-                self.credit_ms = (self.credit_ms - elapsed_ms).max(0.0);
                 self.pointer_lock = flags & STEP_POINTER_LOCK;
+                Ok(())
+            }
+            WorkerReply::Save(res) => {
+                self.completed_save = Some(res);
+                frame.clear();
+                frame.flags = self.pointer_lock;
                 Ok(())
             }
             _ => bail!("Simulation thread returned unexpected reply"),
@@ -799,7 +948,10 @@ impl Runtime {
     }
 
     pub fn save(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.stepping {
+        if let Some(res) = self.completed_save.take() {
+            return res;
+        }
+        if self.busy.is_some() || self.cancel.is_cancelled() {
             return Ok(None);
         }
         let mut guard = self.channel.state.lock().unwrap();
@@ -832,24 +984,32 @@ impl Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.channel.cancelled.store(true, Ordering::Release);
+        self.cancel.cancel();
         {
             let mut guard = self.channel.state.lock().unwrap();
-            if self.stepping {
-                // Interrupt any long-running guest step on this isolated engine immediately.
+            if self.busy.is_some() {
+                // Interrupt any long-running guest call on this isolated engine immediately.
                 let engine = self.engine.clone();
                 let chan = self.channel.clone();
                 drop(guard);
-                for _ in 0..10_000 {
+                let mut spins = 0u32;
+                loop {
                     engine.increment_epoch();
                     let g = chan.state.lock().unwrap();
                     if g.reply.is_some() {
                         break;
                     }
                     drop(g);
-                    thread::yield_now();
+                    if spins < 64 {
+                        spins += 1;
+                        thread::yield_now();
+                    } else {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                 }
                 guard = self.channel.state.lock().unwrap();
                 guard.reply = None;
+                self.busy = None;
             }
             guard.cmd = Some(WorkerCmd::Shutdown);
             self.channel.cmd_ready.notify_one();
@@ -951,7 +1111,6 @@ fn sim_loop(mut core: Core, channel: Arc<WorkerChannel>) {
                     inbox,
                     io_in,
                     allowed_actions,
-                    deadline_ms,
                     mut frame,
                 } = *req;
                 let result = core.execute_step(
@@ -960,7 +1119,6 @@ fn sim_loop(mut core: Core, channel: Arc<WorkerChannel>) {
                     &inbox,
                     &io_in,
                     allowed_actions,
-                    deadline_ms,
                     &mut frame,
                 );
                 WorkerReply::Step {

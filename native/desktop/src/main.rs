@@ -157,7 +157,16 @@ struct PendingStart {
     mode: String,
     started: Instant,
     graphics: Arc<AtomicBool>,
+    cancel: Option<iris_games::runtime::CancelToken>,
     rx: Receiver<Result<(StartedPlayer, PreparedShaders)>>,
+}
+
+impl Drop for PendingStart {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl PendingStart {
@@ -169,6 +178,8 @@ impl PendingStart {
     ) -> Result<Self> {
         let graphics = Arc::new(AtomicBool::new(false));
         let progress = Arc::downgrade(&graphics);
+        let cancel = iris_games::runtime::CancelToken::new();
+        let worker_cancel = cancel.clone();
         let id = launch.package.id.clone();
         let title = launch.package.manifest.title.clone();
         let capture = launch.package.manifest.pointer_lock;
@@ -185,30 +196,35 @@ impl PendingStart {
             .name("games-start".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res = Player::new_with(launch.package, &saved, &launch.mode, join).and_then(
-                    |player| {
-                        // Dropping the loading screen cancels delivery and skips
-                        // expensive compilation if the player was still loading.
-                        progress
-                            .upgrade()
-                            .context("Cancelled")?
-                            .store(true, Ordering::Relaxed);
-                        let shaders = compile(player.shaders());
-                        Ok((
-                            StartedPlayer {
-                                player,
-                                ui,
-                                id: worker_id,
-                                title: worker_title,
-                                capture,
-                                multiplayer,
-                                link: worker_link,
-                                mode: worker_mode,
-                            },
-                            shaders,
-                        ))
-                    },
-                );
+                let res = Player::new_with_cancel(
+                    launch.package,
+                    &saved,
+                    &launch.mode,
+                    join,
+                    worker_cancel,
+                )
+                .and_then(|player| {
+                    // Dropping the loading screen cancels delivery and skips
+                    // expensive compilation if the player was still loading.
+                    progress
+                        .upgrade()
+                        .context("Cancelled")?
+                        .store(true, Ordering::Relaxed);
+                    let shaders = compile(player.shaders());
+                    Ok((
+                        StartedPlayer {
+                            player,
+                            ui,
+                            id: worker_id,
+                            title: worker_title,
+                            capture,
+                            multiplayer,
+                            link: worker_link,
+                            mode: worker_mode,
+                        },
+                        shaders,
+                    ))
+                });
                 let _ = tx.send(res);
             })?;
         Ok(Self {
@@ -219,6 +235,7 @@ impl PendingStart {
             mode,
             started: Instant::now(),
             graphics,
+            cancel: Some(cancel),
             rx,
         })
     }
@@ -1704,6 +1721,13 @@ fn main() -> Result<()> {
                                         mouse.set_relative_mouse_mode(&window, true);
                                     }
                                 }
+                                Action::WaitSlow => {
+                                    g.ui.snooze_slow();
+                                }
+                                Action::Quit => {
+                                    g.player.cancel();
+                                    leave = true;
+                                }
                                 Action::Page(page) => {
                                     voice.set_ptt_held(false);
                                     g.overlay(page);
@@ -1715,6 +1739,9 @@ fn main() -> Result<()> {
                                 _ => {}
                             }
                             redraw = true;
+                            if leave {
+                                break;
+                            }
                             continue;
                         }
                     }
@@ -2185,7 +2212,8 @@ fn main() -> Result<()> {
         if let Some(pending) = pending_start.as_ref() {
             match pending.rx.try_recv() {
                 Ok(result) => {
-                    let meta = pending_start.take().unwrap();
+                    let mut meta = pending_start.take().unwrap();
+                    meta.cancel.take();
                     match result.and_then(|(started, shaders)| {
                         Game::from_started(started, &sdl, smoke, lib.settings.prefs.muted)
                             .map(|game| (game, shaders))
@@ -2218,10 +2246,10 @@ fn main() -> Result<()> {
                                     || meta.mode.starts_with("#world="))
                             {
                                 lib.report_session_issue(
-                                    meta.id,
-                                    meta.title,
-                                    meta.link,
-                                    meta.mode,
+                                    meta.id.clone(),
+                                    meta.title.clone(),
+                                    meta.link.clone(),
+                                    meta.mode.clone(),
                                     err.to_string(),
                                 );
                             } else {
@@ -2359,6 +2387,8 @@ fn main() -> Result<()> {
                 active.observe(s, &mut lib, focused && visible, &mut panel);
             }
             let paused = active.ui.open() && !online;
+            let solo_backgrounded = !smoke && !online && (!focused || !visible);
+            active.player.set_paused(paused || solo_backgrounded);
             redraw |= active.ui.expire_toast();
             if paused && !redraw {
                 continue;
@@ -2394,11 +2424,24 @@ fn main() -> Result<()> {
                     render_w == 0 || render_h == 0,
                 )
             };
+            let busy_elapsed = active.player.busy_elapsed();
+            if busy_elapsed.is_none() {
+                active.ui.clear_slow_snooze();
+            }
+            let slow_banner = !smoke && !paused && active.ui.show_slow_banner(busy_elapsed);
+            if active.ui.sync_slow_banner(slow_banner) {
+                redraw = true;
+                if slow_banner && mouse.relative_mouse_mode(&window) {
+                    mouse.set_relative_mouse_mode(&window, false);
+                }
+            }
             let step_elapsed = start.elapsed();
             let mut render_elapsed = Duration::ZERO;
             let mut waiting = false;
             let result = step.and_then(|()| {
-                if !active.wants_pointer_lock() && mouse.relative_mouse_mode(&window) {
+                if (!active.wants_pointer_lock() || slow_banner)
+                    && mouse.relative_mouse_mode(&window)
+                {
                     mouse.set_relative_mouse_mode(&window, false);
                 }
                 if !active.ui.open() && !chat.opened() {
@@ -2456,7 +2499,7 @@ fn main() -> Result<()> {
                     has_retained_scene,
                     paused,
                     waiting_connect,
-                    chat.opened() || active.ui.open(),
+                    chat.opened() || active.ui.open() || slow_banner,
                     redraw,
                 );
                 if plan == PresentPlan::Skip {
@@ -2485,6 +2528,7 @@ fn main() -> Result<()> {
                         .hud
                         .extend(chat.frame(&lib, step_size, &font).hud);
                 } else if active.ui.open()
+                    || slow_banner
                     || active.ui.timeout().is_some()
                     || (lib.settings.prefs.show_fps && active.fps > 0)
                     || lib.settings.prefs.show_overlay_hint
@@ -2509,6 +2553,7 @@ fn main() -> Result<()> {
                             fullscreen: window.fullscreen_state() != FullscreenType::Off,
                             focused: focused && visible,
                             locked: focused && visible && mouse.relative_mouse_mode(&window),
+                            slow_banner,
                             voice: overlay::VoiceSnapshot {
                                 capturing: voice.is_capturing(),
                                 local_talking: voice.local_talking(),

@@ -235,6 +235,7 @@ final class PlayerView: NSView {
   private var inputWords = [UInt32](repeating: 0, count: 32)
   private var voiceScratch = [UInt8](repeating: 0, count: 600)
   private var lastPointerReport: (Bool, Bool, Bool)?
+  private var reportedSlow = false
   var game: Game!
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
@@ -247,6 +248,7 @@ final class PlayerView: NSView {
   var playerRowsMode: (() -> UInt8)?
   var onStatus: ((Multiplayer) -> Void)?
   var onFps: ((Int) -> Void)?
+  var onSlow: ((Bool) -> Void)?
   var playing = true {
     didSet {
       if !playing {
@@ -492,7 +494,9 @@ final class PlayerView: NSView {
     last = nil
     if !focused || docked { clearInput() }
     // A connected player must keep stepping for other participants.
-    display?.isPaused = !online && (!focused || !playing || docked)
+    let shouldPause = !online && (!focused || !playing || docked)
+    display?.isPaused = shouldPause
+    if let player { iris_set_paused(player, shouldPause) }
     reportPointerState()
   }
   deinit { disableBackgroundStepping() }
@@ -503,8 +507,12 @@ final class PlayerView: NSView {
     clearInput()
     audio?.stop()
     audio = nil
+    let wasSlow = reportedSlow
+    reportedSlow = false
+    onSlow?(false)
     guard let p = player else { return nil }
     player = nil
+    if wasSlow { iris_cancel(p) }
     if clearAutostart { iris_deactivate_host_autostart(p) }
     return iris_close(p).map(takeString)
   }
@@ -636,9 +644,11 @@ final class PlayerView: NSView {
     let visible = window.occlusionState.contains(.visible) && !window.isMiniaturized
     let active = playing && !docked && window.isKeyWindow && visible
     if !active && !online {
+      iris_set_paused(player, true)
       last = nil
       return
     }
+    iris_set_paused(player, false)
     lastStepWall = CACurrentMediaTime()
     let dt = min(100, max(1, (now - (last ?? now - 1 / 60)) * 1000))
     last = now
@@ -721,10 +731,16 @@ final class PlayerView: NSView {
         renderWidth, renderHeight, Float(scale), &hasAudio, &stepFlags)
     }
     if let failure { onExit?(takeString(failure)); return }
+    let slow = iris_busy_ms(player) >= 4000
+    if slow != reportedSlow {
+      reportedSlow = slow
+      if slow { unlock() }
+      onSlow?(slow)
+    }
     if visible && (stepFlags & 1) != 0 {
       sampleFps(at: now)
     }
-    wantsPointerLock = game.manifest.pointerLock && (stepFlags & 2) != 0
+    wantsPointerLock = game.manifest.pointerLock && (stepFlags & 2) != 0 && !slow
     if !wantsPointerLock { unlock() }
     reportPointerState()
     if active && (stepFlags & 16) != 0 { onExit?(nil); return }

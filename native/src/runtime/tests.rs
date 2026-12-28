@@ -227,13 +227,20 @@ fn handles_memory_growth_and_resets_stale_output() {
 }
 
 #[test]
-fn untrusted_pointers_lengths_and_loops_trap() {
+fn untrusted_pointers_lengths_and_loops_stay_interruptible() {
     let mut game = run(&guest("", "(loop br 0)", "")).unwrap();
-    game.credit_ms = 20.0;
+    let frame = game
+        .step_for(&[0; 128], 16.0, |_| vec![], Duration::from_millis(15))
+        .unwrap();
+    assert_eq!(frame.flags, 0);
+    assert!(game.is_stepping());
+    assert!(game.busy_elapsed().is_some());
+    game.cancel();
     let err = game
         .step_for(&[0; 128], 16.0, |_| vec![], Duration::MAX)
         .unwrap_err();
-    assert!(format!("{err:#}").contains("budget"), "{err:#}");
+    assert!(format!("{err:#}").contains("Game stopped"), "{err:#}");
+    assert!(!game.is_stepping());
     for bad in [
         "(i32.store (i32.const 8) (i32.const -4))",
         "(i32.store (i32.const 36) (i32.const 32769))",
@@ -313,9 +320,8 @@ fn large_asset_decoding_resumes_without_banking_fuel_for_saves() -> Result<()> {
         33,
     );
     let game = Runtime::new(&module, 1, &[(1, &vec![1; 2 * 1024 * 1024])], None, 0)?;
-    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
-    assert_eq!(pack_extra_ms(0), 0);
-    assert_eq!(pack_extra_ms(128 * 1024 * 1024), MAX_PACK_EXTRA_MS);
+    assert!(!game.is_stepping());
+    assert!(game.busy_elapsed().is_none());
     Ok(())
 }
 
@@ -338,8 +344,8 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
     let first = game.step_for(&[9; 128], 16.0, |_| vec![], Duration::ZERO)?;
     assert_eq!(first.flags, STEP_POINTER_LOCK);
     assert!(game.is_stepping());
+    assert!(game.busy_elapsed().is_some());
     assert!(game.save()?.is_none());
-    let credit = game.credit_ms;
     while game.is_stepping() {
         let frame = game.step(&[7; 128], 16.0, |_| panic!("inbox consumed twice"))?;
         assert_eq!(
@@ -351,7 +357,7 @@ fn suspended_step_keeps_one_input_and_hides_partial_output() -> Result<()> {
             }
         );
     }
-    assert!(game.credit_ms < credit);
+    assert!(game.busy_elapsed().is_none());
     assert_eq!(game.save()?.unwrap(), [9; 4]);
     Ok(())
 }
@@ -370,40 +376,68 @@ fn restoring_a_world_is_metered_separately_from_init() -> Result<()> {
               (i32.load8_u (i32.const 768)))"#,
     );
     let game = Runtime::new(&module, 1, &[], Some(&[1]), 0)?;
-    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
+    assert!(!game.is_stepping());
     Ok(())
 }
 
 #[test]
-fn a_step_may_open_a_whole_level_but_a_game_that_never_ends_it_is_stopped() -> Result<()> {
-    let game = guest(
+fn slow_and_stuck_games_yield_pause_and_cancel_cleanly() -> Result<()> {
+    // 1. An infinite loop inside init() cancels immediately via CancelToken.
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        trigger.cancel();
+    });
+    let stuck_init = guest("(loop br 0)", "", "");
+    let init_err = Runtime::with_options(
+        &stuck_init,
+        1,
+        &[],
+        None,
+        0,
+        DEFAULT_MEMORY_MIB,
+        None,
+        cancel,
+    )
+    .err()
+    .expect("cancelled init must return an error");
+    stopper.join().unwrap();
+    assert!(format!("{init_err:#}").contains("Game stopped"), "{init_err:#}");
+
+    // 2. An infinite loop inside step() yields cleanly, pauses without trapping, and exits on Drop.
+    let code = guest(
         "",
-        r#"(local $n i32)
-           (local.set $n (i32.load8_u (i32.const 128)))
-           (loop $work
-               (if (local.get $n) (then
-                   (memory.fill (i32.const 1024) (i32.const 0) (i32.const 8))
-                   (local.set $n (i32.sub (local.get $n) (i32.const 1)))
-                   (br $work))))
-           (if (i32.eq (i32.load8_u (i32.const 129)) (i32.const 1)) (then (loop br 0)))"#,
+        r#"(if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 1)) (then (loop br 0)))"#,
         "",
     );
-    let mut game = run(&game)?;
-    assert_eq!(game.credit_ms, MAX_STEP_CREDIT_MS);
-    // Light steps keep full burst credit; a step that never ends hits the epoch deadline.
-    game.step(&[3; 128], 16.0, |_| vec![])?;
-    assert!(game.credit_ms > MAX_STEP_CREDIT_MS - 10.0);
-    game.credit_ms = 25.0;
+    let mut game = run(&code)?;
+    game.step(&[0; 128], 16.0, |_| vec![])?;
     let mut stuck = [0u8; 128];
-    stuck[1] = 1;
-    let error = loop {
-        match game.step_for(&stuck, 16.0, |_| vec![], Duration::from_millis(15)) {
-            Ok(frame) => assert_eq!(frame.flags, 0),
-            Err(error) => break error,
-        }
-    };
-    assert!(format!("{error:#}").contains("budget"), "{error:#}");
-    assert!(!game.is_stepping());
+    stuck[0] = 1;
+    let yielded = game.step_for(&stuck, 16.0, |_| vec![], Duration::from_millis(15))?;
+    assert_eq!(yielded.flags, 0);
+    assert!(game.is_stepping());
+    game.set_paused(true);
+    let still_yielded = game.step_for(&stuck, 16.0, |_| vec![], Duration::from_millis(15))?;
+    assert_eq!(still_yielded.flags, 0);
+    assert!(game.is_stepping());
+    // Dropping while paused mid-infinite-loop must wake, interrupt, and join promptly.
+    drop(game);
+
+    // 3. Non-blocking begin_save() yields on slow write_save() and cancels cleanly on Drop.
+    let stuck_save = guest(
+        "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 4))",
+        "",
+        r#"(func (export "write_save") (result i32) (loop br 0) i32.const 0)"#,
+    );
+    let mut saving_game = run(&stuck_save)?;
+    assert!(saving_game.begin_save());
+    assert!(saving_game.is_stepping());
+    let frame = saving_game.step_for(&[0; 128], 16.0, |_| vec![], Duration::from_millis(15))?;
+    assert_eq!(frame.flags, 0);
+    assert!(saving_game.is_stepping());
+    drop(saving_game);
     Ok(())
 }
 

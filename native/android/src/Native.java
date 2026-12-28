@@ -9,6 +9,8 @@ final class Native {
     static native long open(Surface surface, String root, String id, String mode);
     static native void host(long handle, String action, int limit);
     static native int frame(long handle, ByteBuffer input, float dt, int width, int height, float scale);
+    static native int busyMs(long handle);
+    static native void setPaused(long handle, boolean paused);
     static native void mix(long handle, ByteBuffer pcm, int frames);
     static native byte[] status(long handle, boolean players);
     static native byte[] chatMessages(long handle);

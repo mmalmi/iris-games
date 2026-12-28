@@ -24,6 +24,7 @@ pub struct HudContext<'a> {
     pub fullscreen: bool,
     pub focused: bool,
     pub locked: bool,
+    pub slow_banner: bool,
     pub voice: VoiceSnapshot,
     pub voice_error: Option<&'a str>,
 }
@@ -114,6 +115,7 @@ pub enum Action {
     CycleMic,
     ChatSend,
     ClickToPlay,
+    WaitSlow,
 }
 
 pub struct Overlay {
@@ -140,6 +142,8 @@ pub struct Overlay {
     hud_hits: Vec<(Action, [f32; 4])>,
     offset: usize,
     toast: Option<(String, Instant)>,
+    slow_snooze_until: Option<Instant>,
+    slow_banner_visible: bool,
 }
 
 pub fn count(status: &Status) -> usize {
@@ -218,7 +222,32 @@ impl Overlay {
             hud_hits: Vec::new(),
             offset: 0,
             toast: None,
+            slow_snooze_until: None,
+            slow_banner_visible: false,
         }
+    }
+
+    pub fn snooze_slow(&mut self) {
+        self.slow_snooze_until = Some(Instant::now() + Duration::from_secs(15));
+    }
+
+    pub fn clear_slow_snooze(&mut self) {
+        self.slow_snooze_until = None;
+    }
+
+    pub fn show_slow_banner(&self, busy_elapsed: Option<Duration>) -> bool {
+        busy_elapsed.is_some_and(|d| d >= Duration::from_secs(4))
+            && self
+                .slow_snooze_until
+                .is_none_or(|until| Instant::now() >= until)
+    }
+
+    pub fn sync_slow_banner(&mut self, visible: bool) -> bool {
+        if self.slow_banner_visible == visible {
+            return false;
+        }
+        self.slow_banner_visible = visible;
+        true
     }
 
     pub fn open(&self) -> bool {
@@ -1751,6 +1780,60 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             }
         }
     }
+    if ctx.slow_banner && !ui.open() {
+        let msg = "Game is taking a while…";
+        let wait_lbl = "Wait";
+        let stop_lbl = "Stop";
+        let msg_w: f32 = msg
+            .chars()
+            .map(|ch| font.metrics(ch, 13.).advance_width)
+            .sum();
+        let wait_w: f32 = wait_lbl
+            .chars()
+            .map(|ch| font.metrics(ch, 12.).advance_width)
+            .sum::<f32>()
+            + 24.;
+        let stop_w: f32 = stop_lbl
+            .chars()
+            .map(|ch| font.metrics(ch, 12.).advance_width)
+            .sum::<f32>()
+            + 24.;
+        let bar_w = (msg_w + wait_w + stop_w + 46.).min((w - 24.).max(220.));
+        let bx = ((w - bar_w) * 0.5).max(12.);
+        let by = 12.;
+        let bh = 38.;
+        p.card([bx, by, bar_w, bh], PANEL, 19);
+        p.strong(
+            bx + 16.,
+            by + 12.,
+            13.,
+            WHITE,
+            msg,
+            (bar_w - wait_w - stop_w - 36.).max(40.),
+        );
+        let stop_rect = [bx + bar_w - stop_w - 8., by + 6., stop_w, 26.];
+        let wait_rect = [stop_rect[0] - wait_w - 6., by + 6., wait_w, 26.];
+        p.pill(wait_rect, 0x33ffffff);
+        p.strong(
+            wait_rect[0] + 12.,
+            wait_rect[1] + 6.,
+            12.,
+            WHITE,
+            wait_lbl,
+            wait_w - 16.,
+        );
+        p.pill(stop_rect, 0x447171f8);
+        p.strong(
+            stop_rect[0] + 12.,
+            stop_rect[1] + 6.,
+            12.,
+            BAD,
+            stop_lbl,
+            stop_w - 16.,
+        );
+        ui.hud_hits.push((Action::WaitSlow, wait_rect));
+        ui.hud_hits.push((Action::Quit, stop_rect));
+    }
     if let Some((text, end)) = &ui.toast {
         if *end > Instant::now() {
             let width = text
@@ -2069,6 +2152,7 @@ impl Game {
                 };
                 return lib.relaunch(&self.id, mode).map(Some);
             }
+            Action::WaitSlow => self.ui.snooze_slow(),
             Action::Messages | Action::Library | Action::Quit | Action::Fullscreen => {
                 unreachable!("window command")
             }
@@ -2136,6 +2220,7 @@ mod tests {
                         fullscreen: false,
                         focused: true,
                         locked: false,
+                        slow_banner: false,
                         voice: VoiceSnapshot::default(),
                         voice_error: None,
                     },
@@ -2179,6 +2264,7 @@ mod tests {
                     fullscreen: false,
                     focused: true,
                     locked: false,
+                    slow_banner: false,
                     voice: VoiceSnapshot::default(),
                     voice_error: None,
                 },
@@ -2275,6 +2361,7 @@ mod tests {
                 fullscreen: false,
                 focused: true,
                 locked: false,
+                slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
             },
@@ -2302,6 +2389,7 @@ mod tests {
                 fullscreen: false,
                 focused: true,
                 locked: false,
+                slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
             },
@@ -2325,6 +2413,7 @@ mod tests {
                 fullscreen: false,
                 focused: true,
                 locked: false,
+                slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
             },
@@ -2336,6 +2425,32 @@ mod tests {
                 .iter()
                 .any(|h| matches!(h, Hud::Text { text, .. } if text == "Copy world link"))
         );
+
+        // Slow-step banner draws Wait and Stop targets while the overlay menu is closed.
+        game.overlay(Page::Hidden);
+        assert!(game.ui.show_slow_banner(Some(Duration::from_secs(5))));
+        game.frame.clear();
+        draw(
+            &mut game,
+            &lib,
+            (1024, 680),
+            &font,
+            HudContext {
+                status: None,
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                slow_banner: true,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+            },
+        );
+        assert!(game.ui.hud_hits.iter().any(|(id, _)| *id == Action::WaitSlow));
+        assert!(game.ui.hud_hits.iter().any(|(id, _)| *id == Action::Quit));
+        game.ui.snooze_slow();
+        assert!(!game.ui.show_slow_banner(Some(Duration::from_secs(5))));
+        game.ui.clear_slow_snooze();
+        assert!(game.ui.show_slow_banner(Some(Duration::from_secs(5))));
         Ok(())
     }
 }

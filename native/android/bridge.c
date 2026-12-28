@@ -12,6 +12,8 @@ extern char *ig_request(const char *, const char *, const char *);
 extern void *ig_open(void *, const char *, const char *, const char *, char **);
 extern char *ig_host(void *, const char *, uint16_t);
 extern char *ig_frame(void *, const uint8_t *, float, uint32_t, uint32_t, float, uint32_t *);
+extern uint32_t ig_busy_ms(const void *);
+extern void ig_set_paused(const void *, bool);
 extern void ig_mix(void *, float *, size_t);
 extern char *ig_status(void *, bool);
 extern char *ig_chat_messages(void *);
@@ -116,6 +118,16 @@ jint API(frame)(JNIEnv *env, jclass cls, jlong handle, jobject input, jfloat dt,
     uint32_t flags = 0;
     check(env, ig_frame(p->game, bytes, dt, w, h, scale, &flags));
     return (jint)flags;
+}
+
+jint API(busyMs)(JNIEnv *env, jclass cls, jlong handle) {
+    Player *p = (Player *)(intptr_t)handle;
+    return p ? (jint)ig_busy_ms(p->game) : 0;
+}
+
+void API(setPaused)(JNIEnv *env, jclass cls, jlong handle, jboolean paused) {
+    Player *p = (Player *)(intptr_t)handle;
+    if (p) ig_set_paused(p->game, paused != 0);
 }
 
 void API(mix)(JNIEnv *env, jclass cls, jlong handle, jobject pcm, jint frames) {

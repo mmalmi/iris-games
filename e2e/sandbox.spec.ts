@@ -504,6 +504,47 @@ test('a stopped game offers a refresh that starts it again', async ({ page }) =>
   await expect(alert).toBeHidden()
 })
 
+test('a slow step shows a non-blocking banner instead of killing the game', async ({ page }) => {
+  await page.addInitScript(() => {
+    const Native = window.Worker
+    let stallSteps = false
+    window.Worker = class extends Native {
+      override postMessage(message: unknown, transfer?: StructuredSerializeOptions | Transferable[]) {
+        if (stallSteps && (message as { type?: string })?.type === 'step') {
+          return
+        }
+        return super.postMessage(message, transfer as Transferable[])
+      }
+    }
+    Object.assign(window, {
+      setStallSteps: (next: boolean) => {
+        stallSteps = next
+      },
+    })
+  })
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.evaluate(() => (window as unknown as { setStallSteps(next: boolean): void }).setStallSteps(true))
+  const banner = page.getByRole('status')
+  await expect(banner).toContainText('Game is taking a while…', { timeout: 7000 })
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath('slow-banner.png') })
+  await banner.getByRole('button', { name: 'Wait', exact: true }).click()
+  await expect(banner).toBeHidden()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  // Reload and verify Stop cleanly terminates a stalled game.
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await page.evaluate(() => (window as unknown as { setStallSteps(next: boolean): void }).setStallSteps(true))
+  await expect(banner).toContainText('Game is taking a while…', { timeout: 7000 })
+  await banner.getByRole('button', { name: 'Stop', exact: true }).click()
+  const alert = page.getByRole('alert')
+  await expect(alert).toContainText('Game stopped')
+  await expect(alert).toContainText('Stopped by player.')
+})
+
 test('rejected local save offers download backup and start fresh recovery', async ({ page }) => {
   // Game writes 4-byte saves, while load_save requires >= 8 bytes (simulates an incompatible older save).
   const { pin } = await setupHapsSandbox([page], undefined, false, false, 8)

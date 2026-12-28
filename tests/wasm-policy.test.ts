@@ -211,11 +211,21 @@ test('bounds module size and section reads and preserves native type checks', ()
   assert.throws(() => checkModule(invalid, 'game'), /invalid module/)
 })
 
-test('worker deadlines belong to one game and settle pending requests on shutdown', async (t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] })
+test('slow worker operations report status without killing the game and settle on stop', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const realNow = performance.now
+  let clock = 1000
+  performance.now = () => clock
+  t.after(() => {
+    performance.now = realNow
+  })
+  const advance = (ms: number) => {
+    clock += ms
+    t.mock.timers.tick(ms)
+  }
   const workers: TestWorker[] = []
   class TestWorker {
-    onmessage?: (event: { data: { type: string } }) => void
+    onmessage?: (event: { data: Record<string, unknown> }) => void
     terminated = false
     constructor() { workers.push(this) }
     postMessage() {}
@@ -228,21 +238,39 @@ test('worker deadlines belong to one game and settle pending requests on shutdow
     else Reflect.deleteProperty(globalThis, 'Worker')
   })
   const stops: string[] = []
-  const game = new SandboxRuntime({ frame() {}, stopped: reason => stops.push(reason) })
+  const slowPhases: Array<string | null> = []
+  const game = new SandboxRuntime(
+    {
+      frame() {},
+      stopped: reason => stops.push(reason),
+      slow: phase => slowPhases.push(phase),
+    },
+    { slowThresholdMs: 4000 },
+  )
   const cancelled = assert.rejects(game.start(fixture(), 1, 0), /cancelled/)
   const started = game.start(fixture(), 2, 0)
+  advance(5000)
+  assert.deepEqual(stops, [])
+  assert.deepEqual(slowPhases, ['init'])
+  assert.ok(workers[0].terminated && !workers[1].terminated)
   workers[1].onmessage!({ data: { type: 'ready' } })
   await started
-  t.mock.timers.tick(8100)
-  assert.deepEqual(stops, [])
   await cancelled
-  assert.ok(workers[0].terminated && !workers[1].terminated)
+  assert.deepEqual(slowPhases, ['init', null])
 
   const save = game.requestSave()
   const load = game.applySave(new Uint8Array([1]))
-  t.mock.timers.tick(2100)
+  const asset = game.deliverAsset(1, new Uint8Array([9]))
+  advance(10_000)
+  assert.deepEqual(stops, [])
+  assert.equal(slowPhases.at(-1), 'save')
+  assert.ok(!workers[1].terminated)
+
+  game.stop()
   assert.equal(await save, null)
   assert.equal(await load, false)
-  assert.deepEqual(stops, ['Game save timed out.'])
+  assert.equal(await asset, false)
+  assert.equal(slowPhases.at(-1), null)
+  assert.deepEqual(stops, [])
   assert.ok(workers[1].terminated)
 })

@@ -191,6 +191,32 @@ unsafe extern "C" fn iris_frame(
     }))
 }
 #[unsafe(no_mangle)]
+unsafe extern "C" fn iris_busy_ms(window: *const Window) -> u32 {
+    if window.is_null() {
+        return 0;
+    }
+    let win = unsafe { &*window };
+    win.player
+        .busy_elapsed()
+        .map_or(0, |d| d.as_millis().min(u128::from(u32::MAX)) as u32)
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_set_paused(window: *const Window, paused: bool) {
+    if window.is_null() {
+        return;
+    }
+    let win = unsafe { &*window };
+    win.player.set_paused(paused);
+}
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_cancel(window: *const Window) {
+    if window.is_null() {
+        return;
+    }
+    let win = unsafe { &*window };
+    win.player.cancel();
+}
+#[unsafe(no_mangle)]
 unsafe extern "C" fn iris_redraw(window: *mut Window, width: u32, height: u32, scale: f32) -> Text {
     error(guard(|| {
         let win = unsafe { &mut *window };

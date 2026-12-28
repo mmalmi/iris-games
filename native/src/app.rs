@@ -9,7 +9,7 @@ use crate::{
         host_session::{self, HOST_SESSION_TTL_MS, HostLease, StoredHostSession},
     },
     package::{LazyAsset, LazyAssets, Package},
-    runtime::Runtime,
+    runtime::{CancelToken, Runtime},
     store::Reader,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -374,6 +374,7 @@ pub struct Player {
     social_graph_account: Option<String>,
     social_graph: Option<crate::social::GameSocialSnapshot>,
     profiles: profiles::Profiles,
+    cancel: CancelToken,
     engine: Option<Runtime>,
     save_path: PathBuf,
     network: Option<Session>,
@@ -424,7 +425,16 @@ impl Player {
         package: Package,
         saves: &Path,
         mode: &str,
+        join: JoinOptions,
+    ) -> Result<Self> {
+        Self::new_with_cancel(package, saves, mode, join, CancelToken::new())
+    }
+    pub fn new_with_cancel(
+        package: Package,
+        saves: &Path,
+        mode: &str,
         mut join: JoinOptions,
+        cancel: CancelToken,
     ) -> Result<Self> {
         let host_config = join.host_config.take();
         let mut seed = rand::random();
@@ -575,6 +585,7 @@ impl Player {
             social_graph: None,
             profiles: profiles::Profiles::default(),
             permissions,
+            cancel,
             engine: None,
             save_path,
             network,
@@ -742,7 +753,10 @@ impl Player {
             .saves_dir
             .parent()
             .map(|root| root.join("Cache").join("wasm"));
-        self.engine = Some(Runtime::with_memory_limit_and_cache(
+        if self.engine.take().is_some() {
+            self.cancel = CancelToken::new();
+        }
+        self.engine = Some(Runtime::with_options(
             source,
             seed,
             &assets,
@@ -750,6 +764,7 @@ impl Player {
             role,
             package.manifest.memory_mib,
             cache_dir.as_deref(),
+            self.cancel.clone(),
         )?);
         // The guest owns the loaded packs now. Keep only lazy assets and the running instance.
         self.lazy_assets = self.package.take().unwrap().into_lazy_assets();
@@ -1228,6 +1243,21 @@ impl Player {
     pub fn is_stepping(&self) -> bool {
         self.engine.as_ref().is_some_and(Runtime::is_stepping)
     }
+    pub fn busy_elapsed(&self) -> Option<Duration> {
+        self.engine.as_ref().and_then(Runtime::busy_elapsed)
+    }
+    pub fn set_paused(&self, paused: bool) {
+        self.cancel.set_paused(paused);
+        if let Some(engine) = &self.engine {
+            engine.set_paused(paused);
+        }
+    }
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+        if let Some(engine) = &self.engine {
+            engine.cancel();
+        }
+    }
     pub fn players(&self) -> Vec<crate::net::roster::PlayerRow> {
         self.network
             .as_ref()
@@ -1331,6 +1361,13 @@ impl Player {
                 },
                 frame,
             )?;
+        if let Some(save_res) = self
+            .engine
+            .as_mut()
+            .and_then(Runtime::take_completed_save)
+        {
+            self.persist_save_bytes(save_res?)?;
+        }
         if let Some(net) = &mut self.network {
             net.send(&frame.net)?;
             net.resolve_hud(&mut frame.hud);
@@ -1349,8 +1386,13 @@ impl Player {
             self.mixer.lock().unwrap().push(frame);
         }
         self.dirty |= frame.flags & 4 != 0;
-        if self.dirty && self.last_save.elapsed() >= Duration::from_secs(3) {
-            self.save()?
+        if self.dirty
+            && !self.is_stepping()
+            && self.last_save.elapsed() >= Duration::from_secs(3)
+            && (self.network.is_none() || self.host_record.is_some())
+            && let Some(engine) = self.engine.as_mut()
+        {
+            engine.begin_save();
         }
         Ok(())
     }
@@ -1362,20 +1404,13 @@ impl Player {
         file.persist(path)?;
         Ok(())
     }
-    pub fn save(&mut self) -> Result<()> {
-        if self.is_stepping() {
-            return Ok(());
-        }
+    fn persist_save_bytes(&mut self, data: Option<Vec<u8>>) -> Result<()> {
         if self.network.is_some() {
             if let Some(rec) = self.host_record.as_mut() {
                 let now = host_session::now_ms().max(1);
                 rec.updated_at = now;
                 rec.expires_at = now.saturating_add(HOST_SESSION_TTL_MS);
                 let _ = host_session::save(&self.saves_dir, &self.package_id, rec);
-                let data = match &mut self.engine {
-                    Some(w) => w.save()?,
-                    None => None,
-                };
                 if let Some(bytes) = data {
                     let target = host_session::host_save_path(&self.saves_dir, &self.package_id);
                     Self::write_save_file(&target, &bytes)?;
@@ -1385,16 +1420,33 @@ impl Player {
             }
             return Ok(());
         }
-        let data = match &mut self.engine {
-            Some(w) => w.save()?,
-            None => None,
-        };
         if let Some(bytes) = data {
             Self::write_save_file(&self.save_path, &bytes)?;
         }
         self.last_save = Instant::now();
         self.dirty = false;
         Ok(())
+    }
+    pub fn save(&mut self) -> Result<()> {
+        if let Some(save_res) = self
+            .engine
+            .as_mut()
+            .and_then(Runtime::take_completed_save)
+        {
+            self.persist_save_bytes(save_res?)?;
+            return Ok(());
+        }
+        if self.is_stepping() || self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        if self.network.is_some() && self.host_record.is_none() {
+            return Ok(());
+        }
+        let data = match &mut self.engine {
+            Some(w) => w.save()?,
+            None => None,
+        };
+        self.persist_save_bytes(data)
     }
 }
 
