@@ -1,30 +1,96 @@
 use anyhow::{Context, Result, bail, ensure};
-use iris_games::{address::Address, app, package::Package};
+use iris_games::{address::Address, app, covers, package::Package};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    time::Instant,
 };
+
+#[derive(Clone)]
+pub struct CoverImage {
+    pub key: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<Vec<u8>>,
+}
 
 #[derive(Clone)]
 pub struct Item {
     pub title: String,
+    pub objective: String,
     pub detail: String,
+    pub publisher: String,
+    pub version: String,
+    pub updated_label: Option<String>,
     pub path: String,
+    pub net_mode: String,
+    pub web_link: Option<String>,
+    pub builtin: bool,
     pub can_host: bool,
     pub remote: bool,
+    pub cover: Option<CoverImage>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityItem {
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub url: Option<String>,
+    pub expires: u64,
+    pub host: Option<String>,
+    pub host_badge: Option<String>,
+    pub access: Option<String>,
+    pub players: Option<u64>,
+    pub max_players: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewKind {
+    Library,
+    Store,
+    Listing(String),
+    Publisher(String),
+    Activity(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadingView {
+    pub title: String,
+    pub stage: String,
+    pub detail: String,
+    pub fraction: Option<f32>,
+    pub elapsed_secs: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalInvitePrompt {
+    pub game_index: usize,
+    pub game_path: String,
+    pub title: String,
+    pub net_mode: String,
+    pub web_link: Option<String>,
+    pub draft: String,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]
 struct NavEntry {
+    view: ViewKind,
     title: String,
     games: Vec<Item>,
+    activity: Vec<ActivityItem>,
     featured: Vec<usize>,
     featured_index: usize,
     query: String,
     selected: usize,
+    scroll_y: f32,
 }
 
 pub struct Launch {
@@ -50,11 +116,22 @@ pub struct SessionIssue {
     fetch: Option<Receiver<Result<Value>>>,
 }
 
+struct ResolveReply {
+    data: Value,
+    covers: Vec<Option<CoverImage>>,
+}
+
 struct Pending {
-    request: Receiver<Result<Value>>,
+    request: Receiver<Result<ResolveReply>>,
+    control: app::LoadControl,
+    label: String,
+    started: Instant,
     address: String,
     search: String,
     host: bool,
+    activity_section: Option<String>,
+    target_view: Option<ViewKind>,
+    replace_current: bool,
 }
 
 pub struct Library {
@@ -66,20 +143,31 @@ pub struct Library {
     pub lobby: Option<iris_games::lobby::Lobby>,
     pub draft: String,
     root: PathBuf,
+    pub view: ViewKind,
     pub title: String,
     pub query: String,
     pub notice: String,
     pub games: Vec<Item>,
+    pub activity: Vec<ActivityItem>,
     pub featured: Vec<usize>,
     pub featured_index: usize,
     pub selected: usize,
+    pub scroll_y: f32,
+    pub listing_sessions: Vec<ActivityItem>,
+    pub listing_sessions_loading: bool,
+    listing_sessions_path: Option<String>,
+    listing_sessions_rx: Option<Receiver<(String, Vec<ActivityItem>)>>,
+    pub invite_prompt: Option<LocalInvitePrompt>,
     pending: Option<Pending>,
     invitation: Option<Launch>,
     pub issue: Option<SessionIssue>,
     history: Vec<NavEntry>,
     history_index: usize,
     cached_explore: Option<(String, Vec<Item>, Vec<usize>)>,
-    cached_pages: HashMap<String, (String, Vec<Item>)>,
+    cached_pages: HashMap<String, (ViewKind, String, Vec<Item>)>,
+    cached_activity: Option<Vec<ActivityItem>>,
+    cached_listing_sessions: HashMap<String, Vec<ActivityItem>>,
+    cover_gen: u64,
 }
 
 fn builtin() -> Result<Package> {
@@ -98,7 +186,7 @@ fn builtin() -> Result<Package> {
     )
 }
 
-fn local_preview(folder: &Path) -> Result<Item> {
+fn local_preview(folder: &Path, link: String) -> Result<Item> {
     let path = folder.join("game.json");
     ensure!(
         path.symlink_metadata()?.is_file(),
@@ -109,12 +197,21 @@ fn local_preview(folder: &Path) -> Result<Item> {
         .take(4097)
         .read_to_end(&mut bytes)?;
     let spec = iris_games::package::manifest(&bytes)?;
+    let web_link = (!link.is_empty()).then_some(link);
     Ok(Item {
         title: spec.title,
+        objective: spec.objective.clone(),
         detail: spec.objective,
+        publisher: String::new(),
+        version: String::new(),
+        updated_label: None,
         can_host: spec.multiplayer,
+        net_mode: spec.net_mode,
+        web_link,
+        builtin: false,
         path: folder.file_name().unwrap().to_string_lossy().into(),
         remote: false,
+        cover: None,
     })
 }
 
@@ -161,12 +258,128 @@ fn format_updated_date(unix_sec: u64, now_sec: u64) -> Option<String> {
     }
 }
 
+pub fn now_unix_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub fn is_address(text: &str) -> bool {
     text.is_empty()
         || text.starts_with("npub1")
         || text.starts_with("nhash1")
         || text.contains('/')
         || text.starts_with(['#', '?'])
+}
+
+pub fn is_watch_url(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix("https://games.iris.to/#watch=")
+        .or_else(|| trimmed.strip_prefix("games.iris.to/#watch="))?;
+    if !rest.is_empty()
+        && rest.len() <= 240
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        Some(format!("https://games.iris.to/#watch={rest}"))
+    } else {
+        None
+    }
+}
+
+pub fn web_url_for_path(path: &str) -> String {
+    if path.starts_with("nhash1") {
+        format!("https://games.iris.to/#/{path}")
+    } else {
+        format!("https://games.iris.to/{path}")
+    }
+}
+
+fn parse_activity_items(data: &Value) -> Vec<ActivityItem> {
+    let Some(items) = data["activity"].as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|row| {
+            let kind = row["kind"].as_str()?.to_owned();
+            let title = row["title"].as_str().unwrap_or_default().to_owned();
+            let detail = row["detail"].as_str().unwrap_or_default().to_owned();
+            let url = row["url"]
+                .as_str()
+                .filter(|u| u.starts_with("https://games.iris.to/"))
+                .map(str::to_owned);
+            let expires = row["expires"].as_u64().unwrap_or(0);
+            let host = row["host"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let host_badge = row["hostBadge"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let access = row["access"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let players = row["players"].as_u64();
+            let max_players = row["maxPlayers"].as_u64();
+            Some(ActivityItem {
+                kind,
+                title,
+                detail,
+                url,
+                expires,
+                host,
+                host_badge,
+                access,
+                players,
+                max_players,
+            })
+        })
+        .collect()
+}
+
+fn filter_sessions_for_listing(
+    items: &[ActivityItem],
+    path: &str,
+    title: &str,
+    now_sec: u64,
+) -> Vec<ActivityItem> {
+    items
+        .iter()
+        .filter(|item| {
+            item.kind == "session"
+                && item.expires > now_sec
+                && item.url.as_deref().is_some_and(|url| {
+                    url.starts_with("https://games.iris.to/")
+                        && (item.title.eq_ignore_ascii_case(title) || url.contains(path))
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+fn decode_covers_off_thread(data: &Value) -> Vec<Option<CoverImage>> {
+    let Some(rows) = data["games"].as_array() else {
+        return Vec::new();
+    };
+    rows.iter()
+        .map(|row| {
+            let b64 = row["cover"].as_str()?;
+            let path = row["path"].as_str().unwrap_or_default();
+            let (width, height, rgba) = covers::decode_cover_rgba(b64, 0)?;
+            Some(CoverImage {
+                key: path.to_owned(),
+                width,
+                height,
+                rgba: Arc::new(rgba),
+            })
+        })
+        .collect()
 }
 
 // Save only the canonical game address from the verified release, never
@@ -215,13 +428,21 @@ impl Library {
             lobby: None,
             draft: String::new(),
             root,
+            view: ViewKind::Library,
             title: String::new(),
             query: String::new(),
             notice: String::new(),
             games: vec![],
+            activity: vec![],
             featured: vec![],
             featured_index: 0,
             selected: 0,
+            scroll_y: 0.0,
+            listing_sessions: Vec::new(),
+            listing_sessions_loading: false,
+            listing_sessions_path: None,
+            listing_sessions_rx: None,
+            invite_prompt: None,
             pending: None,
             invitation: None,
             issue: None,
@@ -229,9 +450,127 @@ impl Library {
             history_index: 0,
             cached_explore: None,
             cached_pages: HashMap::new(),
+            cached_activity: None,
+            cached_listing_sessions: HashMap::new(),
+            cover_gen: 0,
         };
         this.home()?;
         Ok(this)
+    }
+
+    pub fn cover_generation(&self) -> u64 {
+        self.cover_gen
+    }
+
+    pub fn active_view(&self) -> &ViewKind {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.target_view.as_ref())
+            .unwrap_or(&self.view)
+    }
+
+    pub fn is_loading_new_destination(&self) -> bool {
+        self.pending
+            .as_ref()
+            .and_then(|p| p.target_view.as_ref())
+            .is_some_and(|target| target != &self.view)
+    }
+
+    pub fn is_store_section(&self) -> bool {
+        matches!(
+            self.active_view(),
+            ViewKind::Store | ViewKind::Listing(_) | ViewKind::Publisher(_)
+        )
+    }
+
+    pub fn heading(&self) -> &str {
+        match self.active_view() {
+            ViewKind::Library => "My games",
+            ViewKind::Store => {
+                if self.view == ViewKind::Store && !self.title.is_empty() {
+                    &self.title
+                } else {
+                    "Store"
+                }
+            }
+            ViewKind::Activity(sec) => match sec.as_str() {
+                "session" => "Open sessions",
+                "live" => "Live streams",
+                _ => "Activity",
+            },
+            ViewKind::Listing(_) | ViewKind::Publisher(_) => &self.title,
+        }
+    }
+
+    pub fn page_web_url(&self) -> Option<String> {
+        match &self.view {
+            ViewKind::Listing(path) | ViewKind::Publisher(path) if !path.is_empty() => {
+                Some(web_url_for_path(path))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn can_refresh(&self) -> bool {
+        matches!(self.view, ViewKind::Store | ViewKind::Activity(_))
+    }
+
+    pub fn scroll_by(&mut self, delta: f32, max_scroll: f32) {
+        self.scroll_y = (self.scroll_y + delta).clamp(0.0, max_scroll.max(0.0));
+    }
+
+    pub fn visible_game_indices(&self) -> Vec<usize> {
+        let q = self.query.trim();
+        if q.is_empty() || is_address(q) || matches!(self.view, ViewKind::Listing(_)) {
+            return (0..self.games.len()).collect();
+        }
+        let needle = q.to_lowercase();
+        self.games
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                item.title.to_lowercase().contains(&needle)
+                    || item.publisher.to_lowercase().contains(&needle)
+                    || item.objective.to_lowercase().contains(&needle)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn visible_activity_indices(&self, now_sec: u64) -> Vec<usize> {
+        let section = match &self.view {
+            ViewKind::Activity(s) => s.as_str(),
+            _ => return Vec::new(),
+        };
+        let q = self.query.trim().to_lowercase();
+        self.activity
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                if item.expires > 0 && item.expires <= now_sec {
+                    return false;
+                }
+                let kind_ok = match section {
+                    "" => true,
+                    "session" => item.kind == "session",
+                    "live" => item.kind == "live" || item.kind == "stream",
+                    other => item.kind == other,
+                };
+                if !kind_ok {
+                    return false;
+                }
+                if q.is_empty() || is_address(&q) {
+                    return true;
+                }
+                item.title.to_lowercase().contains(&q)
+                    || item.detail.to_lowercase().contains(&q)
+                    || item
+                        .host
+                        .as_deref()
+                        .is_some_and(|h| h.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
     }
 
     pub fn poll_updates(&mut self, playing_game: bool) -> bool {
@@ -282,35 +621,48 @@ impl Library {
 
     fn save_current_entry(&mut self) {
         if let Some(entry) = self.history.get_mut(self.history_index) {
+            entry.view = self.view.clone();
             entry.title.clone_from(&self.title);
             entry.games.clone_from(&self.games);
+            entry.activity.clone_from(&self.activity);
             entry.featured.clone_from(&self.featured);
             entry.featured_index = self.featured_index;
             entry.query.clone_from(&self.query);
             entry.selected = self.selected;
+            entry.scroll_y = self.scroll_y;
         }
     }
 
-    fn push_entry(&mut self, title: String, games: Vec<Item>, featured: Vec<usize>, query: String) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_entry(
+        &mut self,
+        view: ViewKind,
+        title: String,
+        games: Vec<Item>,
+        activity: Vec<ActivityItem>,
+        featured: Vec<usize>,
+        query: String,
+        scroll_to_top: bool,
+        replace_current: bool,
+    ) {
         self.save_current_entry();
         if let Some(current) = self.history.get_mut(self.history_index)
-            && current.title == title
-            && current.query == query
-            && current.games.len() == games.len()
-            && current
-                .games
-                .iter()
-                .zip(&games)
-                .all(|(a, b)| a.path == b.path && a.remote == b.remote)
+            && (replace_current || (current.view == view && current.title == title))
         {
+            self.view = view;
             self.title = title;
             self.games = games;
+            self.activity = activity;
             self.featured = featured;
             self.featured_index = self
                 .featured_index
                 .min(self.featured.len().saturating_sub(1));
             self.query = query;
             self.selected = self.selected.min(self.games.len().saturating_sub(1));
+            if scroll_to_top {
+                self.scroll_y = 0.0;
+            }
+            self.cover_gen = self.cover_gen.wrapping_add(1);
             self.save_current_entry();
             return;
         }
@@ -318,12 +670,15 @@ impl Library {
             self.history.truncate(self.history_index + 1);
         }
         let entry = NavEntry {
+            view: view.clone(),
             title: title.clone(),
             games: games.clone(),
+            activity: activity.clone(),
             featured: featured.clone(),
             featured_index: 0,
             query: query.clone(),
             selected: 0,
+            scroll_y: 0.0,
         };
         self.history.push(entry);
         if self.history.len() > 40 {
@@ -331,12 +686,16 @@ impl Library {
             self.history.drain(..overflow);
         }
         self.history_index = self.history.len() - 1;
+        self.view = view;
         self.title = title;
         self.games = games;
+        self.activity = activity;
         self.featured = featured;
         self.featured_index = 0;
         self.query = query;
         self.selected = 0;
+        self.scroll_y = 0.0;
+        self.cover_gen = self.cover_gen.wrapping_add(1);
     }
 
     fn apply_history_index(&mut self, next: usize) -> bool {
@@ -344,24 +703,40 @@ impl Library {
             return false;
         };
         self.save_current_entry();
-        self.pending = None;
+        self.cancel_load();
         self.invitation = None;
         self.issue = None;
+        self.invite_prompt = None;
         self.notice.clear();
         self.history_index = next;
+        self.view = entry.view;
         self.title = entry.title;
         self.games = entry.games;
+        self.activity = entry.activity;
         self.featured = entry.featured;
         self.featured_index = entry
             .featured_index
             .min(self.featured.len().saturating_sub(1));
         self.query = entry.query;
         self.selected = entry.selected.min(self.games.len().saturating_sub(1));
+        self.scroll_y = entry.scroll_y;
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        if let ViewKind::Listing(path) = self.view.clone() {
+            if let Some(game) = self.games.first() {
+                let title = game.title.clone();
+                self.start_listing_sessions(&path, &title);
+            }
+        } else {
+            self.clear_listing_sessions();
+        }
         true
     }
 
     pub fn current_featured(&self) -> Option<(usize, &Item)> {
-        if self.busy() || !self.query.is_empty() || self.featured.is_empty() {
+        if !matches!(self.view, ViewKind::Store)
+            || !self.query.trim().is_empty()
+            || self.featured.is_empty()
+        {
             return None;
         }
         let pos = self.featured_index % self.featured.len();
@@ -372,7 +747,14 @@ impl Library {
     pub fn step_featured(&mut self, delta: isize) {
         let count = self.featured.len();
         if count > 1 {
-            self.featured_index = (self.featured_index as isize + delta).rem_euclid(count as isize) as usize;
+            self.featured_index =
+                (self.featured_index as isize + delta).rem_euclid(count as isize) as usize;
+        }
+    }
+
+    pub fn set_featured(&mut self, index: usize) {
+        if !self.featured.is_empty() {
+            self.featured_index = index % self.featured.len();
         }
     }
 
@@ -384,15 +766,352 @@ impl Library {
         self.can_go_forward() && self.apply_history_index(self.history_index + 1)
     }
 
-    pub fn open_explore(&mut self, refresh: bool) -> Result<()> {
+    pub fn open_store(&mut self, refresh: bool, scroll_to_top: bool) -> Result<()> {
+        self.options = false;
+        self.privacy = false;
+        self.lobby = None;
+        self.invitation = None;
+        self.issue = None;
+        self.invite_prompt = None;
+        self.clear_listing_sessions();
         if !refresh && let Some((title, games, featured)) = self.cached_explore.clone() {
-            self.invitation = None;
-            self.issue = None;
+            self.cancel_load();
             self.notice.clear();
-            self.push_entry(title, games, featured, String::new());
+            self.push_entry(
+                ViewKind::Store,
+                title,
+                games,
+                Vec::new(),
+                featured,
+                String::new(),
+                scroll_to_top,
+                false,
+            );
             return Ok(());
         }
-        self.resolve(String::new(), false)
+        let replace = refresh && matches!(self.view, ViewKind::Store);
+        self.resolve_labeled(
+            String::new(),
+            false,
+            "Loading Store…".into(),
+            None,
+            Some(ViewKind::Store),
+            replace,
+        )
+    }
+
+    pub fn open_listing(&mut self, index: usize) {
+        let Some(game) = self.games.get(index).cloned() else {
+            return;
+        };
+        if !game.remote || game.path.is_empty() {
+            return;
+        }
+        self.cancel_load();
+        self.invitation = None;
+        self.issue = None;
+        self.invite_prompt = None;
+        self.notice.clear();
+        let path = game.path.clone();
+        let title = game.title.clone();
+        self.push_entry(
+            ViewKind::Listing(path.clone()),
+            title.clone(),
+            vec![game],
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            true,
+            false,
+        );
+        self.start_listing_sessions(&path, &title);
+    }
+
+    pub fn open_publisher(&mut self, path: &str, name: &str) -> Result<()> {
+        let npub = path.split('/').next().unwrap_or(path);
+        ensure!(
+            npub.starts_with("npub1") && npub.len() == 63,
+            "Invalid publisher"
+        );
+        self.cancel_load();
+        self.invitation = None;
+        self.issue = None;
+        self.invite_prompt = None;
+        self.clear_listing_sessions();
+        if let Some((view, title, games)) = self.cached_pages.get(npub).cloned() {
+            self.notice.clear();
+            self.push_entry(
+                view,
+                title,
+                games,
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                true,
+                false,
+            );
+            return Ok(());
+        }
+        self.resolve_labeled(
+            npub.to_owned(),
+            false,
+            format!("Loading {name}…"),
+            None,
+            Some(ViewKind::Publisher(npub.to_owned())),
+            false,
+        )
+    }
+
+    pub fn open_activity(&mut self, section: &str, refresh: bool) -> Result<()> {
+        self.options = false;
+        self.privacy = false;
+        self.lobby = None;
+        self.invitation = None;
+        self.issue = None;
+        self.invite_prompt = None;
+        self.clear_listing_sessions();
+        if refresh {
+            self.cached_listing_sessions.clear();
+        }
+        let sec = section.to_owned();
+        if !refresh && let Some(items) = self.cached_activity.clone() {
+            self.cancel_load();
+            self.notice.clear();
+            let title = match section {
+                "session" => "Open sessions",
+                "live" => "Live streams",
+                _ => "Activity",
+            }
+            .to_owned();
+            self.push_entry(
+                ViewKind::Activity(sec),
+                title,
+                Vec::new(),
+                items,
+                Vec::new(),
+                String::new(),
+                true,
+                false,
+            );
+            return Ok(());
+        }
+        let label = match section {
+            "session" => "Loading Open sessions…",
+            "live" => "Loading Live streams…",
+            _ => "Loading Activity…",
+        }
+        .to_owned();
+        let replace = refresh && matches!(self.view, ViewKind::Activity(_));
+        self.resolve_labeled(
+            "#/activity".into(),
+            false,
+            label,
+            Some(sec.clone()),
+            Some(ViewKind::Activity(sec)),
+            replace,
+        )
+    }
+
+    pub fn refresh_current(&mut self) -> Result<()> {
+        match self.view.clone() {
+            ViewKind::Store => self.open_store(true, false),
+            ViewKind::Activity(sec) => self.open_activity(&sec, true),
+            ViewKind::Listing(path) => {
+                self.cached_listing_sessions.remove(&path);
+                if let Some(title) = self.games.first().map(|g| g.title.clone()) {
+                    self.start_listing_sessions(&path, &title);
+                }
+                Ok(())
+            }
+            ViewKind::Publisher(npub) => {
+                self.cached_pages.remove(&npub);
+                let name = self.title.clone();
+                self.open_publisher(&npub, &name)
+            }
+            ViewKind::Library => self.home(),
+        }
+    }
+
+    fn clear_listing_sessions(&mut self) {
+        self.listing_sessions.clear();
+        self.listing_sessions_loading = false;
+        self.listing_sessions_path = None;
+        self.listing_sessions_rx = None;
+    }
+
+    fn start_listing_sessions(&mut self, path: &str, title: &str) {
+        let now = now_unix_sec();
+        if let Some(cached) = self.cached_listing_sessions.get(path) {
+            self.listing_sessions = cached
+                .iter()
+                .filter(|s| s.expires == 0 || s.expires > now)
+                .cloned()
+                .collect();
+            self.listing_sessions_loading = false;
+            self.listing_sessions_path = Some(path.to_owned());
+            self.listing_sessions_rx = None;
+            return;
+        }
+        self.listing_sessions = self
+            .cached_activity
+            .as_deref()
+            .map(|items| filter_sessions_for_listing(items, path, title, now))
+            .unwrap_or_default();
+        self.listing_sessions_path = Some(path.to_owned());
+        let root = self.root.clone();
+        let path_owned = path.to_owned();
+        let title_owned = title.to_owned();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("games-listing-sessions".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let items = app::resolve("#/activity", &root)
+                    .map(|v| parse_activity_items(&v))
+                    .unwrap_or_default();
+                let open =
+                    filter_sessions_for_listing(&items, &path_owned, &title_owned, now_unix_sec());
+                let _ = tx.send((path_owned, open));
+            })
+            .ok();
+        if spawned.is_some() {
+            self.listing_sessions_loading = true;
+            self.listing_sessions_rx = Some(rx);
+        } else {
+            self.listing_sessions_loading = false;
+            self.listing_sessions_rx = None;
+        }
+    }
+
+    pub fn poll_listing_sessions(&mut self) -> bool {
+        let Some(rx) = self.listing_sessions_rx.as_ref() else {
+            return false;
+        };
+        let (path, open) = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                self.listing_sessions_rx = None;
+                self.listing_sessions_loading = false;
+                return true;
+            }
+            Ok(pair) => pair,
+        };
+        self.listing_sessions_rx = None;
+        self.listing_sessions_loading = false;
+        if self.cached_listing_sessions.len() >= 40 {
+            self.cached_listing_sessions.clear();
+        }
+        self.cached_listing_sessions
+            .insert(path.clone(), open.clone());
+        if self.listing_sessions_path.as_deref() == Some(path.as_str()) {
+            self.listing_sessions = open;
+            return true;
+        }
+        false
+    }
+
+    pub fn open_session_link(&mut self, url: &str) -> Result<Option<Launch>> {
+        // Prefer an already-installed matching game for #join= session links so
+        // joining an open session works instantly without re-querying the store.
+        if let Some((base, frag)) = url.split_once('#')
+            && frag.starts_with("join=")
+            && self.root.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&self.root)
+        {
+            for entry in entries.flatten().take(512) {
+                let name = entry.file_name();
+                let id = name.to_string_lossy();
+                if id.len() == 64
+                    && id.bytes().all(|b| b.is_ascii_hexdigit())
+                    && entry.file_type().is_ok_and(|t| t.is_dir())
+                {
+                    let stored = self.link(&id);
+                    if stored == base
+                        && let Ok(parsed) = iris_games::address::parse_invite(url, Some(&stored))
+                        && parsed.same_game
+                        && let Ok(package) = Package::open_installed(&entry.path())
+                        && package.id == id
+                        && package.manifest.multiplayer
+                        && package.manifest.net_mode == "host"
+                    {
+                        return self.prepare(Launch {
+                            package,
+                            mode: parsed.token,
+                            link: stored,
+                        });
+                    }
+                }
+            }
+        }
+        self.resolve_labeled(
+            url.to_owned(),
+            false,
+            "Joining session…".into(),
+            None,
+            None,
+            false,
+        )?;
+        Ok(None)
+    }
+
+    pub fn open_local_invite(&mut self, index: usize) {
+        let Some(item) = self.games.get(index) else {
+            return;
+        };
+        if item.remote || !item.can_host {
+            return;
+        }
+        self.notice.clear();
+        self.invite_prompt = Some(LocalInvitePrompt {
+            game_index: index,
+            game_path: item.path.clone(),
+            title: item.title.clone(),
+            net_mode: item.net_mode.clone(),
+            web_link: item.web_link.clone(),
+            draft: String::new(),
+            error: None,
+        });
+    }
+
+    pub fn submit_local_invite(&mut self) -> Result<Option<Launch>> {
+        let Some(prompt) = self.invite_prompt.as_mut() else {
+            return Ok(None);
+        };
+        let raw = prompt.draft.trim().to_owned();
+        let parsed = match iris_games::address::parse_invite(&raw, prompt.web_link.as_deref()) {
+            Ok(p) => p,
+            Err(err) => {
+                prompt.error = Some(err.to_string());
+                return Ok(None);
+            }
+        };
+        let game_index = prompt.game_index;
+        let game_path = prompt.game_path.clone();
+        self.invite_prompt = None;
+        if parsed.same_game {
+            if self
+                .games
+                .get(game_index)
+                .is_some_and(|g| !g.remote && g.path == game_path)
+            {
+                return self.play(game_index, &parsed.token);
+            }
+            let package = if game_path.is_empty() {
+                builtin()?
+            } else {
+                let pkg = Package::open_installed(&self.root.join(&game_path))?;
+                ensure!(pkg.id == game_path, "Installed game content has changed");
+                pkg
+            };
+            let link = self.link(&package.id);
+            return self.prepare(Launch {
+                package,
+                mode: parsed.token,
+                link,
+            });
+        }
+        self.resolve_labeled(raw, false, "Joining game…".into(), None, None, false)?;
+        Ok(None)
     }
 
     pub fn invitation(&self) -> Option<&str> {
@@ -414,6 +1133,7 @@ impl Library {
         error: String,
     ) {
         self.invitation = None;
+        self.invite_prompt = None;
         self.notice.clear();
         let root = self.root.clone();
         let (tx, rx) = mpsc::channel();
@@ -455,10 +1175,7 @@ impl Library {
         let Ok(data) = reply else {
             return true;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let now = now_unix_sec();
         let excluded_peer = issue
             .mode
             .strip_prefix("#join=")
@@ -596,17 +1313,31 @@ impl Library {
     }
 
     pub fn home(&mut self) -> Result<()> {
+        self.cancel_load();
+        self.options = false;
+        self.privacy = false;
+        self.lobby = None;
         self.invitation = None;
         self.issue = None;
+        self.invite_prompt = None;
+        self.clear_listing_sessions();
         self.notice.clear();
         let mut games = Vec::new();
         let demo = builtin()?;
         games.push(Item {
             title: demo.manifest.title,
+            objective: demo.manifest.objective.clone(),
             detail: demo.manifest.objective,
+            publisher: String::new(),
+            version: String::new(),
+            updated_label: None,
             path: String::new(),
+            net_mode: demo.manifest.net_mode,
+            web_link: None,
+            builtin: true,
             remote: false,
             can_host: false,
+            cover: None,
         });
         if self.root.is_dir() {
             for entry in std::fs::read_dir(&self.root)?.flatten().take(512) {
@@ -616,14 +1347,25 @@ impl Library {
                     && id.len() == 64
                     && id.bytes().all(|b| b.is_ascii_hexdigit())
                     && entry.file_type().is_ok_and(|t| t.is_dir())
-                    && let Ok(item) = local_preview(&entry.path())
                 {
-                    games.push(item);
+                    let link = self.link(&id);
+                    if let Ok(item) = local_preview(&entry.path(), link) {
+                        games.push(item);
+                    }
                 }
             }
         }
         games[1..].sort_by(|a, b| a.title.cmp(&b.title));
-        self.push_entry("Library".into(), games, Vec::new(), String::new());
+        self.push_entry(
+            ViewKind::Library,
+            "Library".into(),
+            games,
+            Vec::new(),
+            Vec::new(),
+            String::new(),
+            true,
+            false,
+        );
         Ok(())
     }
 
@@ -631,35 +1373,130 @@ impl Library {
         self.pending.is_some()
     }
 
-    pub fn select(&mut self, delta: isize) {
-        let n = self.games.len();
-        if n > 0 {
-            self.selected = (self.selected as isize + delta).rem_euclid(n as isize) as usize;
+    pub fn loading_status(&self) -> Option<LoadingView> {
+        let pending = self.pending.as_ref()?;
+        let snap = pending.control.snapshot();
+        let stage = if snap.stage.is_empty() {
+            "Connecting…".to_owned()
+        } else {
+            snap.stage.clone()
+        };
+        let title = if (pending.label == "Opening link…" || pending.label == "Joining session…")
+            && (stage.starts_with("Loading ") || stage.starts_with("Installing "))
+        {
+            stage.clone()
+        } else {
+            pending.label.clone()
+        };
+        Some(LoadingView {
+            title,
+            stage,
+            detail: snap.summary(),
+            fraction: snap.fraction(),
+            elapsed_secs: pending.started.elapsed().as_secs_f32(),
+        })
+    }
+
+    pub fn cancel_load(&mut self) -> bool {
+        if let Some(pending) = self.pending.take() {
+            pending.control.cancel();
+            self.notice.clear();
+            true
+        } else {
+            false
         }
     }
 
+    pub fn select(&mut self, delta: isize) {
+        let visible = self.visible_game_indices();
+        if visible.is_empty() {
+            return;
+        }
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        let next = (pos as isize + delta).rem_euclid(visible.len() as isize) as usize;
+        self.selected = visible[next];
+    }
+
     pub fn resolve(&mut self, text: String, host: bool) -> Result<()> {
-        ensure!(!self.busy(), "Already loading");
+        let trimmed = text.trim();
+        let (label, target_view) = if trimmed.is_empty() {
+            ("Loading Store…".into(), Some(ViewKind::Store))
+        } else if trimmed == "#/activity" {
+            (
+                "Loading Activity…".into(),
+                Some(ViewKind::Activity(String::new())),
+            )
+        } else if let Ok(parsed) = Address::parse(trimmed)
+            && let Some(name) = parsed.name
+        {
+            let pretty: String = name
+                .split('-')
+                .filter(|s| !s.is_empty())
+                .map(|w| {
+                    let mut chars = w.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (format!("Loading {pretty}…"), None)
+        } else {
+            ("Opening link…".into(), None)
+        };
+        self.resolve_labeled(text, host, label, None, target_view, false)
+    }
+
+    fn resolve_labeled(
+        &mut self,
+        text: String,
+        host: bool,
+        label: String,
+        activity_section: Option<String>,
+        target_view: Option<ViewKind>,
+        replace_current: bool,
+    ) -> Result<()> {
         let text = text.trim();
         ensure!(text.len() <= 1024, "Search is too long");
+        let is_activity = text == "#/activity";
         // Literal title searches use the public games filter, never the entered text.
-        let (address, search) = if is_address(text) {
+        let (address, search) = if is_activity {
+            ("#/activity".to_owned(), String::new())
+        } else if is_address(text) {
             Address::parse(text)?;
             (text.to_owned(), String::new())
         } else {
             (String::new(), text.to_lowercase())
         };
         if !host
+            && !is_activity
             && !address.is_empty()
             && !address.ends_with("/play")
             && !address.contains('#')
-            && let Some((title, games)) = self.cached_pages.get(&address).cloned()
+            && let Some((view, title, games)) = self.cached_pages.get(&address).cloned()
         {
+            self.cancel_load();
             self.notice.clear();
             self.query.clear();
-            self.push_entry(title, games, Vec::new(), String::new());
+            self.push_entry(
+                view,
+                title,
+                games,
+                Vec::new(),
+                Vec::new(),
+                String::new(),
+                true,
+                replace_current,
+            );
             return Ok(());
         }
+        self.cancel_load();
+        let control = app::LoadControl::new(&label, "Connecting to relays & peers");
+        let worker_control = control.clone();
         let root = self.root.clone();
         let req_address = address.clone();
         let (tx, request) = mpsc::channel();
@@ -667,16 +1504,34 @@ impl Library {
             .name("games-catalog".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let _ = tx.send(app::resolve(&req_address, &root));
+                let res =
+                    app::resolve_with_progress(&req_address, &root, Some(worker_control.clone()))
+                        .map(|data| {
+                            let covers = if worker_control.is_cancelled() {
+                                Vec::new()
+                            } else {
+                                decode_covers_off_thread(&data)
+                            };
+                            ResolveReply { data, covers }
+                        });
+                let _ = tx.send(res);
             })?;
         self.pending = Some(Pending {
             request,
+            control,
+            label,
+            started: Instant::now(),
             address,
             search,
             host,
+            activity_section,
+            target_view,
+            replace_current,
         });
         self.notice.clear();
-        self.query.clear();
+        if !is_activity {
+            self.query.clear();
+        }
         Ok(())
     }
 
@@ -690,7 +1545,7 @@ impl Library {
             Ok(data) => data,
         };
         let pending = self.pending.take().unwrap();
-        let data = reply?;
+        let ResolveReply { data, mut covers } = reply?;
         if let Some(id) = data["id"].as_str() {
             ensure!(
                 id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -713,14 +1568,40 @@ impl Library {
                 link,
             });
         }
-        let title = data["title"].as_str().unwrap_or("Explore").to_owned();
-        let single_listing = data["path"].as_str().is_some_and(|p| p.contains('/'));
-        let now_sec = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        if data["activity"].is_array() {
+            let items = parse_activity_items(&data);
+            self.cached_activity = Some(items.clone());
+            let section = pending.activity_section.unwrap_or_default();
+            let title = match section.as_str() {
+                "session" => "Open sessions",
+                "live" => "Live streams",
+                _ => "Activity",
+            }
+            .to_owned();
+            self.push_entry(
+                ViewKind::Activity(section),
+                title,
+                Vec::new(),
+                items,
+                Vec::new(),
+                String::new(),
+                true,
+                pending.replace_current,
+            );
+            return Ok(None);
+        }
+        let title = data["title"].as_str().unwrap_or("Store").to_owned();
+        let page_path = data["path"].as_str().unwrap_or_default().to_owned();
+        let single_listing = page_path.contains('/');
+        let now_sec = now_unix_sec();
         let mut games = Vec::new();
-        for row in data["games"].as_array().context("Missing game list")? {
+        for (idx, row) in data["games"]
+            .as_array()
+            .context("Missing game list")?
+            .iter()
+            .enumerate()
+        {
+            let cover = covers.get_mut(idx).and_then(Option::take);
             let item_title = row["title"].as_str().unwrap_or_default();
             if !item_title.to_lowercase().contains(&pending.search) {
                 continue;
@@ -728,16 +1609,17 @@ impl Library {
             let path = row["path"].as_str().context("Invalid game address")?;
             let author = row["publisher"].as_str().unwrap_or("Publisher");
             let objective = row["objective"].as_str().unwrap_or_default();
+            let version = row["version"].as_str().unwrap_or_default().to_owned();
+            let updated_label = row["updatedAt"]
+                .as_u64()
+                .and_then(|ts| format_updated_date(ts, now_sec));
             let mut parts: Vec<String> = vec![author.to_string()];
             if single_listing {
-                if let Some(version) = row["version"].as_str().filter(|v| !v.is_empty()) {
+                if !version.is_empty() {
                     parts.push(format!("v{version}"));
                 }
-                if let Some(updated) = row["updatedAt"]
-                    .as_u64()
-                    .and_then(|ts| format_updated_date(ts, now_sec))
-                {
-                    parts.push(updated);
+                if let Some(updated) = updated_label.as_ref() {
+                    parts.push(updated.clone());
                 }
             }
             if !objective.is_empty() {
@@ -745,15 +1627,21 @@ impl Library {
             }
             games.push(Item {
                 title: item_title.into(),
+                objective: objective.to_owned(),
                 detail: parts.join("  ·  "),
+                publisher: author.to_owned(),
+                version,
+                updated_label,
                 path: path.to_owned(),
+                net_mode: String::new(),
+                web_link: Some(web_url_for_path(path)),
+                builtin: false,
                 remote: true,
                 can_host: false,
+                cover,
             });
         }
-        let featured: Vec<usize> = if pending.search.is_empty()
-            && data["path"].as_str().unwrap_or_default().is_empty()
-        {
+        let featured: Vec<usize> = if pending.search.is_empty() && page_path.is_empty() {
             data["featured"]
                 .as_array()
                 .map(|arr| {
@@ -772,7 +1660,14 @@ impl Library {
         } else {
             Vec::new()
         };
-        if pending.search.is_empty() && data["path"].as_str().unwrap_or_default().is_empty() {
+        let next_view = if page_path.is_empty() {
+            ViewKind::Store
+        } else if single_listing {
+            ViewKind::Listing(page_path.clone())
+        } else {
+            ViewKind::Publisher(page_path.clone())
+        };
+        if pending.search.is_empty() && page_path.is_empty() {
             self.cached_explore = Some((title.clone(), games.clone(), featured.clone()));
         } else if !pending.address.is_empty()
             && !pending.address.ends_with("/play")
@@ -781,18 +1676,36 @@ impl Library {
             if self.cached_pages.len() >= 40 {
                 self.cached_pages.clear();
             }
-            self.cached_pages
-                .insert(pending.address, (title.clone(), games.clone()));
+            self.cached_pages.insert(
+                pending.address,
+                (next_view.clone(), title.clone(), games.clone()),
+            );
         }
-        self.push_entry(title, games, featured, pending.search);
+        let listing_meta = if single_listing {
+            games.first().map(|g| (g.path.clone(), g.title.clone()))
+        } else {
+            None
+        };
+        self.push_entry(
+            next_view,
+            title,
+            games,
+            Vec::new(),
+            featured,
+            pending.search,
+            !pending.replace_current,
+            pending.replace_current,
+        );
+        if let Some((path, title)) = listing_meta {
+            self.start_listing_sessions(&path, &title);
+        } else {
+            self.clear_listing_sessions();
+        }
         Ok(None)
     }
 
     pub fn play(&mut self, index: usize, mode: &str) -> Result<Option<Launch>> {
-        if self.busy() {
-            return Ok(None);
-        }
-        let Some(item) = self.games.get(index) else {
+        let Some(item) = self.games.get(index).cloned() else {
             bail!("Choose a game")
         };
         self.selected = index;
@@ -801,7 +1714,14 @@ impl Library {
                 mode.is_empty() || mode == "host",
                 "Choose the installed game first"
             );
-            self.resolve(format!("{}/play", item.path), mode == "host")?;
+            self.resolve_labeled(
+                format!("{}/play", item.path),
+                mode == "host",
+                format!("Loading {}…", item.title),
+                None,
+                None,
+                false,
+            )?;
             return Ok(None);
         }
         let package = if item.path.is_empty() {
@@ -820,7 +1740,7 @@ impl Library {
     }
 
     pub fn import(&mut self, path: &Path) -> Result<Launch> {
-        ensure!(!self.busy(), "Already loading");
+        self.cancel_load();
         let package = Package::open_for_library(path, &self.root)?;
         package.install(&self.root)?;
         self.home()?;
@@ -829,6 +1749,27 @@ impl Library {
             mode: String::new(),
             link: String::new(),
         })
+    }
+}
+
+#[cfg(test)]
+fn make_pending(
+    request: Receiver<Result<ResolveReply>>,
+    address: String,
+    search: String,
+    host: bool,
+) -> Pending {
+    Pending {
+        request,
+        control: app::LoadControl::new("Loading…", ""),
+        label: "Loading…".into(),
+        started: Instant::now(),
+        address,
+        search,
+        host,
+        activity_section: None,
+        target_view: None,
+        replace_current: false,
     }
 }
 
@@ -859,13 +1800,11 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     assert!(shareable(clean_link));
     assert!(!shareable(&format!("{clean_link}{session}")));
     let (tx, request) = mpsc::channel();
-    tx.send(Ok(json!({"id":package.id,"link":link,"session":session})))?;
-    lib.pending = Some(Pending {
-        request,
-        address: String::new(),
-        search: String::new(),
-        host: false,
-    });
+    tx.send(Ok(ResolveReply {
+        data: json!({"id":package.id,"link":link,"session":session}),
+        covers: Vec::new(),
+    }))?;
+    lib.pending = Some(make_pending(request, String::new(), String::new(), false));
     assert!(lib.poll()?.is_none());
     assert_eq!(lib.invitation(), Some("Test"));
     assert_eq!(lib.link(&package.id), link);
@@ -886,13 +1825,11 @@ fn resolved_invite_requires_join_and_never_saves_the_secret() -> Result<()> {
     assert!(lib.join().is_none());
     for mode in ["host", "#save=bad", ""] {
         let (tx, request) = mpsc::channel();
-        tx.send(Ok(json!({"id":package.id,"link":link,"session":mode})))?;
-        lib.pending = Some(Pending {
-            request,
-            address: String::new(),
-            search: String::new(),
-            host: false,
-        });
+        tx.send(Ok(ResolveReply {
+            data: json!({"id":package.id,"link":link,"session":mode}),
+            covers: Vec::new(),
+        }))?;
+        lib.pending = Some(make_pending(request, String::new(), String::new(), false));
         assert!(lib.poll().is_err());
         assert!(lib.join().is_none());
     }
@@ -908,63 +1845,82 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert!(!lib.can_go_forward());
 
     let (tx, request) = mpsc::channel();
-    tx.send(Ok(json!({
-        "title": "Store",
-        "path": "",
-        "featured": [0, 2],
-        "games": [
-            {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha"},
-            {"title": "Beta", "publisher": "Pub", "objective": "B", "path": "npub1a/beta"},
-            {"title": "Gamma", "publisher": "Pub", "objective": "C", "path": "npub1a/gamma"}
-        ]
-    })))?;
-    lib.pending = Some(Pending {
-        request,
-        address: String::new(),
-        search: String::new(),
-        host: false,
-    });
+    tx.send(Ok(ResolveReply {
+        data: json!({
+            "title": "Store",
+            "path": "",
+            "featured": [0, 2],
+            "games": [
+                {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha", "version": "1.0.0"},
+                {"title": "Beta", "publisher": "Pub", "objective": "B", "path": "npub1a/beta", "version": "1.0.0"},
+                {"title": "Gamma", "publisher": "Pub", "objective": "C", "path": "npub1a/gamma", "version": "1.0.0"}
+            ]
+        }),
+        covers: Vec::new(),
+    }))?;
+    lib.pending = Some(make_pending(request, String::new(), String::new(), false));
     assert!(lib.poll()?.is_none());
+    assert_eq!(lib.view, ViewKind::Store);
     assert_eq!(lib.title, "Store");
     assert_eq!(lib.games.len(), 3);
     assert_eq!(lib.featured, vec![0, 2]);
-    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((0, "Alpha")));
+    assert_eq!(
+        lib.current_featured()
+            .map(|(i, item)| (i, item.title.as_str())),
+        Some((0, "Alpha"))
+    );
     lib.step_featured(1);
-    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((2, "Gamma")));
+    assert_eq!(
+        lib.current_featured()
+            .map(|(i, item)| (i, item.title.as_str())),
+        Some((2, "Gamma"))
+    );
     lib.step_featured(-1);
-    assert_eq!(lib.current_featured().map(|(i, item)| (i, item.title.as_str())), Some((0, "Alpha")));
+    assert_eq!(
+        lib.current_featured()
+            .map(|(i, item)| (i, item.title.as_str())),
+        Some((0, "Alpha"))
+    );
     lib.selected = 2;
+    lib.scroll_y = 140.0;
     assert!(lib.can_go_back());
     assert!(!lib.can_go_forward());
 
-    // Navigating to a publisher page pushes a new entry while remembering Store selection = 2.
+    // Navigating to a publisher page pushes a new entry while remembering Store selection = 2 & scroll = 140.
     let (tx2, request2) = mpsc::channel();
-    tx2.send(Ok(json!({
-        "title": "Pub",
-        "path": "npub1a",
-        "games": [
-            {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha"}
-        ]
-    })))?;
-    lib.pending = Some(Pending {
-        request: request2,
-        address: "npub1a".into(),
-        search: String::new(),
-        host: false,
-    });
+    tx2.send(Ok(ResolveReply {
+        data: json!({
+            "title": "Pub",
+            "path": "npub1a",
+            "games": [
+                {"title": "Alpha", "publisher": "Pub", "objective": "A", "path": "npub1a/alpha", "version": "1.0.0"}
+            ]
+        }),
+        covers: Vec::new(),
+    }))?;
+    lib.pending = Some(make_pending(
+        request2,
+        "npub1a".into(),
+        String::new(),
+        false,
+    ));
     assert!(lib.poll()?.is_none());
+    assert_eq!(lib.view, ViewKind::Publisher("npub1a".into()));
     assert_eq!(lib.title, "Pub");
     assert_eq!(lib.selected, 0);
 
-    // Back restores Store with all 3 items and selection = 2.
+    // Back restores Store with all 3 items, selection = 2, and scroll = 140.
     assert!(lib.go_back());
+    assert_eq!(lib.view, ViewKind::Store);
     assert_eq!(lib.title, "Store");
     assert_eq!(lib.games.len(), 3);
     assert_eq!(lib.selected, 2);
+    assert_eq!(lib.scroll_y, 140.0);
     assert!(lib.can_go_forward());
 
     // Back again restores Library; Forward returns to Store at selection = 2.
     assert!(lib.go_back());
+    assert_eq!(lib.view, ViewKind::Library);
     assert_eq!(lib.title, "Library");
     assert!(!lib.can_go_back());
     assert!(lib.go_forward());
@@ -973,6 +1929,75 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert!(lib.go_forward());
     assert_eq!(lib.title, "Pub");
     assert!(!lib.can_go_forward());
+    Ok(())
+}
+
+#[test]
+fn listing_detail_activity_filtering_and_cancel_load_work() -> Result<()> {
+    use serde_json::json;
+    let temp = tempfile::tempdir()?;
+    let mut lib = Library::new(temp.path().join("library"), true)?;
+    let now = now_unix_sec();
+
+    // Seed an activity reply and verify Open sessions / Live / Activity filtering.
+    let (tx, request) = mpsc::channel();
+    tx.send(Ok(ResolveReply {
+        data: json!({
+            "activity": [
+                {
+                    "kind": "session",
+                    "title": "Liero",
+                    "detail": "2 / 8 players · Open",
+                    "url": "https://games.iris.to/npub1pub/liero/play#join=abc",
+                    "expires": now + 600,
+                    "host": "Alice",
+                    "hostBadge": "Verified",
+                    "access": "Open",
+                    "players": 2,
+                    "maxPlayers": 8
+                },
+                {
+                    "kind": "stream",
+                    "title": "Red Alert",
+                    "detail": "Live match",
+                    "url": "https://games.iris.to/#watch=abc",
+                    "expires": now + 600
+                },
+                {
+                    "kind": "session",
+                    "title": "Expired",
+                    "detail": "Old",
+                    "url": "https://games.iris.to/npub1pub/old/play#join=xyz",
+                    "expires": now.saturating_sub(10)
+                }
+            ]
+        }),
+        covers: Vec::new(),
+    }))?;
+    let mut pending = make_pending(request, "#/activity".into(), String::new(), false);
+    pending.activity_section = Some("session".into());
+    lib.pending = Some(pending);
+    assert!(lib.loading_status().is_some());
+    assert!(lib.poll()?.is_none());
+    assert_eq!(lib.view, ViewKind::Activity("session".into()));
+    assert_eq!(lib.heading(), "Open sessions");
+    assert_eq!(lib.visible_activity_indices(now), vec![0]);
+
+    // Switching to Live uses cached activity immediately.
+    lib.open_activity("live", false)?;
+    assert_eq!(lib.view, ViewKind::Activity("live".into()));
+    assert_eq!(lib.heading(), "Live streams");
+    assert_eq!(lib.visible_activity_indices(now), vec![1]);
+
+    // Cancel clears an active load and marks its LoadControl cancelled.
+    let (_tx_hold, rx_hold) = mpsc::channel();
+    let p = make_pending(rx_hold, String::new(), String::new(), false);
+    let ctrl = p.control.clone();
+    lib.pending = Some(p);
+    assert!(lib.busy());
+    assert!(lib.cancel_load());
+    assert!(!lib.busy());
+    assert!(ctrl.is_cancelled());
     Ok(())
 }
 

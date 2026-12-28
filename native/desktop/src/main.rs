@@ -13,7 +13,11 @@ mod voice;
 
 use anyhow::{Context, Result, bail, ensure};
 use input::Input;
-use iris_games::{app::Player, frame::Frame, renderer::Renderer};
+use iris_games::{
+    app::Player,
+    frame::Frame,
+    renderer::{HOST_UI_TEXTURE_BASE, Renderer},
+};
 use library::{Launch, Library};
 use menu::{Hit, Layout};
 use overlay::{Action, Page};
@@ -21,11 +25,13 @@ use sdl3::{
     event::{Event, WindowEvent},
     gamepad::Button,
     keyboard::{Mod, Scancode as Key},
-    mouse::MouseButton,
+    mouse::{Cursor, MouseButton, SystemCursor},
     video::FullscreenType,
 };
 use std::{
-    path::Path,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -123,6 +129,130 @@ struct Game {
     last_voice_state: Option<(bool, bool)>,
 }
 
+struct StartedPlayer {
+    player: Player,
+    ui: overlay::Overlay,
+    id: String,
+    title: String,
+    capture: bool,
+    multiplayer: bool,
+    link: String,
+    mode: String,
+}
+
+struct PendingStart {
+    title: String,
+    id: String,
+    multiplayer: bool,
+    link: String,
+    mode: String,
+    started: Instant,
+    rx: Receiver<Result<StartedPlayer>>,
+}
+
+impl PendingStart {
+    fn begin(launch: Launch, saved: PathBuf, join: iris_games::net::JoinOptions) -> Result<Self> {
+        let id = launch.package.id.clone();
+        let title = launch.package.manifest.title.clone();
+        let capture = launch.package.manifest.pointer_lock;
+        let multiplayer = launch.package.manifest.multiplayer;
+        let link = launch.link.clone();
+        let mode = launch.mode.clone();
+        let ui = overlay::Overlay::new(&launch.package.manifest);
+        let worker_id = id.clone();
+        let worker_title = title.clone();
+        let worker_link = link.clone();
+        let worker_mode = mode.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("games-start".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let res =
+                    Player::new_with(launch.package, &saved, &launch.mode, join).map(|player| {
+                        StartedPlayer {
+                            player,
+                            ui,
+                            id: worker_id,
+                            title: worker_title,
+                            capture,
+                            multiplayer,
+                            link: worker_link,
+                            mode: worker_mode,
+                        }
+                    });
+                let _ = tx.send(res);
+            })?;
+        Ok(Self {
+            title,
+            id,
+            multiplayer,
+            link,
+            mode,
+            started: Instant::now(),
+            rx,
+        })
+    }
+
+    fn loading_view(&self) -> library::LoadingView {
+        library::LoadingView {
+            title: format!("Starting {}…", self.title),
+            stage: "Preparing WebAssembly & assets".into(),
+            detail: "Esc or Cancel to stop".into(),
+            fraction: None,
+            elapsed_secs: self.started.elapsed().as_secs_f32(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CoverCache {
+    generation: u64,
+    slots: HashMap<String, u32>,
+    next_slot: u32,
+}
+
+impl CoverCache {
+    fn sync(&mut self, lib: &Library, renderer: &mut Renderer) {
+        if self.generation == lib.cover_generation() {
+            return;
+        }
+        let needed = lib
+            .games
+            .iter()
+            .filter_map(|g| g.cover.as_ref())
+            .filter(|c| !self.slots.contains_key(&c.key))
+            .count();
+        if self.next_slot as usize + needed > 64 {
+            self.slots.clear();
+            self.next_slot = 0;
+            renderer.clear_ui_textures();
+        }
+        for item in &lib.games {
+            let Some(cover) = item.cover.as_ref() else {
+                continue;
+            };
+            if self.slots.contains_key(&cover.key) || self.next_slot >= 64 {
+                continue;
+            }
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            renderer.set_ui_texture(slot, cover.width, cover.height, &cover.rgba);
+            self.slots
+                .insert(cover.key.clone(), HOST_UI_TEXTURE_BASE + slot);
+        }
+        self.generation = lib.cover_generation();
+    }
+}
+
+fn open_web_url(url: &str) -> Result<()> {
+    ensure!(
+        url.starts_with("https://games.iris.to/"),
+        "Unsupported browser link"
+    );
+    sdl3::url::open_url(url).map_err(|e| anyhow::anyhow!("Could not open browser: {e}"))
+}
+
 impl Game {
     fn wants_pointer_lock(&self) -> bool {
         self.capture && self.frame.flags & 2 != 0
@@ -131,29 +261,21 @@ impl Game {
         self.frame.flags & 64 != 0
     }
 
-    fn new(
-        launch: Launch,
-        saved: &Path,
-        join: iris_games::net::JoinOptions,
+    fn from_started(
+        started: StartedPlayer,
         sdl: &sdl3::Sdl,
         smoke: bool,
         muted: bool,
     ) -> Result<Self> {
-        let id = launch.package.id.clone();
-        let title = launch.package.manifest.title.clone();
-        let capture = launch.package.manifest.pointer_lock;
-        let multiplayer = launch.package.manifest.multiplayer;
-        let mode = launch.mode.clone();
-        let ui = overlay::Overlay::new(&launch.package.manifest);
-        let player = Player::new_with(launch.package, saved, &launch.mode, join)?;
-        let sleep_guard = (!smoke && player.status().is_some()).then(power::SleepGuard::acquire);
+        let sleep_guard =
+            (!smoke && started.player.status().is_some()).then(power::SleepGuard::acquire);
         let audio = if muted {
             None
         } else if smoke {
             // Exercise the real callback only when explicitly testing against
             // SDL's silent driver. Never play test sounds on the host device.
             if std::env::var("SDL_AUDIO_DRIVER").as_deref() == Ok("dummy") {
-                Some(sound::start(sdl, player.mixer.clone())?)
+                Some(sound::start(sdl, started.player.mixer.clone())?)
             } else {
                 None
             }
@@ -161,19 +283,19 @@ impl Game {
             None
         };
         Ok(Self {
-            id,
-            title,
-            capture,
-            multiplayer,
-            player,
+            id: started.id,
+            title: started.title,
+            capture: started.capture,
+            multiplayer: started.multiplayer,
+            player: started.player,
             audio,
             _sleep_guard: sleep_guard,
             start_audio: !muted && !smoke,
-            link: launch.link,
-            mode,
+            link: started.link,
+            mode: started.mode,
             input: Input::default(),
             frame: Frame::default(),
-            ui,
+            ui: started.ui,
             observed_at: None,
             last_notice: None,
             last_count: None,
@@ -184,6 +306,27 @@ impl Game {
             fps: 0,
             last_voice_state: None,
         })
+    }
+
+    fn new(
+        launch: Launch,
+        saved: &Path,
+        join: iris_games::net::JoinOptions,
+        sdl: &sdl3::Sdl,
+        smoke: bool,
+        muted: bool,
+    ) -> Result<Self> {
+        let started = StartedPlayer {
+            id: launch.package.id.clone(),
+            title: launch.package.manifest.title.clone(),
+            capture: launch.package.manifest.pointer_lock,
+            multiplayer: launch.package.manifest.multiplayer,
+            mode: launch.mode.clone(),
+            ui: overlay::Overlay::new(&launch.package.manifest),
+            link: launch.link,
+            player: Player::new_with(launch.package, saved, &launch.mode, join)?,
+        };
+        Self::from_started(started, sdl, smoke, muted)
     }
 
     fn sample_fps(&mut self, now: Instant) {
@@ -248,17 +391,126 @@ impl Game {
 }
 
 fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
-    if lib.busy() {
-        return Ok(None);
-    }
     match hit {
+        Hit::CancelLoad => {
+            lib.cancel_load();
+            return Ok(None);
+        }
+        Hit::BrandHome => {
+            lib.open_store(false, true)?;
+            return Ok(None);
+        }
+        Hit::Explore => {
+            lib.open_store(false, false)?;
+            return Ok(None);
+        }
+        Hit::Home => {
+            lib.home()?;
+            return Ok(None);
+        }
+        Hit::OpenSessions => {
+            lib.open_activity("session", false)?;
+            return Ok(None);
+        }
+        Hit::Live => {
+            lib.open_activity("live", false)?;
+            return Ok(None);
+        }
+        Hit::Activity => {
+            lib.open_activity("", false)?;
+            return Ok(None);
+        }
+        Hit::Refresh => {
+            lib.refresh_current()?;
+            return Ok(None);
+        }
+        Hit::ClearSearch => {
+            lib.query.clear();
+            lib.selected = 0;
+            lib.scroll_y = 0.0;
+            return Ok(None);
+        }
+        Hit::Back => {
+            lib.go_back();
+            return Ok(None);
+        }
+        Hit::Forward => {
+            lib.go_forward();
+            return Ok(None);
+        }
+        Hit::Settings => {
+            lib.cancel_load();
+            lib.privacy = false;
+            lib.options = !lib.options;
+            lib.notice.clear();
+            return Ok(None);
+        }
         Hit::Chat => {
+            lib.cancel_load();
             if lib.lobby.take().is_none() {
                 lib.lobby = Some(iris_games::lobby::Lobby::new(&lib.settings.prefs));
             }
             lib.draft.clear();
             lib.notice.clear();
+            return Ok(None);
         }
+        Hit::OpenListing(i) => {
+            lib.open_listing(i);
+            return Ok(None);
+        }
+        Hit::OpenPublisher(i) => {
+            if let Some(item) = lib.games.get(i).cloned() {
+                lib.open_publisher(&item.path, &item.publisher)?;
+            }
+            return Ok(None);
+        }
+        Hit::FeaturedDetails => {
+            if let Some((index, _)) = lib.current_featured() {
+                lib.open_listing(index);
+            }
+            return Ok(None);
+        }
+        Hit::FeaturedPrev => {
+            lib.step_featured(-1);
+            return Ok(None);
+        }
+        Hit::FeaturedNext => {
+            lib.step_featured(1);
+            return Ok(None);
+        }
+        Hit::FeaturedDot(i) => {
+            lib.set_featured(i);
+            return Ok(None);
+        }
+        Hit::LocalInvite(i) => {
+            lib.open_local_invite(i);
+            return Ok(None);
+        }
+        Hit::LocalInviteSubmit => return lib.submit_local_invite(),
+        Hit::LocalInviteCancel => {
+            lib.invite_prompt = None;
+            return Ok(None);
+        }
+        Hit::JoinListingSession(i) => {
+            if let Some(url) = lib.listing_sessions.get(i).and_then(|s| s.url.clone()) {
+                return lib.open_session_link(&url);
+            }
+            return Ok(None);
+        }
+        Hit::OpenActivity(i) => {
+            if let Some(item) = lib.activity.get(i).cloned()
+                && let Some(url) = item.url
+            {
+                if item.kind == "session" {
+                    return lib.open_session_link(&url);
+                }
+                lib.resolve(url, false)?;
+            }
+            return Ok(None);
+        }
+        _ => {}
+    }
+    match hit {
         Hit::ChatSubmit => {
             let room = lib.lobby.as_mut().context("Open the store lobby first")?;
             lib.notice.clear();
@@ -269,7 +521,13 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                 room.join()?;
             }
         }
-        Hit::Messages | Hit::MiniExpand | Hit::MiniMute | Hit::MiniClose => {
+        Hit::Messages
+        | Hit::AddGame
+        | Hit::OpenPageBrowser
+        | Hit::OpenItemBrowser(_)
+        | Hit::MiniExpand
+        | Hit::MiniMute
+        | Hit::MiniClose => {
             unreachable!("window hit handled before menu_event")
         }
         Hit::Privacy => {
@@ -277,11 +535,6 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             lib.notice.clear();
         }
         Hit::PrivacyOption(command) => lib.settings.apply(command)?,
-        Hit::Settings => {
-            lib.privacy = false;
-            lib.options = !lib.options;
-            lib.notice.clear();
-        }
         Hit::Create => lib.settings.apply("create")?,
         Hit::Switch => {
             let prefs = &lib.settings.prefs;
@@ -355,16 +608,6 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                 return lib.issue_launch(token);
             }
         }
-        Hit::Home => lib.home()?,
-        Hit::Back => {
-            lib.go_back();
-        }
-        Hit::Forward => {
-            lib.go_forward();
-        }
-        Hit::Explore => lib.open_explore(false)?,
-        Hit::FeaturedPrev => lib.step_featured(-1),
-        Hit::FeaturedNext => lib.step_featured(1),
         Hit::FeaturedPlay => {
             if let Some((index, _)) = lib.current_featured() {
                 return lib.play(index, "");
@@ -376,7 +619,10 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             let query = std::mem::take(&mut lib.query);
             let name = query.trim();
             if name.is_empty() {
-                return lib.play(lib.selected, "");
+                if !lib.games.is_empty() {
+                    return lib.play(lib.selected.min(lib.games.len() - 1), "");
+                }
+                return Ok(None);
             }
             if name.starts_with("#join=") || name.starts_with("#world=") {
                 return lib.play(lib.selected, name);
@@ -386,11 +632,18 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
                     .games
                     .iter()
                     .position(|g| g.title.eq_ignore_ascii_case(name))
+                    .or_else(|| {
+                        let lower = name.to_lowercase();
+                        lib.games
+                            .iter()
+                            .position(|g| g.title.to_lowercase().contains(&lower))
+                    })
             {
                 return lib.play(i, "");
             }
             lib.resolve(query, false)?;
         }
+        _ => {}
     }
     Ok(None)
 }
@@ -401,8 +654,59 @@ fn menu_event(
     e: &Event,
     video: &sdl3::VideoSubsystem,
 ) -> Result<Option<Launch>> {
-    if lib.busy() {
-        return Ok(None);
+    if let Some(prompt) = lib.invite_prompt.as_mut() {
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::Escape),
+                repeat: false,
+                ..
+            } => Some(Hit::LocalInviteCancel),
+            Event::KeyDown {
+                scancode: Some(Key::Return | Key::KpEnter),
+                repeat: false,
+                ..
+            } => Some(Hit::LocalInviteSubmit),
+            Event::KeyDown {
+                scancode: Some(Key::Backspace),
+                ..
+            } => {
+                prompt.draft.pop();
+                prompt.error = None;
+                None
+            }
+            Event::KeyDown {
+                scancode: Some(Key::V),
+                keymod,
+                repeat: false,
+                ..
+            } if keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD) => {
+                let text = video.clipboard().clipboard_text()?;
+                if text.len() <= 1024 {
+                    prompt.draft = text.trim().to_owned();
+                    prompt.error = None;
+                }
+                None
+            }
+            Event::TextInput { text, .. } => {
+                if prompt.draft.len() + text.len() <= 1024 {
+                    prompt.draft.push_str(text);
+                    prompt.error = None;
+                }
+                None
+            }
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit(*x, *y, lib),
+            _ => None,
+        };
+        return if let Some(hit) = hit {
+            action(lib, hit)
+        } else {
+            Ok(None)
+        };
     }
     if let Some(room) = lib.lobby.as_ref() {
         let hit = match e {
@@ -719,7 +1023,11 @@ fn menu_event(
         | Event::GamepadButtonDown {
             button: Button::East,
             ..
-        } => Some(if lib.can_go_back() {
+        } => Some(if lib.busy() {
+            Hit::CancelLoad
+        } else if !lib.query.is_empty() {
+            Hit::ClearSearch
+        } else if lib.can_go_back() {
             Hit::Back
         } else {
             Hit::Home
@@ -747,7 +1055,7 @@ fn menu_event(
             ..
         } => Some(Hit::Explore),
         Event::MouseWheel { y, .. } if *y != 0. => {
-            lib.select(-y.signum() as isize);
+            lib.scroll_by(-y * 48.0, layout.max_scroll);
             None
         }
         Event::MouseButtonDown {
@@ -891,6 +1199,18 @@ fn main() -> Result<()> {
     }
     let mut window = builder.build()?;
     window.set_minimum_size(680, 460)?;
+    if let Ok((iw, ih, mut rgba)) =
+        iris_games::covers::decode_png_rgba(include_bytes!("../../../public/icon-192.png"))
+        && let Ok(icon_surface) = sdl3::surface::Surface::from_data(
+            &mut rgba,
+            iw,
+            ih,
+            iw * 4,
+            sdl3::pixels::PixelFormat::RGBA32,
+        )
+    {
+        window.set_icon(&icon_surface);
+    }
     let instance = wgpu::Instance::default();
     // SAFETY: SDL owns both raw handles until window drops. The only surface
     // stays in renderer, declared after window and dropped before it.
@@ -899,6 +1219,9 @@ fn main() -> Result<()> {
     };
     let bytes = font()?;
     let mut renderer = Renderer::new(surface, &instance, &bytes)?;
+    if let Ok((bw, bh, rgba)) = iris_games::covers::decode_png_rgba(include_bytes!("brand.png")) {
+        renderer.set_brand_texture(bw, bh, &rgba);
+    }
     if smoke {
         renderer.set_vsync(false);
     }
@@ -915,6 +1238,7 @@ fn main() -> Result<()> {
     renderer.set_cache_dir(root.join("cache").join("pipeline"));
     let mut lib = Library::new(root.join("library"), smoke)?;
     let saves = root.join("saves");
+    let had_arg = argument.is_some();
     let mut launch = if let Some(arg) = argument {
         let path = Path::new(&arg);
         let uri = arg.to_str().is_some_and(|s| s.contains("://"));
@@ -948,6 +1272,9 @@ fn main() -> Result<()> {
             launch = Some(next);
         }
     }
+    if !smoke && !had_arg && launch.is_none() && !lib.busy() {
+        let _ = lib.open_store(false, false);
+    }
     let mut events = sdl.event_pump()?;
     let pads = sdl.gamepad().ok();
     let first_pad = || {
@@ -963,6 +1290,14 @@ fn main() -> Result<()> {
     let mut last_size = (1024, 680);
     let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
+    let mut pending_start: Option<PendingStart> = None;
+    let mut folder_rx: Option<Receiver<PathBuf>> = None;
+    let mut cover_cache = CoverCache::default();
+    let mut hover_pos: Option<(f32, f32)> = None;
+    let mut hover_hit: Option<Hit> = None;
+    let hand_cursor = Cursor::from_system(SystemCursor::Hand).ok();
+    let arrow_cursor = Cursor::from_system(SystemCursor::Arrow).ok();
+    let mut cursor_is_hand = false;
     let mut docked = false;
     let mut last_update_poll = Instant::now() - Duration::from_secs(10);
     let mut last_update_prefs = (
@@ -1023,11 +1358,14 @@ fn main() -> Result<()> {
                 } else {
                     None
                 }
-            } else if lib.busy() {
-                events.wait_event_timeout_ms(40)
+            } else if lib.busy() || pending_start.is_some() {
+                events.wait_event_timeout_ms(33)
             } else if voice.is_testing() {
                 events.wait_event_timeout_ms(50)
-            } else if lib.issue.as_ref().is_some_and(|i| i.loading) {
+            } else if lib.issue.as_ref().is_some_and(|i| i.loading)
+                || lib.listing_sessions_loading
+                || folder_rx.is_some()
+            {
                 events.wait_event_timeout_ms(80)
             } else if poll_social || lib.lobby.as_ref().is_some_and(|room| room.active()) {
                 events.wait_event_timeout_ms(160)
@@ -1498,10 +1836,68 @@ fn main() -> Result<()> {
                         mouse.set_relative_mouse_mode(&window, true);
                     }
                 }
+                Event::MouseMotion { x, y, .. }
+                    if (game.is_none() || docked) && !chat.opened() && focused =>
+                {
+                    hover_pos = Some((x, y));
+                    let has_loading = lib.busy() || pending_start.is_some();
+                    let layout = Layout::with_state(
+                        window.size(),
+                        &lib,
+                        has_loading,
+                        docked && game.is_some(),
+                    );
+                    let next_hover = layout.hit_at(x, y);
+                    if next_hover != hover_hit {
+                        hover_hit = next_hover;
+                        redraw = true;
+                    }
+                    let want_hand = next_hover.is_some();
+                    if want_hand != cursor_is_hand {
+                        cursor_is_hand = want_hand;
+                        if want_hand {
+                            if let Some(c) = hand_cursor.as_ref() {
+                                c.set();
+                            }
+                        } else if let Some(c) = arrow_cursor.as_ref() {
+                            c.set();
+                        }
+                    }
+                }
                 Event::MouseMotion { .. } | Event::GamepadAxisMotion { .. } => {}
                 _ if (game.is_none() || docked) && launch.is_none() && focused => {
                     redraw = true;
-                    let layout = Layout::new(window.size(), &lib);
+                    let has_loading = lib.busy() || pending_start.is_some();
+                    let has_mini = docked && game.is_some();
+                    let layout = Layout::with_state(window.size(), &lib, has_loading, has_mini);
+                    if let Event::KeyDown {
+                        scancode: Some(Key::Escape),
+                        repeat: false,
+                        ..
+                    } = e
+                        && pending_start.is_some()
+                    {
+                        pending_start = None;
+                        lib.notice = "Cancelled.".into();
+                        continue;
+                    }
+                    if let Event::KeyDown {
+                        scancode: Some(Key::Return | Key::KpEnter),
+                        repeat: false,
+                        ..
+                    } = e
+                        && lib.invite_prompt.is_none()
+                        && lib.lobby.is_none()
+                        && !lib.options
+                        && !lib.privacy
+                        && let Some(watch_url) = library::is_watch_url(&lib.query)
+                    {
+                        lib.query.clear();
+                        if let Err(err) = open_web_url(&watch_url) {
+                            lib.notice = err.to_string();
+                        }
+                        continue;
+                    }
                     if let Event::MouseButtonDown {
                         mouse_btn: MouseButton::Left,
                         x,
@@ -1509,9 +1905,68 @@ fn main() -> Result<()> {
                         ..
                     } = e
                     {
-                        match layout.hit_with_mini(x, y, &lib, docked && game.is_some()) {
+                        match layout.hit_at(x, y) {
+                            Some(Hit::CancelLoad) => {
+                                let cancelled_start = pending_start.take().is_some();
+                                let cancelled_load = lib.cancel_load();
+                                if cancelled_start || cancelled_load {
+                                    lib.notice = "Cancelled.".into();
+                                }
+                                continue;
+                            }
                             Some(Hit::Messages) => {
                                 chat.open();
+                                continue;
+                            }
+                            Some(Hit::AddGame) => {
+                                if folder_rx.is_none() {
+                                    let (tx, rx) = mpsc::channel();
+                                    folder_rx = Some(rx);
+                                    sdl3::dialog::show_open_folder_dialog(
+                                        None::<PathBuf>,
+                                        false,
+                                        Some(&window),
+                                        Box::new(move |result, _| {
+                                            if let Ok(mut paths) = result
+                                                && let Some(path) = paths.drain(..).next()
+                                            {
+                                                let _ = tx.send(path);
+                                            }
+                                        }),
+                                    );
+                                }
+                                continue;
+                            }
+                            Some(Hit::OpenPageBrowser) => {
+                                if let Some(url) = lib.page_web_url()
+                                    && let Err(err) = open_web_url(&url)
+                                {
+                                    lib.notice = err.to_string();
+                                }
+                                continue;
+                            }
+                            Some(Hit::OpenItemBrowser(i)) => {
+                                if let Some(url) =
+                                    lib.games.get(i).and_then(|g| g.web_link.as_deref())
+                                    && let Err(err) = open_web_url(url)
+                                {
+                                    lib.notice = err.to_string();
+                                }
+                                continue;
+                            }
+                            Some(Hit::OpenActivity(i))
+                                if lib
+                                    .activity
+                                    .get(i)
+                                    .and_then(|a| a.url.as_deref())
+                                    .is_some_and(|u| u.contains("#watch=")) =>
+                            {
+                                if let Some(url) =
+                                    lib.activity.get(i).and_then(|a| a.url.as_deref())
+                                    && let Err(err) = open_web_url(url)
+                                {
+                                    lib.notice = err.to_string();
+                                }
                                 continue;
                             }
                             Some(Hit::MiniExpand) => {
@@ -1549,6 +2004,20 @@ fn main() -> Result<()> {
                             Some(Hit::TestMic) => {
                                 voice.toggle_test(&sdl, smoke, &lib.settings.prefs.mic_device_id);
                                 continue;
+                            }
+                            Some(
+                                Hit::BrandHome
+                                | Hit::Explore
+                                | Hit::Home
+                                | Hit::OpenSessions
+                                | Hit::Live
+                                | Hit::Activity
+                                | Hit::Back
+                                | Hit::Forward
+                                | Hit::Settings
+                                | Hit::Chat,
+                            ) => {
+                                pending_start = None;
                             }
                             _ => {}
                         }
@@ -1630,7 +2099,26 @@ fn main() -> Result<()> {
         if let Some(room) = lib.lobby.as_mut() {
             redraw |= room.poll();
         }
+        if let Some(rx) = folder_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(path) => {
+                    folder_rx = None;
+                    match lib.import(&path) {
+                        Ok(imported) => launch = Some(imported),
+                        Err(err) => lib.notice = err.to_string(),
+                    }
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    folder_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         if lib.poll_issue() {
+            redraw = true;
+        }
+        if lib.poll_listing_sessions() {
             redraw = true;
         }
         if lib.busy() {
@@ -1638,7 +2126,65 @@ fn main() -> Result<()> {
                 Ok(next) => launch = next,
                 Err(err) => lib.notice = err.to_string(),
             }
-            redraw |= !lib.busy();
+            redraw = true;
+        }
+        if let Some(pending) = pending_start.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(result) => {
+                    let meta = pending_start.take().unwrap();
+                    match result.and_then(|started| {
+                        Game::from_started(started, &sdl, smoke, lib.settings.prefs.muted)
+                    }) {
+                        Ok(mut started) => {
+                            started.player.set_social_graph_account(
+                                lib.settings.prefs.account().map(|p| p.npub.as_str()),
+                            );
+                            chat.close();
+                            lib.settings.friends.focus(None);
+                            text.stop(&window);
+                            if cursor_is_hand {
+                                cursor_is_hand = false;
+                                if let Some(c) = arrow_cursor.as_ref() {
+                                    c.set();
+                                }
+                            }
+                            window.set_title(&format!(
+                                "{}   ·   Shift+Tab   Game menu",
+                                started.title
+                            ))?;
+                            renderer.clear_game();
+                            renderer.set_shaders(started.player.shaders());
+                            docked = false;
+                            game = Some(started);
+                        }
+                        Err(err) => {
+                            if meta.multiplayer
+                                && (meta.mode.starts_with("#join=")
+                                    || meta.mode.starts_with("#world="))
+                            {
+                                lib.report_session_issue(
+                                    meta.id,
+                                    meta.title,
+                                    meta.link,
+                                    meta.mode,
+                                    err.to_string(),
+                                );
+                            } else {
+                                lib.notice = err.to_string();
+                            }
+                        }
+                    }
+                    redraw = true;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    pending_start = None;
+                    lib.notice = "Game startup interrupted.".into();
+                    redraw = true;
+                }
+                Err(TryRecvError::Empty) => {
+                    redraw = true;
+                }
+            }
         }
         if let Some(next) = launch.take() {
             if docked
@@ -1671,51 +2217,38 @@ fn main() -> Result<()> {
                 if !next.link.is_empty() {
                     join.game_link = Some(next.link.clone());
                 }
-                let fallback_id = next.package.id.clone();
-                let fallback_title = next.package.manifest.title.clone();
-                let fallback_mp = next.package.manifest.multiplayer;
-                let fallback_link = next.link.clone();
-                let fallback_mode = next.mode.clone();
-                match Game::new(
-                    next,
-                    &lib.settings.prefs.saves(&saves),
-                    join,
-                    &sdl,
-                    smoke,
-                    lib.settings.prefs.muted,
-                ) {
-                    Ok(mut started) => {
-                        started.player.set_social_graph_account(
-                            lib.settings.prefs.account().map(|p| p.npub.as_str()),
-                        );
-                        chat.close();
-                        lib.settings.friends.focus(None);
-                        text.stop(&window);
-                        window
-                            .set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
-                        renderer.clear_game();
-                        renderer.set_shaders(started.player.shaders());
-                        docked = false;
-                        game = Some(started);
-                    }
-                    Err(err) if !smoke => {
-                        if fallback_mp
-                            && (fallback_mode.starts_with("#join=")
-                                || fallback_mode.starts_with("#world="))
-                        {
-                            lib.report_session_issue(
-                                fallback_id,
-                                fallback_title,
-                                fallback_link,
-                                fallback_mode,
-                                err.to_string(),
-                            );
-                        } else {
-                            lib.notice = err.to_string();
+                if !smoke {
+                    match PendingStart::begin(next, saved_dir, join) {
+                        Ok(ps) => {
+                            pending_start = Some(ps);
+                            redraw = true;
                         }
-                        redraw = true
+                        Err(err) => {
+                            lib.notice = err.to_string();
+                            redraw = true;
+                        }
                     }
-                    Err(err) => return Err(err),
+                } else {
+                    let started = Game::new(
+                        next,
+                        &saved_dir,
+                        join,
+                        &sdl,
+                        smoke,
+                        lib.settings.prefs.muted,
+                    )?;
+                    let mut started = started;
+                    started.player.set_social_graph_account(
+                        lib.settings.prefs.account().map(|p| p.npub.as_str()),
+                    );
+                    chat.close();
+                    lib.settings.friends.focus(None);
+                    text.stop(&window);
+                    window.set_title(&format!("{}   ·   Shift+Tab   Game menu", started.title))?;
+                    renderer.clear_game();
+                    renderer.set_shaders(started.player.shaders());
+                    docked = false;
+                    game = Some(started);
                 }
             }
         }
@@ -2103,6 +2636,7 @@ fn main() -> Result<()> {
                 let frame = if chat.opened() {
                     chat.frame(&lib, size, &font)
                 } else {
+                    cover_cache.sync(&lib, &mut renderer);
                     let mini_sub;
                     let mini = if docked && let Some(active) = game.as_ref() {
                         let st = active.player.status();
@@ -2119,15 +2653,29 @@ fn main() -> Result<()> {
                     } else {
                         None
                     };
-                    Layout::new(size, &lib).frame_with_mini(
+                    let loading_status = pending_start
+                        .as_ref()
+                        .map(PendingStart::loading_view)
+                        .or_else(|| lib.loading_status());
+                    let layout =
+                        Layout::with_state(size, &lib, loading_status.is_some(), mini.is_some());
+                    if let Some((hx, hy)) = hover_pos {
+                        hover_hit = layout.hit_at(hx, hy);
+                    }
+                    layout.frame(
                         &lib,
                         &font,
-                        mini.as_ref(),
-                        menu::MicTestInfo {
-                            active: voice.is_testing(),
-                            level: voice.mic_level(),
-                            no_signal: voice.mic_no_signal(),
-                            error: voice.error.as_deref(),
+                        &menu::MenuState {
+                            mini: mini.as_ref(),
+                            loading: loading_status.as_ref(),
+                            mic_test: menu::MicTestInfo {
+                                active: voice.is_testing(),
+                                level: voice.mic_level(),
+                                no_signal: voice.mic_no_signal(),
+                                error: voice.error.as_deref(),
+                            },
+                            covers: &cover_cache.slots,
+                            hover: hover_hit,
                         },
                     )
                 };
@@ -2238,8 +2786,32 @@ mod tests {
             layout.hit_with_mini(bx + 74., by + 10., &lib, true),
             Some(Hit::MiniClose)
         );
-        // Logo click navigates home cleanly.
-        assert_eq!(layout.hit(80., 40., &lib), Some(Hit::Home));
+        // Logo click navigates to Store top (macOS toolbar parity).
+        let brand = layout.hit_rect(Hit::BrandHome).unwrap();
+        assert_eq!(
+            layout.hit(brand[0] + 16., brand[1] + 16., &lib),
+            Some(Hit::BrandHome)
+        );
+        // Top bar destinations & actions are all reachable.
+        for expected in [
+            Hit::Explore,
+            Hit::Home,
+            Hit::OpenSessions,
+            Hit::Live,
+            Hit::Activity,
+            Hit::AddGame,
+            Hit::Messages,
+            Hit::Chat,
+            Hit::Settings,
+        ] {
+            let r = layout
+                .hit_rect(expected)
+                .unwrap_or_else(|| panic!("missing hit rect for {expected:?}"));
+            assert_eq!(
+                layout.hit(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5, &lib),
+                Some(expected)
+            );
+        }
         Ok(())
     }
 
@@ -2387,7 +2959,15 @@ mod tests {
         let mut lib = Library::new(dir.path().join("library"), true)?;
         let layout = Layout::new((680, 460), &lib);
         assert!(lib.settings.prefs.account().is_none());
-        assert_eq!(layout.hit(588., 40., &lib), Some(Hit::Settings));
+        let settings_btn = layout.hit_rect(Hit::Settings).unwrap();
+        assert_eq!(
+            layout.hit(
+                settings_btn[0] + settings_btn[2] * 0.5,
+                settings_btn[1] + settings_btn[3] * 0.5,
+                &lib
+            ),
+            Some(Hit::Settings)
+        );
         for hit in [Hit::Settings, Hit::Sound, Hit::Peers, Hit::Create] {
             action(&mut lib, hit)?;
         }
@@ -2420,27 +3000,19 @@ mod tests {
 
         action(&mut lib, Hit::Settings)?;
         let settings_layout = Layout::new((1024, 680), &lib);
-        // Clicking Startup and Updates pills hits the right targets.
-        assert_eq!(
-            settings_layout.hit(120., 398., &lib),
-            Some(Hit::LaunchOnStartup)
-        );
-        assert_eq!(
-            settings_layout.hit(700., 398., &lib),
-            Some(Hit::StartMinimized)
-        );
-        assert_eq!(
-            settings_layout.hit(120., 435., &lib),
-            Some(Hit::AutoCheckUpdates)
-        );
-        assert_eq!(
-            settings_layout.hit(700., 435., &lib),
-            Some(Hit::AutoInstallUpdates)
-        );
-        assert_eq!(
-            settings_layout.hit(920., 472., &lib),
-            Some(Hit::UpdateCheck)
-        );
+        for expected in [
+            Hit::LaunchOnStartup,
+            Hit::StartMinimized,
+            Hit::AutoCheckUpdates,
+            Hit::AutoInstallUpdates,
+            Hit::UpdateCheck,
+        ] {
+            let r = settings_layout.hit_rect(expected).unwrap();
+            assert_eq!(
+                settings_layout.hit(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5, &lib),
+                Some(expected)
+            );
+        }
 
         action(&mut lib, Hit::LaunchOnStartup)?;
         action(&mut lib, Hit::StartMinimized)?;
@@ -2472,22 +3044,18 @@ mod tests {
             haps_managed: false,
         };
         let layout = Layout::new((1024, 680), &lib);
-        let left = (1024. - 936.) / 2.;
-        // Dismiss button is on the far right of the banner; Install and Install automatically sit left of it.
-        assert_eq!(
-            layout.hit(left + 936. - 20., 170., &lib),
-            Some(Hit::UpdateDismiss)
-        );
-        assert_eq!(
-            layout.hit(left + 936. - 80., 170., &lib),
-            Some(Hit::UpdateAction)
-        );
-        assert_eq!(
-            layout.hit(left + 936. - 200., 170., &lib),
-            Some(Hit::AutoInstallUpdates)
-        );
-        // Game row 0 shifts cleanly below the banner (194 + 50 = 244).
-        assert_eq!(layout.hit(left + 120., 260., &lib), Some(Hit::Play(0)));
+        for expected in [
+            Hit::UpdateDismiss,
+            Hit::UpdateAction,
+            Hit::AutoInstallUpdates,
+            Hit::Play(0),
+        ] {
+            let r = layout.hit_rect(expected).unwrap();
+            assert_eq!(
+                layout.hit(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5, &lib),
+                Some(expected)
+            );
+        }
 
         // High-bandwidth sharing pill appears and supports one-click pause/resume.
         iris_games::store::bandwidth::set_sharing_paused(false);
@@ -2496,8 +3064,10 @@ mod tests {
             3 * 1024 * 1024,
         );
         assert!(iris_games::store::bandwidth::sharing_snapshot().high_bandwidth);
+        let share_layout = Layout::new((1024, 680), &lib);
+        let sr = share_layout.hit_rect(Hit::ToggleSharingPause).unwrap();
         assert_eq!(
-            layout.hit(left + 936. - 40., 680. - 36., &lib),
+            share_layout.hit(sr[0] + sr[2] * 0.5, sr[1] + sr[3] * 0.5, &lib),
             Some(Hit::ToggleSharingPause)
         );
         action(&mut lib, Hit::ToggleSharingPause)?;
@@ -2505,19 +3075,24 @@ mod tests {
         action(&mut lib, Hit::ToggleSharingPause)?;
         assert!(!iris_games::store::bandwidth::is_sharing_paused());
 
-        // Featured hero card renders above Store rows and supports prev/next/play hits.
+        // Featured hero card + loading cancel banner work cleanly on Store view.
         lib.update_view.show_banner = false;
+        lib.view = library::ViewKind::Store;
         lib.featured = vec![0];
-        let featured_layout = Layout::new((1024, 680), &lib);
-        assert_eq!(
-            featured_layout.hit(left + 120., 190., &lib),
-            Some(Hit::FeaturedPlay)
-        );
-        // Row 0 shifts below the hero card (194 + 138 = 332).
-        assert_eq!(
-            featured_layout.hit(left + 120., 350., &lib),
-            Some(Hit::Play(0))
-        );
+        let featured_layout = Layout::with_state((1024, 680), &lib, true, false);
+        for expected in [
+            Hit::CancelLoad,
+            Hit::FeaturedPlay,
+            Hit::FeaturedDetails,
+            Hit::OpenListing(0),
+            Hit::Play(0),
+        ] {
+            let r = featured_layout.hit_rect(expected).unwrap();
+            assert_eq!(
+                featured_layout.hit(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5, &lib),
+                Some(expected)
+            );
+        }
         Ok(())
     }
 }

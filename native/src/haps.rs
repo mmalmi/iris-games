@@ -58,15 +58,35 @@ pub async fn json(reader: &Reader, id: &str, payload: &str) -> Result<serde_json
     Ok(serde_json::from_slice(&data)?)
 }
 
-pub(crate) async fn package(
+pub(crate) async fn package_with_progress(
     reader: &Reader,
     nhash: &str,
     payload: Option<&str>,
     author: Option<String>,
+    control: Option<&crate::app::LoadControl>,
 ) -> Result<Package> {
-    Catalog::new(|h, limit| reader.get(h, limit), payload)?
-        .package(nhash, payload, author)
-        .await
+    let ctrl = control.cloned();
+    Catalog::new(
+        move |h, limit| {
+            let ctrl = ctrl.clone();
+            async move {
+                if ctrl.as_ref().is_some_and(crate::app::LoadControl::is_cancelled) {
+                    bail!("Cancelled");
+                }
+                let data = reader.get(h, limit).await?;
+                if let Some(c) = ctrl.as_ref() {
+                    if c.is_cancelled() {
+                        bail!("Cancelled");
+                    }
+                    c.add_bytes(data.len() as u64);
+                }
+                Ok(data)
+            }
+        },
+        payload,
+    )?
+    .package_with_progress(nhash, payload, author, control)
+    .await
 }
 
 #[derive(Deserialize)]
@@ -414,12 +434,27 @@ where
         Ok(data.get(range).context("Invalid Haps range")?.to_vec())
     }
 
+    #[cfg(test)]
     pub(crate) async fn package(
         &self,
         nhash: &str,
         payload: Option<&str>,
         author: Option<String>,
     ) -> Result<Package> {
+        self.package_with_progress(nhash, payload, author, None)
+            .await
+    }
+
+    pub(crate) async fn package_with_progress(
+        &self,
+        nhash: &str,
+        payload: Option<&str>,
+        author: Option<String>,
+        control: Option<&crate::app::LoadControl>,
+    ) -> Result<Package> {
+        if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+            bail!("Cancelled");
+        }
         let mut file_entries = entries(&self.object(&pin(nhash)?, JSON).await?)?;
         let mut total_size: u64 = file_entries.values().map(|(_, s)| *s as u64).sum();
         let (id, size) = file_entries
@@ -493,9 +528,19 @@ where
             file_entries.is_empty(),
             "Game files differ from the manifest"
         );
+        if let Some(c) = control {
+            let eager_bytes: u64 = eager_tasks.iter().map(|(_, _, s, _)| *s as u64).sum();
+            c.set_download_totals(eager_bytes, eager_tasks.len());
+        }
         let results = stream::iter(eager_tasks)
             .map(|(name, id, size, direct)| async move {
+                if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+                    bail!("Cancelled");
+                }
                 let data = self.file_inner(&id, size, 0..size, direct).await?;
+                if let Some(c) = control {
+                    c.inc_files_done();
+                }
                 Ok::<_, anyhow::Error>((name, data))
             })
             .buffer_unordered(4)

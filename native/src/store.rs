@@ -20,7 +20,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
@@ -314,6 +314,7 @@ pub struct Reader {
     cache: Option<Arc<FileEventBus>>,
     public_blocks: std::sync::Mutex<Option<HashSet<[u8; 32]>>>,
     blocks_dir: Option<PathBuf>,
+    wrote_block: AtomicBool,
     http: reqwest::Client,
     author_mirrors: RwLock<Vec<String>>,
     budget: AtomicU64,
@@ -352,6 +353,7 @@ impl Reader {
             peers,
             cache,
             blocks_dir,
+            wrote_block: AtomicBool::new(false),
             public_blocks: Default::default(),
             http,
             author_mirrors: RwLock::new(Vec::new()),
@@ -385,6 +387,7 @@ impl Reader {
     fn write_cached_block(&self, hash: [u8; 32], bytes: &[u8]) {
         if let Some(dir) = self.blocks_dir.as_ref() {
             write_cached_block_to(dir, hash, bytes);
+            self.wrote_block.store(true, Ordering::Relaxed);
         }
     }
 
@@ -424,8 +427,12 @@ impl Reader {
     }
 
     pub async fn close(self) {
-        if let Some(dir) = self.blocks_dir {
-            Self::prune_block_cache(&dir);
+        if self.wrote_block.load(Ordering::Relaxed)
+            && let Some(dir) = self.blocks_dir
+        {
+            let _ = std::thread::Builder::new()
+                .name("games-cache-prune".into())
+                .spawn(move || Self::prune_block_cache(&dir));
         }
         if let Some(p) = self.peers {
             if let Some(client) = p.pubsub {
@@ -456,7 +463,7 @@ impl Reader {
             .kind(Kind::from(BLOSSOM_SERVER_LIST_KIND))
             .author(author)
             .limit(1);
-        let events = timeout(Duration::from_millis(1200), self.query(filter))
+        let events = timeout(Duration::from_millis(500), self.query(filter))
             .await
             .unwrap_or_default();
         let servers = select_latest_blossom_servers(&events, author);
@@ -670,6 +677,16 @@ impl Reader {
             return Vec::new();
         }
         let mut found = Vec::new();
+        let targeted = filter.authors.is_some() && !filter.generic_tags.is_empty();
+        let relay_grace = if targeted {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(450)
+        };
+        let relay_found = Arc::new(AtomicBool::new(false));
+        let relay_done = Arc::new(tokio::sync::Notify::new());
+        let relay_found_tx = relay_found.clone();
+        let relay_done_tx = relay_done.clone();
         let relay = async {
             let mut requests = FuturesUnordered::new();
             for url in relays(events::live(&filter)) {
@@ -688,10 +705,14 @@ impl Reader {
                 };
                 let Some(mut rows) = next else { break };
                 if !rows.is_empty() && grace.is_none() {
-                    grace = Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                    grace = Some(tokio::time::Instant::now() + relay_grace);
                 }
                 found.append(&mut rows);
             }
+            if !found.is_empty() {
+                relay_found_tx.store(true, Ordering::Release);
+            }
+            relay_done_tx.notify_waiters();
         };
         let mut received = Vec::new();
         let peers = async {
@@ -704,11 +725,38 @@ impl Reader {
                 .as_ref()
                 .is_some_and(|k| k.iter().any(|kind| matches!(kind.as_u16(), 30078 | 32267)));
             let started = tokio::time::Instant::now();
-            let connecting = discovery
-                && *peers
+            let connecting = if discovery {
+                let browse = peers
                     .lan
-                    .get_or_init(|| crate::net::lan::browse(&peers.endpoint, None))
-                    .await;
+                    .get_or_init(|| crate::net::lan::browse(&peers.endpoint, None));
+                tokio::pin!(browse);
+                if relay_found.load(Ordering::Acquire) {
+                    tokio::time::timeout(Duration::from_millis(250), browse)
+                        .await
+                        .ok()
+                        .copied()
+                        .unwrap_or(false)
+                } else {
+                    let notified = relay_done.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        found_lan = &mut browse => *found_lan,
+                        _ = &mut notified => {
+                            if relay_found.load(Ordering::Acquire) {
+                                tokio::time::timeout(Duration::from_millis(250), browse)
+                                    .await
+                                    .ok()
+                                    .copied()
+                                    .unwrap_or(false)
+                            } else {
+                                *browse.await
+                            }
+                        }
+                    }
+                }
+            } else {
+                false
+            };
             if !connecting && peers.connected_peers().await.is_empty() {
                 return;
             }
@@ -721,18 +769,35 @@ impl Reader {
             let mut deadline = if connecting {
                 started + Duration::from_secs(4)
             } else {
-                tokio::time::Instant::now() + Duration::from_millis(1400)
+                tokio::time::Instant::now() + Duration::from_millis(1200)
             };
-            while let Ok(Some(delivery)) = tokio::time::timeout_at(deadline, sub.recv()).await {
-                if connecting && received.is_empty() {
-                    // An existing overlay peer can respond before LAN peers
-                    // finish discovery and the first subscription exchange.
-                    let grace = tokio::time::Instant::now() + Duration::from_millis(500);
-                    deadline = deadline.min(grace.max(started + Duration::from_millis(2500)));
-                }
-                received.push(delivery.event.into_event());
-                if received.len() >= events::MAX_RESULTS {
-                    break;
+            // When relays already returned events, keep only a brief grace window for peers
+            // so online browsing and game launch never stall 4s waiting on LAN timeouts.
+            if relay_found.load(Ordering::Acquire) {
+                deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+            }
+            let mut relay_notified = relay_found.load(Ordering::Acquire);
+            loop {
+                let notified = relay_done.notified();
+                tokio::pin!(notified);
+                tokio::select! {
+                    _ = &mut notified, if !relay_notified => {
+                        relay_notified = true;
+                        if relay_found.load(Ordering::Acquire) {
+                            deadline = deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+                        }
+                    }
+                    msg = tokio::time::timeout_at(deadline, sub.recv()) => {
+                        let Ok(Some(delivery)) = msg else { break };
+                        if connecting && received.is_empty() {
+                            let grace = tokio::time::Instant::now() + Duration::from_millis(500);
+                            deadline = deadline.min(grace.max(started + Duration::from_millis(2500)));
+                        }
+                        received.push(delivery.event.into_event());
+                        if received.len() >= events::MAX_RESULTS {
+                            break;
+                        }
+                    }
                 }
             }
             sub.close();

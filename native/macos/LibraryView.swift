@@ -703,8 +703,7 @@ struct LibraryView: View {
         if let image = game.coverImage {
           Image(nsImage: image).resizable().scaledToFill()
         } else {
-          Image(systemName: "gamecontroller.fill").font(.system(size: expanded ? 64 : 32))
-            .foregroundStyle(lime)
+          IrisGamesMark(size: expanded ? 76 : 42)
         }
       }
       .frame(width: expanded ? 288 : 108, height: expanded ? 260 : 96)
@@ -749,8 +748,7 @@ struct LibraryView: View {
     action: @escaping () -> Void, @ViewBuilder actions: () -> Actions
   ) -> some View {
     HStack(spacing: 18) {
-      Image(systemName: symbol).font(.system(size: 30, weight: .medium))
-        .foregroundStyle(Color(red: 1, green: 0.87, blue: 0.46))
+      IrisGamesMark(size: 42)
         .frame(width: 74, height: 74)
         .background(
           LinearGradient(

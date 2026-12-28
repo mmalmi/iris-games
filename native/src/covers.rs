@@ -1,12 +1,78 @@
 //! Artwork supplied by a listing can identify a block, never a network endpoint.
 //! Decode and downsize before handing any picture to the platform image view.
 use crate::store::Reader;
+use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream};
 use hashtree_core::{Cid, decrypt_object, nhash_decode, nhash_encode_full};
 use image::{ImageFormat, ImageReader};
 use std::io::Cursor;
 use std::time::Duration;
+
+/// Decode a bounded PNG/WebP/JPEG byte slice into tightly packed RGBA8 pixels.
+pub fn decode_png_rgba(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
+    let mut decoder = ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    decoder.limits(limits);
+    let rgba = decoder.decode()?.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba.into_raw()))
+}
+
+/// Decode a base64-encoded cover thumbnail from `app::resolve` into RGBA8 pixels,
+/// optionally applying an antialiased rounded-corner alpha mask.
+pub fn decode_cover_rgba(base64_png: &str, corner_radius: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = STANDARD.decode(base64_png).ok()?;
+    let (w, h, mut rgba) = decode_png_rgba(&bytes).ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if corner_radius > 0 {
+        apply_rounded_corners(&mut rgba, w, h, corner_radius as f32);
+    }
+    Some((w, h, rgba))
+}
+
+fn apply_rounded_corners(rgba: &mut [u8], w: u32, h: u32, radius: f32) {
+    let r = radius.min(w.min(h) as f32 * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    for y in 0..h {
+        let py = y as f32 + 0.5;
+        let dy = if py < r {
+            r - py
+        } else if py > hf - r {
+            py - (hf - r)
+        } else {
+            continue;
+        };
+        let row = (y * w * 4) as usize;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let dx = if px < r {
+                r - px
+            } else if px > wf - r {
+                px - (wf - r)
+            } else {
+                continue;
+            };
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > r + 0.5 {
+                rgba[row + (x as usize) * 4 + 3] = 0;
+            } else if dist > r - 0.5 {
+                let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+                let idx = row + (x as usize) * 4 + 3;
+                rgba[idx] = (f32::from(rgba[idx]) * cov).round() as u8;
+            }
+        }
+    }
+}
 
 pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
     if let Some(value) = url.strip_prefix("htree://") {

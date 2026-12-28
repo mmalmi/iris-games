@@ -2,6 +2,58 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Exact vector geometry of `public/games.svg` so macOS shows the same logo as web.
+struct IrisGamesMark: View {
+  var size: CGFloat = 24
+  var fill: Color = Color(red: 0.835, green: 1.0, blue: 0.471)  // #d5ff78
+  var detail: Color = Color(red: 0.063, green: 0.067, blue: 0.145)  // #101125
+
+  var body: some View {
+    Canvas { ctx, sz in
+      let s = min(sz.width, sz.height) / 48.0
+      let ox = (sz.width - 48.0 * s) * 0.5
+      let oy = (sz.height - 48.0 * s) * 0.5
+      let pt = { (x: CGFloat, y: CGFloat) in CGPoint(x: ox + x * s, y: oy + y * s) }
+
+      var pad = Path()
+      pad.move(to: pt(4.6, 17.5))
+      pad.addCurve(to: pt(19.0, 9.2), control1: pt(6.0, 10.0), control2: pt(12.5, 7.5))
+      pad.addCurve(to: pt(29.0, 9.2), control1: pt(22.6, 10.1), control2: pt(25.4, 10.1))
+      pad.addCurve(to: pt(43.4, 17.5), control1: pt(35.5, 7.5), control2: pt(42.0, 10.0))
+      pad.addLine(to: pt(47.4, 34.3))
+      pad.addCurve(to: pt(36.7, 39.5), control1: pt(49.0, 41.8), control2: pt(41.2, 44.4))
+      pad.addLine(to: pt(31.2, 33.3))
+      pad.addLine(to: pt(16.8, 33.3))
+      pad.addLine(to: pt(11.3, 39.5))
+      pad.addCurve(to: pt(0.6, 34.3), control1: pt(6.8, 44.4), control2: pt(-1.0, 41.8))
+      pad.closeSubpath()
+      ctx.fill(pad, with: .color(fill))
+
+      var dpad = Path()
+      dpad.move(to: pt(14.4, 15.6))
+      dpad.addLine(to: pt(14.4, 26.4))
+      dpad.move(to: pt(9.0, 21.0))
+      dpad.addLine(to: pt(19.8, 21.0))
+      ctx.stroke(
+        dpad,
+        with: .color(detail),
+        style: StrokeStyle(lineWidth: 3.6 * s, lineCap: .round)
+      )
+
+      var star = Path()
+      star.move(to: pt(33.0, 12.7))
+      star.addCurve(to: pt(41.3, 21.0), control1: pt(34.3, 18.6), control2: pt(35.4, 19.7))
+      star.addCurve(to: pt(33.0, 29.3), control1: pt(35.4, 22.3), control2: pt(34.3, 23.4))
+      star.addCurve(to: pt(24.7, 21.0), control1: pt(31.7, 23.4), control2: pt(30.6, 22.3))
+      star.addCurve(to: pt(33.0, 12.7), control1: pt(30.6, 19.7), control2: pt(31.7, 18.6))
+      star.closeSubpath()
+      ctx.fill(star, with: .color(detail))
+    }
+    .frame(width: size, height: size)
+    .accessibilityHidden(true)
+  }
+}
+
 private struct HistoryControls: View {
   @ObservedObject var model: Library
 
@@ -143,9 +195,8 @@ final class LibraryToolbar: NSObject, NSToolbarDelegate, NSSearchFieldDelegate {
       item.label = "Iris Games — Home"
       let logo = NSHostingView(
         rootView: Button(action: { [weak model] in model?.openStore(scrollToTop: true) }) {
-          HStack(spacing: 7) {
-            Image(systemName: "gamecontroller.fill").foregroundStyle(
-              Color(red: 0.84, green: 1, blue: 0.47))
+          HStack(spacing: 8) {
+            IrisGamesMark(size: 24)
             Text("Iris Games").foregroundStyle(.white)
           }.font(.system(size: 18, weight: .heavy, design: .rounded)).padding(.horizontal, 12)
             .contentShape(Rectangle())

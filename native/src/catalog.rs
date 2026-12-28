@@ -516,9 +516,26 @@ pub async fn resolve(
     library: &Path,
     viewer: Option<PublicKey>,
     discovery_dir: &Path,
+    control: Option<&crate::app::LoadControl>,
 ) -> Result<Value> {
+    let check_cancel = || -> Result<()> {
+        if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+            bail!("Cancelled");
+        }
+        Ok(())
+    };
+    check_cancel()?;
     let untargeted_store = !a.play && a.author.is_none() && a.name.is_none() && a.pin.is_none();
     let now = Timestamp::now().as_secs();
+    if let Some(c) = control {
+        if a.play {
+            c.set_stage("Finding game…", "Querying signed releases");
+        } else if untargeted_store {
+            c.set_stage("Finding games…", "Querying store catalog");
+        } else {
+            c.set_stage("Loading page…", "Querying publisher listings");
+        }
+    }
     let mut games = if a.pin.is_some() {
         vec![]
     } else if untargeted_store {
@@ -569,7 +586,14 @@ pub async fn resolve(
     } else {
         discover(r, &a).await
     };
+    check_cancel()?;
     if !a.play {
+        if let Some(c) = control {
+            c.set_stage(
+                "Loading artwork…",
+                format!("Fetching {} game covers & profiles", games.len()),
+            );
+        }
         let art: Vec<_> = games.iter().map(|g| cover(&g.event.tags)).collect();
         let featured = if untargeted_store {
             social::featured_indices(
@@ -604,12 +628,22 @@ pub async fn resolve(
     }
     let mut public_head = None;
     let (pin, pkg) = if let Some(pin) = &a.pin {
-        let pkg = haps::package(r, pin, None, None).await?;
+        if let Some(c) = control {
+            c.set_stage("Verifying package…", "Checking file manifest");
+        }
+        let pkg = haps::package_with_progress(r, pin, None, None, control).await?;
         (pin.clone(), pkg)
     } else {
         let Some(game) = games.pop() else {
             bail!("Game release unavailable")
         };
+        check_cancel()?;
+        if let Some(c) = control {
+            c.set_stage(
+                format!("Loading {}…", game.title()),
+                "Verifying signed release",
+            );
+        }
         r.load_author_blossom_servers(game.event.pubkey).await;
         if game.event.tags.iter().any(|t| {
             t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game")
@@ -618,18 +652,27 @@ pub async fn resolve(
             public_head = Some(game.event.clone());
         }
         let pin = game.pin(r).await?;
+        check_cancel()?;
         if public_head.is_some() {
             r.allow_public_blocks();
         }
-        let pkg = haps::package(
+        let pkg = haps::package_with_progress(
             r,
             &pin,
             Some(&game.payload),
             Some(game.event.pubkey.to_hex()),
+            control,
         )
         .await?;
         (pin, pkg)
     };
+    check_cancel()?;
+    if let Some(c) = control {
+        c.set_stage(
+            format!("Installing {}…", pkg.manifest.title),
+            "Saving verified files to library",
+        );
+    }
     pkg.install(library)?;
     if let Some(head) = public_head
         && r.remember_release(&head, library, &pkg.id).is_err()

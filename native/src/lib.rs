@@ -7,7 +7,7 @@ mod android_friends;
 pub mod app;
 pub mod audio;
 mod catalog;
-mod covers;
+pub mod covers;
 pub mod frame;
 pub mod friends;
 pub mod haps;

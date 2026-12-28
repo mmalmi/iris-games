@@ -6,7 +6,7 @@ use iris_games::{
     frame::Hud,
     net::{Access, Status, chat::ChatMessage, roster::PlayerRow},
     package::Control,
-    renderer::PLAYER_FACE_BASE,
+    renderer::{HOST_BRAND_TEXTURE, PLAYER_FACE_BASE},
 };
 use sdl3::{event::Event, gamepad::Button, keyboard::Scancode as Key, mouse::MouseButton};
 use std::time::{Duration, Instant};
@@ -240,9 +240,8 @@ impl Overlay {
         {
             return true;
         }
-        let is_overmuted = overmuted.unwrap_or_else(|| {
-            pubkey.is_some_and(iris_games::social::is_overmuted_cached)
-        });
+        let is_overmuted = overmuted
+            .unwrap_or_else(|| pubkey.is_some_and(iris_games::social::is_overmuted_cached));
         if auto_mute_overmuted && is_overmuted {
             if self.unmuted_peers.contains(&peer_id) {
                 return false;
@@ -488,11 +487,28 @@ impl Line<'_> {
         self.card(rect, color, r);
     }
 
-    fn strong(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, width: f32) {
+    pub(crate) fn strong(&mut self, x: f32, y: f32, size: f32, color: u32, s: &str, width: f32) {
         self.text(x, y, size, color, s, width);
         if let Some(Hud::Text { flags, .. }) = self.hud.last_mut() {
             *flags = 1;
         }
+    }
+
+    pub(crate) fn sprite(&mut self, texture: u32, xywh: [f32; 4], uv: [f32; 4], color: u32) {
+        self.hud.push(Hud::Sprite {
+            texture,
+            xywh,
+            uv,
+            color,
+        });
+    }
+
+    pub(crate) fn clip(&mut self, xywh: [f32; 4]) {
+        self.hud.push(Hud::Clip { xywh });
+    }
+
+    pub(crate) fn clear_clip(&mut self) {
+        self.hud.push(Hud::Clip { xywh: [0.; 4] });
     }
 }
 
@@ -1214,7 +1230,12 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             );
         }
         let header = if compact { 14. } else { 26. };
-        p.pixel(margin, header + 9., 3., [0, 62, 107, 81, 107, 99, 65], LIME);
+        p.sprite(
+            HOST_BRAND_TEXTURE,
+            [margin, header + 5., 26., 26.],
+            [0., 0., 1., 1.],
+            0xffffffff,
+        );
         p.strong(
             margin + 34.,
             header + 8.,
@@ -1620,8 +1641,8 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                             Some(player.overmuted),
                             lib.settings.prefs.auto_mute_overmuted,
                         );
-                    let speaking =
-                        !peer_muted && (player.speaking || (player.is_self && ctx.voice.local_talking));
+                    let speaking = !peer_muted
+                        && (player.speaking || (player.is_self && ctx.voice.local_talking));
                     if speaking {
                         p.card([rect[0] + 4., ry, card_w - 8., row_h - 2.], 0x2678ffd5, 7);
                     }
@@ -1702,7 +1723,14 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 + bar_w;
             let rect = [w - lw - 10., top_right_y, lw, 26.];
             p.pill(rect, bg);
-            p.strong(rect[0] + 12., top_right_y + 6., 12., fg, label, lw - 16. - bar_w);
+            p.strong(
+                rect[0] + 12.,
+                top_right_y + 6.,
+                12.,
+                fg,
+                label,
+                lw - 16. - bar_w,
+            );
             if show_bars {
                 let lv = ctx.voice.mic_level.clamp(0.0, 1.0);
                 let bar_color = if ctx.voice.local_talking {
@@ -2007,7 +2035,8 @@ impl Game {
                     title: self.title.clone(),
                     game_link: (!self.link.is_empty()).then(|| self.link.clone()),
                     keys,
-                    voice_enabled: lib.settings.prefs.voice_listen || lib.settings.prefs.voice_speak,
+                    voice_enabled: lib.settings.prefs.voice_listen
+                        || lib.settings.prefs.voice_speak,
                     ..iris_games::net::HostOptions::default()
                 })?;
                 self._sleep_guard = Some(crate::power::SleepGuard::acquire());

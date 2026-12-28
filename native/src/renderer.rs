@@ -36,6 +36,11 @@ const MAX_ELEMENTS: u64 = 64 * 1024 * 1024;
 const MAX_TEXTURES: usize = 1024;
 // Guest sprite IDs are checked by runtime::abi and must be below this range.
 pub const PLAYER_FACE_BASE: u32 = MAX_TEXTURES as u32;
+/// Host-owned HUD texture slot for the Iris Games brand mark (persists across games).
+pub const HOST_BRAND_TEXTURE: u32 = u32::MAX - 1;
+/// Base slot for host-owned desktop UI textures (game cover art, hero banners).
+pub const HOST_UI_TEXTURE_BASE: u32 = 0x8000_0000;
+const MAX_HOST_UI_TEXTURES: usize = 64;
 const MAX_MESHES: usize = 32768;
 const OVERLAY: u32 = 8;
 const TRANSLUCENT: u32 = 1;
@@ -171,6 +176,62 @@ impl Renderer {
             image.write(&gpu.queue, &avatar.rgba);
             *slot = Some((avatar.clone(), image));
         }
+    }
+
+    /// Upload the host-owned brand logo texture (persists across game sessions).
+    pub fn set_brand_texture(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+            return;
+        }
+        let gpu = &mut self.gpu;
+        let white_view = &gpu.textures[0].as_ref().unwrap().view;
+        let mut image = Image::new(
+            &gpu.device,
+            &gpu.image_layout,
+            &gpu.samplers,
+            white_view,
+            width,
+            height,
+            0,
+        );
+        image.write_with_scratch(&gpu.queue, rgba, &mut gpu.mip_scratch);
+        gpu.brand_texture = Some(image);
+        gpu.hud_cache_valid = false;
+    }
+
+    /// Upload a host-owned UI texture (e.g. a store game cover thumbnail) at
+    /// `HOST_UI_TEXTURE_BASE + slot`.
+    pub fn set_ui_texture(&mut self, slot: u32, width: u32, height: u32, rgba: &[u8]) {
+        let index = slot as usize;
+        if index >= MAX_HOST_UI_TEXTURES
+            || width == 0
+            || height == 0
+            || rgba.len() != (width as usize) * (height as usize) * 4
+        {
+            return;
+        }
+        let gpu = &mut self.gpu;
+        if gpu.ui_textures.len() <= index {
+            gpu.ui_textures.resize_with(index + 1, || None);
+        }
+        let white_view = &gpu.textures[0].as_ref().unwrap().view;
+        let mut image = Image::new(
+            &gpu.device,
+            &gpu.image_layout,
+            &gpu.samplers,
+            white_view,
+            width,
+            height,
+            0,
+        );
+        image.write_with_scratch(&gpu.queue, rgba, &mut gpu.mip_scratch);
+        gpu.ui_textures[index] = Some(image);
+        gpu.hud_cache_valid = false;
+    }
+
+    pub fn clear_ui_textures(&mut self) {
+        self.gpu.ui_textures.clear();
+        self.gpu.hud_cache_valid = false;
     }
 
     pub fn set_vsync(&mut self, enabled: bool) {
@@ -357,6 +418,8 @@ struct Graphics {
     meshes: Vec<Option<Geometry>>,
     textures: Box<[Option<Image>; MAX_TEXTURES]>,
     portraits: Vec<Option<(Arc<Avatar>, Image)>>,
+    brand_texture: Option<Image>,
+    ui_textures: Vec<Option<Image>>,
     atlas: Atlas,
     resident: u64,
     hud_cache_valid: bool,
@@ -504,6 +567,8 @@ impl Graphics {
             meshes: Vec::new(),
             textures,
             portraits: Vec::new(),
+            brand_texture: None,
+            ui_textures: Vec::new(),
             atlas,
             resident: 0,
             hud_cache_valid: false,
@@ -794,6 +859,8 @@ impl Graphics {
         atlas: &'a Atlas,
         textures: &'a [Option<Image>; MAX_TEXTURES],
         portraits: &'a [Option<(Arc<Avatar>, Image)>],
+        brand_texture: Option<&'a Image>,
+        ui_textures: &'a [Option<Image>],
         runs: &[(u32, Option<[f32; 4]>, std::ops::Range<u32>)],
         surface_size: [u32; 2],
         dpr: f32,
@@ -804,7 +871,7 @@ impl Graphics {
         pass.set_vertex_buffer(0, quads.slice(..));
         let [surf_w, surf_h] = [surface_size[0].max(1), surface_size[1].max(1)];
         let mut last_mode: Option<u8> = None;
-        let mut last_slot = u32::MAX - 1;
+        let mut last_slot: Option<u32> = None;
         let mut last_scissor: [u32; 4] = [0, 0, surf_w, surf_h];
         for (id, clip, instances) in runs {
             let scissor = if let Some([cx, cy, cw, ch]) = *clip {
@@ -822,6 +889,16 @@ impl Graphics {
             let is_text = *id == TEXT_ATLAS;
             let image = if is_text {
                 &atlas.sheet
+            } else if *id == HOST_BRAND_TEXTURE {
+                let Some(image) = brand_texture else {
+                    continue;
+                };
+                image
+            } else if let Some(ui_idx) = id.checked_sub(HOST_UI_TEXTURE_BASE) {
+                let Some(image) = ui_textures.get(ui_idx as usize).and_then(Option::as_ref) else {
+                    continue;
+                };
+                image
             } else if let Some(image) =
                 textures
                     .get(*id as usize)
@@ -854,9 +931,9 @@ impl Graphics {
                 });
                 last_mode = Some(mode);
             }
-            if *id != last_slot {
+            if last_slot != Some(*id) {
                 pass.set_bind_group(1, &image.group, &[]);
-                last_slot = *id;
+                last_slot = Some(*id);
             }
             pass.draw(0..4, instances.clone());
         }
@@ -960,6 +1037,8 @@ impl Graphics {
                         &self.atlas,
                         &self.textures,
                         &self.portraits,
+                        self.brand_texture.as_ref(),
+                        &self.ui_textures,
                         &self.batch.runs,
                         surface_size,
                         dpr,
@@ -1088,6 +1167,8 @@ impl Graphics {
                     &self.atlas,
                     &self.textures,
                     &self.portraits,
+                    self.brand_texture.as_ref(),
+                    &self.ui_textures,
                     &self.batch.runs,
                     surface_size,
                     dpr,

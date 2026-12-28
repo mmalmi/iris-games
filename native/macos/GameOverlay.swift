@@ -630,8 +630,7 @@ struct GameOverlay: View {
 
         VStack(spacing: 0) {
           HStack(spacing: 10) {
-            Image(systemName: "gamecontroller.fill").font(.system(size: 22)).foregroundStyle(
-              overlayAccent)
+            IrisGamesMark(size: 24)
             Text("Iris Games").font(.system(size: 17, weight: .bold, design: .rounded))
             Spacer()
             tool("Friends & messages", "bubble.left.and.bubble.right.fill") {

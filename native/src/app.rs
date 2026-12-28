@@ -19,8 +19,127 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Debug, Default)]
+pub struct LoadProgress {
+    pub stage: String,
+    pub detail: String,
+    pub loaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub files_done: usize,
+    pub files_total: usize,
+}
+
+impl LoadProgress {
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total_bytes?;
+        if total == 0 {
+            return None;
+        }
+        Some((self.loaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+
+    pub fn summary(&self) -> String {
+        if let Some(total) = self.total_bytes
+            && total > 0
+        {
+            let loaded = self.loaded_bytes.min(total);
+            let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+            let size = if total >= 1024 * 1024 {
+                format!("{:.1} / {:.1} MiB", mb(loaded), mb(total))
+            } else {
+                format!(
+                    "{} / {} KiB",
+                    loaded.div_ceil(1024),
+                    total.div_ceil(1024).max(1)
+                )
+            };
+            if self.files_total > 1 {
+                format!("{size}  ·  {}/{} files", self.files_done, self.files_total)
+            } else {
+                size
+            }
+        } else {
+            self.detail.clone()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct LoadControl {
+    progress: Arc<Mutex<LoadProgress>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl LoadControl {
+    pub fn new(stage: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            progress: Arc::new(Mutex::new(LoadProgress {
+                stage: stage.into(),
+                detail: detail.into(),
+                ..Default::default()
+            })),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    pub fn set_stage(&self, stage: impl Into<String>, detail: impl Into<String>) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.stage = stage.into();
+            p.detail = detail.into();
+            p.loaded_bytes = 0;
+            p.total_bytes = None;
+            p.files_done = 0;
+            p.files_total = 0;
+        }
+    }
+
+    pub fn set_download_totals(&self, total_bytes: u64, files_total: usize) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.stage = "Downloading game…".into();
+            p.detail.clear();
+            p.loaded_bytes = 0;
+            p.total_bytes = Some(total_bytes);
+            p.files_done = 0;
+            p.files_total = files_total;
+        }
+    }
+
+    pub fn add_bytes(&self, bytes: u64) {
+        if let Ok(mut p) = self.progress.lock()
+            && p.total_bytes.is_some()
+        {
+            p.loaded_bytes = p.loaded_bytes.saturating_add(bytes);
+        }
+    }
+
+    pub fn inc_files_done(&self) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.files_done = (p.files_done + 1).min(p.files_total);
+        }
+    }
+
+    pub fn snapshot(&self) -> LoadProgress {
+        self.progress
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+}
 #[cfg(test)]
 mod lan_test;
 mod lazy;
@@ -172,6 +291,14 @@ fn package_reply(
 }
 
 pub fn resolve(input: &str, library: &Path) -> Result<Value> {
+    resolve_with_progress(input, library, None)
+}
+
+pub fn resolve_with_progress(
+    input: &str,
+    library: &Path,
+    control: Option<LoadControl>,
+) -> Result<Value> {
     let address = if input == "#/activity" {
         None
     } else {
@@ -180,6 +307,18 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
     let root = library.parent().context("Missing data folder")?;
     let prefs = crate::settings::Preferences::load(root)?;
     let discovery = root.join("Discovery");
+    if let Some(c) = control.as_ref() {
+        ensure!(!c.is_cancelled(), "Cancelled");
+        if input == "#/activity" {
+            c.set_stage("Loading activity…", "Connecting to relays & peers");
+        } else if address.as_ref().is_some_and(|a| a.play) {
+            c.set_stage("Finding game…", "Connecting to relays & peers");
+        } else if input.is_empty() {
+            c.set_stage("Loading store…", "Connecting to relays & peers");
+        } else {
+            c.set_stage("Opening link…", "Connecting to relays & peers");
+        }
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -196,9 +335,18 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
             .account()
             .and_then(|profile| PublicKey::from_bech32(&profile.npub).ok());
         let response = tokio::time::timeout(Duration::from_secs(seconds), async {
+            if let Some(c) = control.as_ref() {
+                ensure!(!c.is_cancelled(), "Cancelled");
+            }
             if let Some(address) = address {
-                catalog::resolve(&r, address, library, viewer, &discovery).await
+                catalog::resolve(&r, address, library, viewer, &discovery, control.as_ref()).await
             } else {
+                if let Some(c) = control.as_ref() {
+                    c.set_stage(
+                        "Loading activity…",
+                        "Checking open sessions & live streams",
+                    );
+                }
                 crate::activity::load(&r, viewer).await
             }
         })
