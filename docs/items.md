@@ -1,21 +1,23 @@
 # Make and share 3D items
 
-On [Add game](https://games.iris.to/create), open **Browse 3D items** (or open **Items** inside a game that supports the item picker). Community items from publishers in the store’s social graph load automatically; choose **Refresh** to check for updates. Drag horizontally or vertically in the preview to turn a model (arrow keys turn it, **Home** resets), or choose **Open GLB** to preview a local file. **GLB** downloads the original model and **PAK** saves the simplified game mesh.
+Open **Browse 3D items** on [Add game](https://games.iris.to/create), or open the in-game catalog in any game supporting host I/O op `10` (e.g. Planet B in Creative solo on web: **Build → Models → Open catalog**). Community items from your social graph load automatically (**Refresh** updates). Drag or use arrow keys to rotate (**Home** resets), or click **Open GLB** to preview and import any local `.glb` file. **Height** (or the longest edge for flat floors) scales the mesh and attachment points in metres (**Reset** restores original size). **GLB** downloads the source model; **PAK** saves the converted game mesh.
 
-**Height** sets the game mesh height in metres (or the longer edge for a flat floor), scaling width, depth, and attachment points together; **Reset** returns to the starting size. Filter by mood, tag, collection, creator, license, format, or multi-word search. A listing can also include a Blender project (up to 64 MiB) or PNG/WebP render (up to 16 MiB each) for download — treat `.blend` files as untrusted and keep automatic script execution disabled.
+Filter by mood, tag, collection, creator, license, format, or multi-word search. Listings may also attach a `.blend` file (≤ 64 MiB) or PNG/WebP render (≤ 16 MiB) for download—treat `.blend` files as untrusted with auto-exec disabled.
 
 ## Export a game-ready GLB
 
-1. In Blender, use metres, apply modifiers, and set the longest side to 0.1–64 m. Use solid material base colors or vertex colors. Name optional attachment empties `Snap_Seat` or similar, and keep the editable `.blend` file.
-2. Export glTF 2.0 as **glTF Binary (.glb)** with +Y up, normals, materials, empty nodes, one embedded buffer, no external files, and no animation or compression. Bake rigs, morphs, and procedural geometry to static meshes first.
-3. Limits: ≤ 8 MiB per GLB, ≤ 65,535 split vertices, ≤ 65,536 triangles, ≤ 32 snap points within 65 m of the base, and ≤ 240 KiB after conversion for interactive in-game imports.
-4. To convert for a game package, run `pnpm games model chair.glb stage/assets/chair.pak [metres]`, declare `assets/chair.pak` in `game.json`, and parse the `IMDL`/`IMD2` record documented in [wasm-v1.md](wasm-v1.md#item-picker).
+Create models in Blender or procedurally (e.g. with a coding agent):
 
-For a working example from an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout (`htree://npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games`), run `python3 -B scripts/models/collection.py workshop` followed by `pnpm games item workshop/collection.json workshop.draft`.
+1. **Geometry:** static glTF 2.0 binary (`.glb`), **+Y up**, **metres** (longest side `0.1`–`64` m), single embedded binary buffer, no external URIs, no animations, skins, morphs, or compression (`extensionsRequired` empty). Apply modifiers and bake procedural/rigged geometry first.
+2. **Colors & sockets:** use `COLOR_0` vertex colors and/or PBR `baseColorFactor` (textures are ignored during conversion). Name optional attachment empties `Snap_<Label>` (e.g. `Snap_Seat`).
+3. **Limits:** ≤ 8 MiB `.glb`, ≤ 65,535 vertices, ≤ 65,536 triangles (`196,608` indices), ≤ 32 `Snap_*` points within 65 m of the bottom-center base pivot, and ≤ **240 KiB** after conversion to `IMDL`/`IMD2` for in-game import (`15 + name_len + 18·verts + 6·tris + sockets` bytes).
+4. **Validate or pack:** run `pnpm games model chair.glb stage/assets/chair.pak [metres]` (warns if > 240 KiB). For game packages, declare the `.pak` in `game.json` and parse `IMDL`/`IMD2` ([wasm-v1.md](wasm-v1.md#item-picker)).
+
+For a zero-dependency Python GLB writer and working collection example from an [Iris Games](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games) checkout, see [scripts/models/mesh.py](../scripts/models/mesh.py) and run `python3 -B scripts/models/collection.py workshop && pnpm games item workshop/collection.json workshop.draft`.
 
 ## Publish an item listing or collection
 
-Put `item.json` beside your files (at most one file per format; only list content you may redistribute). Material, `mass-kg`, `density-kg-m3`, `mood`, and HTTPS `source` credit are optional (`source` is printed as text only).
+Put `item.json` beside your files (≤ 1 file per format; publish only content you may redistribute). `material`, `mass-kg`, `density-kg-m3`, `mood`, and HTTPS `source` credit are optional (`source` displays as plain text).
 
 ```json
 {
@@ -33,7 +35,7 @@ Put `item.json` beside your files (at most one file per format; only list conten
 }
 ```
 
-Run `pnpm games item item.json draft.json` to compute hashes and write an unsigned draft. Verify the signer with `iris-nostr identities`, upload each unchanged file to Hashtree and verify the nhashes match the draft, then sign and publish:
+Run `pnpm games item item.json draft.json` to hash files and create an unsigned draft. Verify your signer (`iris-nostr identities`), upload each file with 2 MiB chunks and confirm matching nhashes, then sign and publish:
 
 ```sh
 htree add --chunk-size 2097152 chair.glb
@@ -59,10 +61,10 @@ iris-nostr events publish --events signed.json
 }
 ```
 
-`pnpm games item woods.json draft.json` writes `draft.json` and `draft.json.items.json`. Upload the GLBs, the index file, and an optional `"files": ["sheet.webp"]` thumbnail sheet (simple VP8/VP8L WebP, eight 96×96 tiles per row padded to 768 px wide, ≤ 256 KiB), then sign and publish only `draft.json`.
+`pnpm games item woods.json draft.json` writes `draft.json` and `draft.json.items.json`. Upload the GLBs, index file, and optional `"files": ["sheet.webp"]` (simple VP8/VP8L WebP, eight 96×96 tiles/row padded to 768 px wide, ≤ 256 KiB), then sign and publish `draft.json`.
 
 ## Wire format
 
-Query relays or a Hashtree Nostr index with `{"kinds":[30402],"#t":["iris-asset"],"limit":128}`. Each signed listing has `d` slug, `title`, `license`, `price` `0`, optional `t` topics, description in `content`, and `["asset", format, "htree://nhash1…", decimalBytes, sha256Hex]` tags (CHK with 2 MiB chunks). Verify signatures, blocks, decoded length, and SHA-256. Update with a newer event for the same author/slug/topic, or withdraw by setting `status` to `sold`.
+Query `{"kinds":[30402],"#t":["iris-asset"],"limit":128}`. Signed listings carry `d` slug, `title`, `license`, `price` `0`, optional `t` topics, `content` description, and `["asset", format, "htree://nhash1…", decimalBytes, sha256Hex]` tags (CHK, 2 MiB chunks). Verify signatures, blocks, byte lengths, and SHA-256. Update with a newer event for the same author/slug/topic, or withdraw via `status: sold`.
 
-A collection uses `asset` format `index` (UTF-8 JSON ≤ 192 KiB: `{"schema":"iris-items-v1","items":[…]}` with `glb: [url, bytes, sha256]`, up to 12 topics, optional `original` filename and physical properties) and optional `webp` sheet. The picker reads up to 40 collections within budgets of 5 MiB for indexes and 2 MiB for sheets, fetching GLBs on selection.
+Collections use `asset` format `index` (UTF-8 JSON ≤ 192 KiB: `{"schema":"iris-items-v1","items":[…]}` with `glb: [url, bytes, sha256]`, ≤ 12 topics, optional `original` and physical properties) plus optional `webp` sheet. The picker reads ≤ 40 collections within 5 MiB index and 2 MiB sheet budgets, fetching GLBs on selection.

@@ -1,22 +1,16 @@
 # Iris Games for Windows x64
 
-The Haps target is `x86_64-pc-windows-msvc`. The app uses the Windows credential store, native graphics and SDL3 for the window and devices. Haps can register the `iris-games:` protocol. Regular HTTPS links stay in the browser.
-
-On Windows systems using DirectX 12 software rendering (WARP), games use the standard renderer. This skips optional lighting shaders that can take minutes to compile on the CPU. Hardware graphics adapters still use the game's optional shaders.
+Haps target `x86_64-pc-windows-msvc` using Credential Manager, native graphics (`wgpu`), and SDL3 (Haps can register `iris-games:`; HTTPS stays in the browser). On DirectX 12 software adapters (WARP), games automatically fall back to the standard renderer to avoid slow CPU shader compilation.
 
 ## Rebuild
 
-Use a clean checkout on Windows x64 with Visual Studio 2022 C++ tools, Windows SDK 10.0.26100.0, Rust 1.99.0 MSVC with the `wasm32-unknown-unknown` target, and Python 3 on PATH. The release build uses Visual Studio 17.14.37216.2 and CPython 3.13.11. Run from the repository root in PowerShell. Use a signed-in Windows desktop session for the graphics smoke check. A noninteractive service session has no window surface.
+From a clean checkout on Windows x64 in a signed-in desktop session, with Rust 1.99.0 MSVC (`wasm32-unknown-unknown`), VS 2022 C++ tools (17.14.37216.2), Windows SDK 10.0.26100.0, and Python 3 (3.13.11) on `PATH`:
 
 ```powershell
 powershell.exe -NoProfile -File native/windows/build.ps1
 powershell.exe -NoProfile -File native/windows/smoke.ps1
 ```
 
-The build verifies [SDL3 3.4.22 for Visual C++](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22) against the archive SHA-256 in the script. It uses the repository Cargo lockfile and links the MSVC runtime statically. The icon contains five PNG sizes from the same `public/games.svg` and `native/macos/tools/icon.swift` artwork as the Mac app. The SDK resource compiler embeds it in the executable along with the package version.
+SHA-256-verifies [SDL3 3.4.22 VC](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22), links the MSVC runtime statically, and embeds the version/icon resource. Keep all five files in `native/windows/dist` together (EXE, `SDL3.dll`, icon, notice files; EXE has no Authenticode signature). `smoke.ps1` runs 15 hidden frames of Star Catch with silent audio and temporary storage, and checks invalid URI rejection.
 
-The five release files are in `native/windows/dist`. Keep the executable, SDL3 DLL, icon and both notice files together. The EXE has no Authenticode signature. Toolchain changes can affect binary reproducibility. Compare the package files and executable metadata directly before claiming a match.
-
-The smoke script plays 15 frames of Star Catch with a hidden window, a silent audio device and temporary game storage. It checks that invalid scheme arguments are rejected. It leaves file associations and user profiles unchanged.
-
-See [desktop controls](../desktop/README.md#play) for gameplay and multiplayer.
+See [desktop controls](../desktop/README.md#controls-and-shortcuts) for gameplay and shortcuts.
