@@ -37,6 +37,18 @@ fn main() {
             TextureFormat::Rgba16Float,
         ),
         ("vertex", Some("fragment"), TextureFormat::Rgba16Float),
+        ("vertex", Some("solidFragment"), TextureFormat::Rgba16Float),
+        ("vertex", Some("altSolidFragment"), TextureFormat::Rgba16Float),
+        (
+            "vertex",
+            Some("cutoutPrepassFragment"),
+            TextureFormat::Rgba16Float,
+        ),
+        (
+            "vertex",
+            Some("cutoutSolidFragment"),
+            TextureFormat::Rgba16Float,
+        ),
         (
             "fieldVertex",
             Some("fieldFragment"),
@@ -56,7 +68,15 @@ fn main() {
         let entry = fs.unwrap_or(vs);
         if matches!(
             entry,
-            "fieldFragment" | "mirrorFragment" | "localShadow" | "lampShadow" | "cutoutFragment"
+            "fieldFragment"
+                | "mirrorFragment"
+                | "localShadow"
+                | "lampShadow"
+                | "cutoutFragment"
+                | "solidFragment"
+                | "altSolidFragment"
+                | "cutoutPrepassFragment"
+                | "cutoutSolidFragment"
         ) && !world_src.contains(&format!("fn {entry}("))
         {
             continue;
@@ -69,13 +89,22 @@ fn main() {
             && world_src.contains("@location(1)")
             && matches!(
                 fs,
-                Some("fragment" | "fieldFragment" | "skyFragment" | "mistFragment")
+                Some(
+                    "fragment"
+                        | "solidFragment"
+                        | "altSolidFragment"
+                        | "cutoutSolidFragment"
+                        | "fieldFragment"
+                        | "skyFragment"
+                        | "mistFragment"
+                )
             );
         let targets_single = [Some(format.into())];
         let targets_mrt = [Some(format.into()), Some(TextureFormat::Rgba8Unorm.into())];
-        let targets: &[Option<ColorTargetState>] = if vs == "cutoutShadow" {
-            &[]
-        } else if mrt {
+        let targets: &[Option<ColorTargetState>] =
+            if vs == "cutoutShadow" || fs == Some("cutoutPrepassFragment") {
+                &[]
+            } else if mrt {
             &targets_mrt
         } else {
             &targets_single

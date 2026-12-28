@@ -3,6 +3,7 @@ import {
   DEFAULT_GPU_LIGHTS,
   DEFAULT_GPU_UNIFORMS,
   DRAW_ALPHA_CUTOUT,
+  DRAW_ALT_SOLID,
   MAX_DRAWS,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
@@ -207,6 +208,7 @@ export class Studio {
     // Reusable scratch pools to keep render() allocation-free.
     this.pool = Array.from({ length: this.drawCap }, makeItem)
     this.worldList = []
+    this.altWorldList = []
     this.worldCutoutList = []
     this.fieldList = []
     this.skyList = []
@@ -228,7 +230,9 @@ export class Studio {
     this.spot = null
     this.lampDepth = []
     this.cutout = null
+    this.prepass = null
     this.solid = null
+    this.altSolid = null
     this.solidCutout = null
     this.field = null
     this.mirrorSolid = null
@@ -239,7 +243,9 @@ export class Studio {
     this.skinSpot = null
     this.skinLampDepth = []
     this.skinCutout = null
+    this.skinPrepass = null
     this.skinSolid = null
+    this.skinAltSolid = null
     this.skinSolidCutout = null
     this.skinMirror = null
     this.skinMist = null
@@ -447,8 +453,18 @@ export class Studio {
       ...(lights ? [{ binding: 8, visibility: vertexStage | pixel, buffer: { type: 'read-only-storage' } }] : []),
       ...(lampShadow ? [{ binding: 9, texture: { sampleType: 'depth' } }] : []),
     ])
+    const prepassLayout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout] })
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
     const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
+    const usePrepass = this.shaders.cutoutSolid === true
+    const useCutoutPrepass = usePrepass && this.shaders.cutoutPrepass === true
+    const solidDepthStencil = usePrepass
+      ? { format: depthFormat, depthWriteEnabled: false, depthCompare: 'equal' }
+      : depthStencil
+    const cutoutDepthStencil = useCutoutPrepass ? solidDepthStencil : depthStencil
+    this.cutoutPrepass = null
+    this.skinCutoutPrepass = null
+    const solidEntry = this.shaders.splitSolid ? 'solidFragment' : 'fragment'
     const blend = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
       alpha: { srcFactor: 'zero', dstFactor: 'one' },
@@ -460,25 +476,65 @@ export class Studio {
     const mistTargets = gbuffer
       ? [{ format: hdr, blend }, { format, blend: gbufBlend }]
       : [{ format: hdr, blend }]
+    if (usePrepass) {
+      queuePipe(
+        {
+          layout: prepassLayout,
+          vertex,
+          depthStencil,
+        },
+        0.5,
+        (p) => {
+          this.prepass = p
+        },
+      )
+    }
     queuePipe(
       {
         layout,
         vertex,
-        fragment: { module, entryPoint: 'fragment', targets: solidTargets },
-        depthStencil,
+        fragment: { module, entryPoint: solidEntry, targets: solidTargets },
+        depthStencil: solidDepthStencil,
       },
       6 + 4.5 * worldScale,
       (p) => {
         this.solid = p
       },
     )
+    if (this.shaders.splitSolid) {
+      queuePipe(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'altSolidFragment', targets: solidTargets },
+          depthStencil: solidDepthStencil,
+        },
+        4 + 3 * worldScale,
+        (p) => {
+          this.altSolid = p
+        },
+      )
+    }
+    if (useCutoutPrepass) {
+      queueBg(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
+          depthStencil,
+        },
+        (p) => {
+          this.cutoutPrepass = p
+        },
+      )
+    }
     if (this.shaders.cutoutSolid) {
       queueBg(
         {
           layout,
           vertex,
           fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
-          depthStencil,
+          depthStencil: cutoutDepthStencil,
         },
         (p) => {
           this.solidCutout = p
@@ -604,24 +660,64 @@ export class Studio {
           },
         )
       }
+      if (usePrepass) {
+        queuePipe(
+          {
+            layout: prepassLayout,
+            vertex: skinVertex,
+            depthStencil,
+          },
+          0.5,
+          (p) => {
+            this.skinPrepass = p
+          },
+        )
+      }
       queueBg(
         {
           layout,
           vertex: skinVertex,
-          fragment: { module, entryPoint: 'fragment', targets: solidTargets },
-          depthStencil,
+          fragment: { module, entryPoint: solidEntry, targets: solidTargets },
+          depthStencil: solidDepthStencil,
         },
         (p) => {
           this.skinSolid = p
         },
       )
+      if (this.shaders.splitSolid) {
+        queueLazy(
+          'skinAltSolid',
+          {
+            layout,
+            vertex: skinVertex,
+            fragment: { module, entryPoint: 'altSolidFragment', targets: solidTargets },
+            depthStencil: solidDepthStencil,
+          },
+          (p) => {
+            this.skinAltSolid = p
+          },
+        )
+      }
+      if (useCutoutPrepass) {
+        queueBg(
+          {
+            layout,
+            vertex: skinVertex,
+            fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
+            depthStencil,
+          },
+          (p) => {
+            this.skinCutoutPrepass = p
+          },
+        )
+      }
       if (this.shaders.cutoutSolid) {
         queueBg(
           {
             layout,
             vertex: skinVertex,
             fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
-            depthStencil,
+            depthStencil: cutoutDepthStencil,
           },
           (p) => {
             this.skinSolidCutout = p
@@ -1067,9 +1163,21 @@ export class Studio {
       colorAttachments: [colorTarget(this.mirror)],
       depthStencilAttachment: zTarget(this.mirrorZ, 'discard'),
     }
+    this.prepassDesc = this.prepass
+      ? {
+          colorAttachments: [],
+          depthStencilAttachment: zTarget(this.z, 'store'),
+        }
+      : null
     this.worldPassDesc = {
       colorAttachments: this.gbuf ? [colorTarget(this.color), gbufTarget(this.gbuf)] : [colorTarget(this.color)],
-      depthStencilAttachment: zTarget(this.z, this.shaders.temporal ? 'store' : 'discard'),
+      depthStencilAttachment: this.prepass
+        ? {
+            view: this.z,
+            depthLoadOp: 'load',
+            depthStoreOp: this.shaders.temporal ? 'store' : 'discard',
+          }
+        : zTarget(this.z, this.shaders.temporal ? 'store' : 'discard'),
     }
     this.brightPassDesc = { colorAttachments: [colorTarget(this.glow)] }
     this.reflSteps = this.chain(mirror, this.copyLight)
@@ -1256,6 +1364,7 @@ export class Studio {
     const u = new Uint32Array(buffer, 0, count * 20)
     const f = new Float32Array(buffer, 0, count * 20)
     const world = this.worldList
+    const altWorld = this.altWorldList
     const worldCutout = this.worldCutoutList
     const fields = this.fieldList
     const sky = this.skyList
@@ -1268,6 +1377,7 @@ export class Studio {
     const spotShadows = this.spotList
     const lampShadows = this.lampList
     world.length =
+      altWorld.length =
       worldCutout.length =
       fields.length =
       sky.length =
@@ -1283,6 +1393,7 @@ export class Studio {
     const pool = this.pool
     let elements = 0
     let worldUnsorted = false
+    let altWorldUnsorted = false
     let worldCutoutUnsorted = false
     let mirrorUnsorted = false
     for (let k = 0; k < count; k++) {
@@ -1365,17 +1476,22 @@ export class Studio {
           if (world.length && world[world.length - 1].key > key) worldUnsorted = true
           world.push(item)
         }
+      } else if (this.altSolid && (flags & DRAW_ALT_SOLID) !== 0) {
+        if (altWorld.length && altWorld[altWorld.length - 1].key > key) altWorldUnsorted = true
+        altWorld.push(item)
       } else {
         if (world.length && world[world.length - 1].key > key) worldUnsorted = true
         world.push(item)
       }
     }
     if (worldUnsorted) world.sort(byKey)
+    if (altWorldUnsorted) altWorld.sort(byKey)
     if (worldCutoutUnsorted) worldCutout.sort(byKey)
     if (mirrorUnsorted) mirror.sort(byKey)
 
     let slot = 0
     slot = this.packList(world, u, f, slot)
+    slot = this.packList(altWorld, u, f, slot)
     slot = this.packList(worldCutout, u, f, slot)
     slot = this.packList(mirror, u, f, slot)
     slot = this.packList(fields, u, f, slot)
@@ -1411,14 +1527,15 @@ export class Studio {
       }
       const ex = scene.cameraPos[0], ey = scene.cameraPos[1], ez = scene.cameraPos[2]
       const dx = ex - this.prevEye[0], dy = ey - this.prevEye[1], dz = ez - this.prevEye[2]
-      const valid = this.histValid && dx * dx + dy * dy + dz * dz < 100
+      const histReady = this.histValid
+      const valid = histReady && dx * dx + dy * dy + dz * dz < 100
       this.temporalData.set(vp, 0)
       this.temporalData.set(valid ? this.prevVp : vp, 16)
       invertMat4(this.invVp, vp)
       this.temporalData.set(this.invVp, 32)
       this.temporalData[48] = jx
       this.temporalData[49] = jy
-      this.temporalData[50] = valid ? 1 : 0
+      this.temporalData[50] = valid ? 1 : histReady ? 0 : -1
       this.temporalData[51] = this.frameNum & 1023
       this.device.queue.writeBuffer(this.temporalBuffer, 0, this.temporalData.buffer, 0, 208)
       this.prevVp.set(vp)
@@ -1544,12 +1661,48 @@ export class Studio {
         this.mirrorClear = !hasMirror
       }
     }
+    const cutoutReady = !this.shaders.cutoutPrepass || Boolean(this.cutoutPrepass && this.solidCutout)
+    if (this.prepass && this.prepassDesc) {
+      const zPass = encoder.beginRenderPass(this.prepassDesc)
+      zPass.setViewport(0, 0, this.w, this.h, 0.02, 1)
+      const skinPre = this.skinSolid ? this.skinPrepass : null
+      this.batch(zPass, this.prepass, this.world, world, false, fallbackGroup, skinPre, this.world)
+      if (altWorld.length) {
+        const altSkinPre = this.skinAltSolid ? this.skinPrepass : null
+        this.batch(zPass, this.prepass, this.world, altWorld, false, fallbackGroup, altSkinPre, this.world)
+      }
+      if (this.cutoutPrepass && this.solidCutout && worldCutout.length) {
+        const cutSkinPre = this.skinSolidCutout ? this.skinCutoutPrepass : null
+        this.batch(zPass, this.cutoutPrepass, this.world, worldCutout, true, fallbackGroup, cutSkinPre, this.world)
+      }
+      if (overlays.length) {
+        zPass.setViewport(0, 0, this.w, this.h, 0, 0.02)
+        this.batch(zPass, this.prepass, this.world, overlays, false, fallbackGroup, skinPre, this.world)
+      }
+      zPass.end()
+    }
     const pass = encoder.beginRenderPass(this.worldPassDesc)
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
+    if (this.prepass && worldCutout.length && this.solidCutout && cutoutReady) {
+      const skinCut = !this.shaders.cutoutPrepass || this.skinCutoutPrepass ? this.skinSolidCutout : null
+      this.batch(
+        pass,
+        this.solidCutout,
+        this.world,
+        worldCutout,
+        true,
+        fallbackGroup,
+        skinCut,
+        this.world,
+      )
+    }
     this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world)
-    if (worldCutout.length) {
+    if (altWorld.length && this.altSolid) {
+      this.batch(pass, this.altSolid, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid')
+    }
+    if (!this.prepass && worldCutout.length) {
       this.batch(
         pass,
         this.solidCutout,

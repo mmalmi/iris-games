@@ -82,6 +82,11 @@ impl Renderer {
                 )
             })
             .context("Missing native 8-bit RGB surface format")?;
+        // Prefer opaque composition on Wayland/Hyprland/DXGI so alpha channels never
+        // cause transient compositor transparency flicker.
+        if caps.alpha_modes.contains(&gpu::CompositeAlphaMode::Opaque) {
+            config.alpha_mode = gpu::CompositeAlphaMode::Opaque;
+        }
         // Prefer blocking Fifo vsync so present() paces cleanly to the display's native
         // refresh rate (60/120/144+ Hz) without CPU-side double-sleeping or spin loops.
         config.present_mode = if caps.present_modes.contains(&gpu::PresentMode::Fifo) {
@@ -106,6 +111,7 @@ impl Renderer {
     /// host's immutable white texture; the glyph atlas only contains font data.
     pub fn clear_game(&mut self) {
         self.depth = None;
+        self.gpu.fallback_depth = None;
         self.gpu.studio = None;
         self.gpu.studio_enabled = true;
         for slot in &mut self.gpu.meshes {
@@ -274,9 +280,11 @@ impl Renderer {
             self.configured = true;
             self.depth = None;
         }
-        // Skip unused standard depth buffer while Studio owns its own scaled depth target.
+        // Keep the standard depth target allocated lazily whenever needed (including
+        // rare transient frames where Studio skips/falls back) so fallback never draws depthless.
         let use_studio = self.gpu.studio_enabled && self.gpu.studio.is_some();
-        if !use_studio && self.depth.is_none() && !frame.draws.is_empty() {
+        let studio_may_fallback = !use_studio || frame.draws.is_empty() || frame.uniforms.is_empty();
+        if studio_may_fallback && self.depth.is_none() && !frame.draws.is_empty() {
             self.depth = Some(self.gpu.depth_target(width, height));
         }
         let output = match self.surface.get_current_texture() {
@@ -405,6 +413,7 @@ struct Graphics {
     hdr_rgb: gpu::TextureFormat,
     studio: Option<Studio>,
     studio_enabled: bool,
+    fallback_depth: Option<(u32, u32, gpu::TextureView)>,
     scene_layout: gpu::BindGroupLayout,
     batch: hud::Batch,
     draws: Vec<[u32; 20]>,
@@ -553,6 +562,7 @@ impl Graphics {
             hdr_rgb,
             studio: None,
             studio_enabled: true,
+            fallback_depth: None,
             world: None,
             scene_layout: layout,
             batch: hud::Batch::default(),
@@ -1050,8 +1060,23 @@ impl Graphics {
         }
 
         self.order_draws(frame)?;
+        let active_depth = if let Some(d) = depth {
+            Some(d)
+        } else if !self.draws.is_empty() {
+            let [w, h] = surface_size;
+            if self
+                .fallback_depth
+                .as_ref()
+                .is_none_or(|(dw, dh, _)| *dw != w || *dh != h)
+            {
+                self.fallback_depth = Some((w, h, self.depth_target(w, h)));
+            }
+            self.fallback_depth.as_ref().map(|(_, _, v)| v)
+        } else {
+            None
+        };
         let draws = &self.draws;
-        let pipelines = if depth.is_some() {
+        let pipelines = if active_depth.is_some() {
             self.world.get_or_insert_with(|| {
                 Pipelines::new(
                     &self.device,
@@ -1086,13 +1111,15 @@ impl Graphics {
                         store: gpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: depth.map(|view| gpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(gpu::Operations {
-                        load: gpu::LoadOp::Clear(1.),
-                        store: gpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
+                depth_stencil_attachment: active_depth.map(|view| {
+                    gpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(gpu::Operations {
+                            load: gpu::LoadOp::Clear(1.),
+                            store: gpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
                 }),
                 ..Default::default()
             });

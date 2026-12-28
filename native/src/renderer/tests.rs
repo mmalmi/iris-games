@@ -3,9 +3,24 @@ use super::*;
 use crate::frame::{Hud, Texture};
 use crate::runtime::lighting::{DEFAULT_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS, MAX_GPU_UNIFORMS};
 
+fn test_font() -> Result<Vec<u8>> {
+    for path in [
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Ok(bytes);
+        }
+    }
+    anyhow::bail!("no test system font found")
+}
+
 #[test]
 fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
-    let font = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf")?;
+    let font = test_font()?;
     let instance = gpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = gpu::TextureFormat::Rgba8Unorm;
@@ -189,7 +204,7 @@ fn batches_only_adjacent_compatible_draws_within_each_pass() {
 
 #[test]
 fn native_studio_renders_custom_wgsl_and_hud_clip_on_metal() -> Result<()> {
-    let font = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf")?;
+    let font = test_font()?;
     let instance = gpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = gpu::TextureFormat::Rgba8Unorm;
@@ -242,12 +257,15 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: false,
         lights: false,
         lamp_shadow: false,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -370,7 +388,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
 
 #[test]
 fn native_studio_gbuffer_post_scene_and_dynamic_lights_on_metal() -> Result<()> {
-    let font = std::fs::read("/System/Library/Fonts/Supplemental/Arial.ttf")?;
+    let font = test_font()?;
     let instance = gpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
     let format = gpu::TextureFormat::Rgba8Unorm;
@@ -458,12 +476,15 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: true,
         lights: true,
         lamp_shadow: false,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -675,12 +696,15 @@ struct F { @builtin(position) clip: vec4f }
         post_scene: true,
         lights: false,
         lamp_shadow: false,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -741,12 +765,15 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         post_scene: false,
         lights: false,
         lamp_shadow: false,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -829,12 +856,15 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: true,
         lights: false,
         lamp_shadow: true,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: true,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -865,12 +895,14 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: true,
         lights: false,
         lamp_shadow: true,
+        lamps: 1,
         uniform_bytes: DEFAULT_GPU_UNIFORMS,
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: true,
         gi_half: true,
         lamp_cull: true,
         cutout_solid: true,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -937,12 +969,15 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         post_scene: false,
         lights: true,
         lamp_shadow: false,
+        lamps: 1,
         uniform_bytes: MAX_GPU_UNIFORMS,
         lights_bytes: wide_lights,
         temporal: false,
         gi_half: false,
         lamp_cull: false,
         cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -970,5 +1005,234 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         p8k[0] > 230 && p8k[1] > 230 && (110..=145).contains(&p8k[2]),
         "64 KiB tail uniform + lights@65456 + palette@69552: {p8k:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn native_studio_split_solid_prepass_multi_lamp_and_fresh_history() -> Result<()> {
+    let font = test_font()?;
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let mut graphics = Graphics::new(&adapter, format, &font)?;
+
+    // Left quad -> solidFragment (red); right quad (DRAW_ALT_SOLID = 64) -> altSolidFragment (green).
+    // Also exercises 4-lamp shadow atlas (lampShadow..lampShadow3), opaque Z-prepass (cutout_solid),
+    // and temporal.info.z == -1.0 on frame 0 (fresh target) -> 1.0 on frame 1 -> 0.0 on camera jump.
+    let world_wgsl = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(9) var spot_lamp: texture_depth_2d;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn lampShadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn lampShadow1(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn lampShadow2(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn lampShadow3(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(f: F) -> GOut { return GOut(vec4f(0.0, 0.0, 1.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn solidFragment(f: F) -> GOut {
+    let s = textureSampleCompareLevel(spot_lamp, compare, vec2f(0.25, 0.25), 0.5) * 0.0;
+    return GOut(vec4f(1.0 + s, 0.0, 0.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn altSolidFragment(f: F) -> GOut {
+    return GOut(vec4f(0.0, 1.0, 0.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn cutoutSolidFragment(f: F) -> GOut { return GOut(vec4f(1.0, 1.0, 0.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn skyFragment(f: F) -> GOut { return GOut(vec4f(0.0, 0.0, 0.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn mistFragment(f: F) -> GOut { return GOut(vec4f(0.0), vec4f(0.0)); }
+"#;
+    let lens_wgsl = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Temporal { cur_vp: mat4x4f, prev_vp: mat4x4f, inv_vp: mat4x4f, info: vec4f }
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> g: Globals;
+@group(0) @binding(4) var gbuf: texture_2d<f32>;
+@group(0) @binding(5) var radiance: texture_2d<f32>;
+@group(0) @binding(6) var history: texture_2d<f32>;
+@group(0) @binding(7) var depth_tex: texture_depth_2d;
+@group(0) @binding(8) var<uniform> temporal: Temporal;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn resolve(o: Out) -> @location(0) vec4f {
+    let cur = textureSampleLevel(src, smp, o.uv, 0.0);
+    let _prev = textureSampleLevel(history, smp, o.uv, 0.0);
+    let _d = textureLoad(depth_tex, vec2i(o.p.xy), 0);
+    let _gb = textureSampleLevel(gbuf, smp, o.uv, 0.0);
+    let _rad = textureSampleLevel(radiance, smp, o.uv, 0.0);
+    // Encode temporal.info.z (-1 -> 0.0, 0 -> 0.5, 1 -> 1.0) into blue channel.
+    let flag_b = clamp(temporal.info.z * 0.5 + 0.5, 0.0, 1.0);
+    return vec4f(cur.r, cur.g, flag_b, 1.0) + (_prev + _gb + _rad) * 0.0 + vec4f((_d + g.eye.x) * 0.0);
+}
+@fragment fn lens(o: Out) -> @location(0) vec4f {
+    return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0
+         + textureSample(gbuf, smp, o.uv) * 0.0 + textureSample(radiance, smp, o.uv) * 0.0
+         + vec4f(g.eye.x * 0.0);
+}
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_wgsl.into(),
+        lens: lens_wgsl.into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: true,
+        lights: false,
+        lamp_shadow: true,
+        lamps: 4,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: true,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: true,
+        cutout_prepass: false,
+        split_solid: true,
+    }));
+    assert!(
+        graphics.studio.is_some(),
+        "split_solid + 4-lamp + prepass + temporal Studio should compile"
+    );
+
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: None,
+        size: gpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let read_pixels = |g: &Graphics| -> Result<Vec<u8>> {
+        let buffer = g.device.create_buffer(&gpu::BufferDescriptor {
+            label: None,
+            size: 64 * 256,
+            usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = g.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            gpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: gpu::TexelCopyBufferLayout {
+                    bytes_per_row: Some(256),
+                    ..Default::default()
+                },
+            },
+            target.size(),
+        );
+        g.queue.submit([encoder.finish()]);
+        buffer.map_async(gpu::MapMode::Read, .., |res| res.unwrap());
+        g.device.poll(gpu::PollType::Wait)?;
+        Ok(buffer.slice(..).get_mapped_range().to_vec())
+    };
+    let at = |px: &[u8], x: usize, y: usize| [px[y * 256 + x * 4], px[y * 256 + x * 4 + 1], px[y * 256 + x * 4 + 2]];
+
+    let make_quad = |x0: f32, x1: f32| -> Vec<u8> {
+        let mut out = Vec::new();
+        for (x, y) in [(x0, -1.0f32), (x1, -1.0), (x1, 1.0), (x0, -1.0), (x1, 1.0), (x0, 1.0)] {
+            out.extend_from_slice(bytemuck::bytes_of(&[
+                x.to_bits(),
+                y.to_bits(),
+                0.5f32.to_bits(),
+                0,
+                0,
+                1f32.to_bits(),
+                0,
+                0,
+                u32::MAX,
+            ]));
+        }
+        out
+    };
+    let mut frame = Frame::default();
+    frame.scene[19] = 256; // SCENE_GPU
+    for i in [0, 5, 10, 15] {
+        frame.scene[i] = 1f32.to_bits();
+    }
+    frame.uniforms = vec![0u8; DEFAULT_GPU_UNIFORMS];
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0,
+        vertices: make_quad(-1.0, 0.0),
+        indices: vec![],
+    });
+    frame.meshes.push(Mesh::Upload {
+        id: 2,
+        texture: 0,
+        flags: 0,
+        vertices: make_quad(0.0, 1.0),
+        indices: vec![],
+    });
+    let mut draw_left = [0u32; 20];
+    draw_left[0] = 1;
+    draw_left[1] = 4096; // solidFragment + directional shadow
+    draw_left[2] = u32::MAX;
+    let mut draw_right = [0u32; 20];
+    draw_right[0] = 2;
+    draw_right[1] = 64 | 4096; // DRAW_ALT_SOLID -> altSolidFragment
+    draw_right[2] = u32::MAX;
+    for i in [0, 5, 10, 15] {
+        draw_left[i + 4] = 1f32.to_bits();
+        draw_right[i + 4] = 1f32.to_bits();
+    }
+    frame.draws.push(draw_left);
+    frame.draws.push(draw_right);
+
+    graphics.upload(&frame)?;
+    frame.meshes.clear();
+
+    // Frame 0: fresh target -> temporal.info.z == -1.0 (blue ~= 0), left red (solidFragment), right green (altSolidFragment).
+    graphics.draw(&frame, &view, None, [64, 64], [64., 64.], 1.)?;
+    let px0 = read_pixels(&graphics)?;
+    let l0 = at(&px0, 16, 32);
+    let r0 = at(&px0, 48, 32);
+    assert!(l0[0] > 230 && l0[1] < 20 && l0[2] < 20, "frame 0 left solidFragment + fresh hist (-1): {l0:?}");
+    assert!(r0[0] < 20 && r0[1] > 230 && r0[2] < 20, "frame 0 right altSolidFragment + fresh hist (-1): {r0:?}");
+
+    // Frame 1: steady camera -> temporal.info.z == 1.0 (blue ~= 255).
+    graphics.draw(&frame, &view, None, [64, 64], [64., 64.], 1.)?;
+    let px1 = read_pixels(&graphics)?;
+    let l1 = at(&px1, 16, 32);
+    assert!(l1[0] > 230 && l1[2] > 230, "frame 1 valid history (+1): {l1:?}");
+
+    // Frame 2: large camera teleport (>10 m) -> temporal.info.z == 0.0 (blue ~= 128).
+    frame.scene[16] = 50.0f32.to_bits();
+    graphics.draw(&frame, &view, None, [64, 64], [64., 64.], 1.)?;
+    let px2 = read_pixels(&graphics)?;
+    let l2 = at(&px2, 16, 32);
+    assert!(l2[0] > 230 && (110..=145).contains(&l2[2]), "frame 2 camera jump (0): {l2:?}");
     Ok(())
 }
