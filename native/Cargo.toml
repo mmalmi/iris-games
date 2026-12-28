@@ -27,7 +27,7 @@ wasmtime = { version = "52.0.1", default-features = false, features = ["std", "r
 wasmparser = { version = "0.264", default-features = false, features = ["std", "simd"] }
 
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
-nvpn-fips-core = { version = "=0.4.135", features = ["webrtc-transport"] }
+nvpn-fips-core = { version = "=0.4.136", features = ["webrtc-transport"] }
 hashtree-fips-transport = {version = "=0.5.17", features = ["webrtc-endpoint"]}
 iris-calls = { version = "=0.1.4", features = ["noise-suppression"] }
 chacha20poly1305 = "0.10.1"
@@ -41,7 +41,7 @@ negentropy = "=0.5.3"
 nostr-social-graph = "=0.2.9"
 async-trait = "0.1"
 nostr-pubsub = { version = "=0.1.26", features = ["file-store"] }
-nostr-pubsub-fips = "=0.7.8"
+nostr-pubsub-fips = "=0.7.9"
 hashtree-core = "=0.3.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }

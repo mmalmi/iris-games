@@ -342,10 +342,11 @@ test('gallery modal preloads only prev and next screenshots at lightbox size thr
   await expect.poll(() => lightboxRequestsFor(2).length).toBeGreaterThanOrEqual(1)
   expect(lightboxRequestsFor(1).length).toBe(shot1CountBefore)
 
-  // Moving back via keyboard to index 0 and wrapping to index 3 reuses preloaded shot 3.
-  const shot3CountBefore = lightboxRequestsFor(3).length
+  // Moving back via keyboard to index 0 preloads shot 3 again, and wrapping to index 3 reuses that preloaded slide.
   await page.keyboard.press('ArrowLeft')
   await expect(dialog).toContainText('1 / 4')
+  await expect(dialog.locator('img.lightbox-img-preload[src$="' + encodedShots[3] + '"]')).toHaveCount(1)
+  const shot3CountBefore = lightboxRequestsFor(3).length
   await page.keyboard.press('ArrowLeft')
   await expect(dialog).toContainText('4 / 4')
   await expect(dialog.locator('img.lightbox-img')).toHaveAttribute('src', new RegExp(`${encodedShots[3]}$`))
