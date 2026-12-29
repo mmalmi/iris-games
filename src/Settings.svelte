@@ -33,18 +33,18 @@
     gamePersonal,
     removeGamePlaytime,
     setDesktopNotifications,
+    setFriendRequestPolicy,
     setHudChat,
-    setMessagePolicy,
     setMicDeviceId,
     setMicMode,
     setMouseSensitivity,
     setP2PSharing,
     setPersonalizeForYou,
     setPlaytimeTracking,
+    setPresenceStatus,
     setShowActivity,
     setShowOverlayHint,
     setShowPlaying,
-    setShowPresence,
     setAutoMuteOvermuted,
     setVoiceCompressor,
     setVoiceListen,
@@ -74,7 +74,7 @@
   import { getSharedGameExtraStorage, type GameStorageUsage } from './sandbox/game-storage'
   import type { LocalSave } from './sandbox/storage'
   import type { MicMode } from './playtime'
-  import { syncMessagePolicy } from './friend-chat'
+  import { syncFriendChatPresence, syncFriendRequestPolicy } from './friend-chat'
   import {
     formatMediaError,
     listAudioInputDevices,
@@ -121,13 +121,18 @@
   const summary = $derived(summarizePlaytime(playedGames))
   const trackingEnabled = $derived($gamePersonal.settings.playtimeTracking)
   const personalizeEnabled = $derived($gamePersonal.settings.personalizeForYou)
-  const presenceEnabled = $derived($gamePersonal.settings.showPresence)
+  const presenceStatus = $derived($gamePersonal.settings.presenceStatus)
+  const presenceOnline = $derived(presenceStatus === 'online')
   const playingEnabled = $derived($gamePersonal.settings.showPlaying)
-  const messagePolicy = $derived($gamePersonal.settings.messagePolicy)
-  const policies = [
-    { id: 'friends', label: 'Friends only' },
-    { id: 'recent', label: 'Recent players' },
+  const friendRequestPolicy = $derived($gamePersonal.settings.friendRequestPolicy)
+  const statusOptions = [
+    { id: 'online', label: 'Online' },
+    { id: 'invisible', label: 'Invisible' },
+  ] as const
+  const requestPolicies = [
     { id: 'everyone', label: 'Everyone' },
+    { id: 'recent', label: 'Recent players' },
+    { id: 'off', label: 'Off' },
   ] as const
   const notificationsEnabled = $derived($gamePersonal.settings.desktopNotifications)
   const p2pEnabled = $derived($gamePersonal.settings.p2pSharing)
@@ -467,14 +472,15 @@
     setPersonalizeForYou(target.checked)
   }
 
-  function togglePresence(e: Event) {
-    const target = e.currentTarget as HTMLInputElement
-    setShowPresence(target.checked)
+  function selectPresenceStatus(next: 'online' | 'invisible') {
+    setPresenceStatus(next)
+    syncFriendChatPresence()
   }
 
   function togglePlaying(e: Event) {
     const target = e.currentTarget as HTMLInputElement
     setShowPlaying(target.checked)
+    syncFriendChatPresence()
   }
 
   async function toggleNotifications(e: Event) {
@@ -794,32 +800,29 @@
 
     <SettingsGroup title="Presence and messages">
       <SettingsGroupItem>
-        <label class="row toggle-row">
-          <span class="row-copy">
-            <strong>Show online presence</strong>
-            <span class="sub">
-              Publish your online status and enable live messages. Your status is public. Off by default.
-            </span>
+        <div class="row-copy">
+          <strong>Online status</strong>
+          <div class="sort-control message-policy" role="group" aria-label="Online status">
+            {#each statusOptions as option (option.id)}
+              <button
+                type="button"
+                aria-pressed={presenceStatus === option.id}
+                onclick={() => selectPresenceStatus(option.id)}>{option.label}</button
+              >
+            {/each}
+          </div>
+          <span class="sub">
+            Only accepted friends can see when you’re online. Your friends list stays private on this device.
           </span>
-          <span class="switch">
-            <input
-              type="checkbox"
-              role="switch"
-              aria-label="Show online presence"
-              checked={presenceEnabled}
-              onchange={togglePresence}
-            />
-            <span class="slider" aria-hidden="true"></span>
-          </span>
-        </label>
+        </div>
       </SettingsGroupItem>
 
       <SettingsGroupItem>
-        <label class="row toggle-row" class:dim={!presenceEnabled}>
+        <label class="row toggle-row" class:dim={!presenceOnline}>
           <span class="row-copy">
             <strong>Show what you’re playing</strong>
             <span class="sub">
-              Includes the current game title and listing link while you’re actively playing.
+              Shares your current game title and link with accepted friends while you’re online.
             </span>
           </span>
           <span class="switch">
@@ -828,49 +831,46 @@
               role="switch"
               aria-label="Show what you’re playing"
               checked={playingEnabled}
-              disabled={!presenceEnabled}
+              disabled={!presenceOnline}
               onchange={togglePlaying}
             />
             <span class="slider" aria-hidden="true"></span>
           </span>
         </label>
         <p class="presence-status">
-          {#if !presenceEnabled}
-            Hidden · Others won’t see when you’re online or what you’re playing.
+          {#if !presenceOnline}
+            Invisible · You can still see online friends, while appearing offline to them.
           {:else if !viewer}
-            Saved · Sign in via Friends to share your live status.
+            Saved · Sign in to share your online status with accepted friends.
           {:else if playingEnabled}
-            Public · Shares online status and current game.
+            Friends only · Shares online status and current game with friends.
           {:else}
-            Public · Shares online status only.
+            Friends only · Shares online status only with friends.
           {/if}
         </p>
       </SettingsGroupItem>
       <SettingsGroupItem isLast={true}>
         <div class="row-copy">
-          <strong>Who can message you</strong>
-          <div class="sort-control message-policy" role="group" aria-label="Who can message you">
-            {#each policies as option (option.id)}
+          <strong>Who can send friend requests</strong>
+          <div class="sort-control message-policy" role="group" aria-label="Who can send friend requests">
+            {#each requestPolicies as option (option.id)}
               <button
                 type="button"
-                aria-pressed={messagePolicy === option.id}
+                aria-pressed={friendRequestPolicy === option.id}
                 onclick={() => {
-                  setMessagePolicy(option.id)
-                  syncMessagePolicy(option.id)
+                  setFriendRequestPolicy(option.id)
+                  syncFriendRequestPolicy(option.id)
                 }}>{option.label}</button
               >
             {/each}
           </div>
           <span class="sub">
-            {#if messagePolicy === 'friends'}
-              Only people you follow and friends you’ve added can message you. Clears requests and pauses other chats.
+            {#if friendRequestPolicy === 'off'}
+              New incoming friend requests are ignored. Existing friends can still see you and message you.
+            {:else if friendRequestPolicy === 'recent'}
+              Only players you’ve played with online in the last 7 days can send a friend request.
             {:else}
-              {#if messagePolicy === 'recent'}
-                Only players you’ve played with online in the last 7 days can send a request.
-              {:else}
-                Anyone signed in can send a request.
-              {/if}
-              Friends and approved chats go straight to your inbox. Up to 10 silent requests per hour, one per sender per week.
+              Anyone can send a private friend request. Up to 20 pending requests, one per sender per week.
             {/if}
           </span>
         </div>

@@ -6,7 +6,9 @@ import { npubEncode } from 'nostr-tools/nip19'
 import { matchFilters, type Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
-import { PRESENCE_KIND } from '../src/presence'
+import * as nip44 from 'nostr-tools/nip44'
+import { FRIEND_WRAP_KIND, PRESENCE_KIND } from '../src/presence'
+import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
@@ -135,6 +137,12 @@ async function installExtensionSigner(page: Page, sk: Uint8Array, pk: string) {
   await page.exposeFunction('__signEvent', (draft: Parameters<typeof finalizeEvent>[0]) =>
     finalizeEvent(draft, sk),
   )
+  await page.exposeFunction('__nip44Encrypt', (recipientPk: string, plaintext: string) =>
+    nip44.v2.encrypt(plaintext, nip44.v2.utils.getConversationKey(sk, recipientPk)),
+  )
+  await page.exposeFunction('__nip44Decrypt', (senderPk: string, ciphertext: string) =>
+    nip44.v2.decrypt(ciphertext, nip44.v2.utils.getConversationKey(sk, senderPk)),
+  )
   await page.addInitScript((pubkey) => {
     if (location.hostname === 'games.iris.to') {
       Object.assign(window, {
@@ -142,6 +150,18 @@ async function installExtensionSigner(page: Page, sk: Uint8Array, pk: string) {
           getPublicKey: async () => pubkey,
           signEvent: async (draft: unknown) =>
             (window as unknown as { __signEvent: (d: unknown) => Promise<unknown> }).__signEvent(draft),
+          nip44: {
+            encrypt: async (recipientPk: string, plaintext: string) =>
+              (window as unknown as { __nip44Encrypt: (p: string, t: string) => Promise<string> }).__nip44Encrypt(
+                recipientPk,
+                plaintext,
+              ),
+            decrypt: async (senderPk: string, ciphertext: string) =>
+              (window as unknown as { __nip44Decrypt: (p: string, t: string) => Promise<string> }).__nip44Decrypt(
+                senderPk,
+                ciphertext,
+              ),
+          },
         },
       })
     }
@@ -333,7 +353,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     ),
   )
 
-  // Alice follows Bob & Offline Sam; Bob follows Alice.
+  // Alice follows Bob, Offline Sam & public root (so studioAuthor is distance 2 until Alice follows directly).
   relay.seed(
     finalizeEvent(
       {
@@ -342,6 +362,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
         tags: [
           ['p', bobPk, '', 'Bob'],
           ['p', offlinePk, '', 'Offline Sam'],
+          ['p', PUBLIC_SOCIAL_ROOT, '', 'Public Root'],
         ],
         content: '',
       },
@@ -353,7 +374,10 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
       {
         kind: 3,
         created_at: now - 10,
-        tags: [['p', alicePk, '', 'Alice']],
+        tags: [
+          ['p', alicePk, '', 'Alice'],
+          ['p', studioAuthor, '', 'Iris Games Studio'],
+        ],
         content: '',
       },
       bobSk,
@@ -471,45 +495,43 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
     await expect(page.locator(`article [data-publisher="${studioAuthor}"] .iris-favorite-star`).first()).toBeVisible()
 
-    // 2. Bob goes online via Friends -> publishes NIP-38 with a valid ['fips', '02...'|'03...'] tag.
+    // 2. Alice opens Friends (already Online by default for friends only!), pastes Bob's profile address, and sends an encrypted friend request.
+    await page.getByRole('button', { name: 'Friends', exact: true }).click()
+    const statusBar = page.getByTestId('friends-status-bar')
+    await expect(statusBar.getByRole('button', { name: 'Online', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await page.getByLabel('Find a friend').fill(npubEncode(bobPk))
+    await page.getByRole('dialog', { name: 'Friends' }).getByRole('button', { name: 'Add friend', exact: true }).click()
+    await expect(page.locator(`[data-friend="${bobPk}"]`)).toContainText('Request sent')
+    await expect.poll(() => relay.published.some((e) => e.kind === FRIEND_WRAP_KIND)).toBe(true)
+
+    // 3. Bob opens Friends -> sees Friend requests (1) -> Accepts -> both exchange encrypted presence grants and see each other Online!
     await bobPage.getByRole('button', { name: 'Friends', exact: true }).click()
-    await bobPage.getByRole('button', { name: 'Go online', exact: true }).click()
-    await expect
-      .poll(() =>
-        relay.published.some(
-          (e) =>
-            e.kind === PRESENCE_KIND &&
-            e.pubkey === bobPk &&
-            e.tags.some((t) => t[0] === 'fips' && /^0[23][0-9a-f]{64}$/.test(t[1] ?? '')),
-        ),
-      )
-      .toBe(true)
+    await expect(bobPage.getByTestId('friend-requests-btn')).toBeVisible({ timeout: 10_000 })
+    await bobPage.getByTestId('friend-requests-btn').click()
+    await bobPage.getByRole('button', { name: 'Accept', exact: true }).click()
+
     // Bob closes Friends so we also test unread indicator arriving in the background!
+    await expect(bobPage.locator(`[data-friend="${alicePk}"]`).getByRole('button', { name: /Message/ })).toBeVisible({
+      timeout: 10_000,
+    })
     await bobPage.keyboard.press('Escape')
 
-    // 3. Alice opens Friends, goes online, loads friends, sees Bob online and Offline Sam offline.
-    await page.getByRole('button', { name: 'Friends', exact: true }).click()
-    await page.getByRole('button', { name: 'Go online', exact: true }).click()
-    await expect
-      .poll(() =>
-        relay.published.some(
-          (e) =>
-            e.kind === PRESENCE_KIND &&
-            e.pubkey === alicePk &&
-            e.tags.some((t) => t[0] === 'fips' && /^0[23][0-9a-f]{64}$/.test(t[1] ?? '')),
-        ),
-      )
-      .toBe(true)
-
-    await page.getByRole('button', { name: 'Load friends', exact: true }).click()
+    // Alice sees Bob live Online with encrypted presence (neither real pubkey ever appears on a kind-30315 event!).
     const bobRow = page.locator(`[data-friend="${bobPk}"]`)
     await expect(bobRow.getByRole('button', { name: 'Message Bob' })).toBeVisible({ timeout: 10_000 })
+    await expect(bobRow).toContainText('Online')
+    expect(
+      relay.published.some((e) => e.kind === PRESENCE_KIND && (e.pubkey === alicePk || e.pubkey === bobPk)),
+    ).toBe(false)
 
-    // Offline friend still falls back cleanly to Invite / Iris Chat.
-    const offlineRow = page.locator(`[data-friend="${offlinePk}"]`)
-    await expect(offlineRow.getByRole('button', { name: 'Invite Offline Sam' })).toBeVisible()
+    // Steam-style Invisible toggle: Alice goes Invisible -> still sees Bob Online, then switches back to Online!
+    await statusBar.getByRole('button', { name: 'Invisible', exact: true }).click()
+    await expect(statusBar.getByRole('button', { name: 'Invisible', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(bobRow).toContainText('Online')
+    await statusBar.getByRole('button', { name: 'Online', exact: true }).click()
+    await expect(statusBar.getByRole('button', { name: 'Online', exact: true })).toHaveAttribute('aria-pressed', 'true')
 
-    // Clicking Bob's name opens Bob's Profile Card showing bio + "Follows you" + live Message button.
+    // Clicking Bob's name opens Bob's Profile Card showing bio + "Follows you" + live Message & Remove friend buttons.
     await bobRow.getByRole('button', { name: 'View profile for Bob' }).click()
     const bobCard = page.getByTestId('profile-card')
     const shotDir = process.env.CAPTURE_SHOTS
@@ -517,6 +539,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await expect(bobCard).not.toContainText(/npub1|FIPS/i)
     await expect(bobCard.getByTestId('profile-about')).toContainText('Multiplayer host')
     await expect(bobCard.getByTestId('profile-follows-you')).toBeVisible()
+    await expect(bobCard.getByTestId('profile-remove-friend')).toBeVisible()
     if (shotDir) await page.screenshot({ path: `${shotDir}/profile-card.png` })
 
     // Clicking Message from Bob's Profile Card opens the live DM thread with Bob (no FIPS jargon)!
@@ -599,7 +622,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     )
     expect(bobFocusCalls).toBe(1)
 
-    // Verify ZERO DM content or kind-4/1059/1060 events ever touched the Nostr relay!
+    // Verify ZERO DM text ever touched the Nostr relay!
     const dmRelayEvents = relay.published.slice(relayCountBeforeDm).filter((e) => e.kind !== PRESENCE_KIND)
     expect(dmRelayEvents).toEqual([])
     expect(
@@ -608,7 +631,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
       ),
     ).toBe(false)
 
-    // 5. Verify narrow mobile viewport (360px) has zero horizontal overflow in Friends DM & Profile Card.
+    // 6. Verify narrow mobile viewport (360px) has zero horizontal overflow in Friends DM & Friends list.
     await page.setViewportSize({ width: 360, height: 740 })
     expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     if (shotDir) await page.screenshot({ path: `${shotDir}/dm-mobile.png` })
@@ -626,7 +649,15 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await page.getByLabel('Find a friend').fill(npubEncode(randomPk))
     await expect(friendsDlg.locator('.lookup-person strong')).toHaveText(/^[A-Z][a-z]+ [A-Z][a-z]+$/)
     await expect(friendsDlg.locator('.lookup-person')).not.toContainText('npub1')
-    await expect(page.getByRole('button', { name: 'View profile' })).toBeVisible()
+    await expect(friendsDlg.getByRole('button', { name: 'Add friend', exact: true })).toBeVisible()
+
+    // 7. Unfriending Bob rotates Alice's channel key and immediately shows Alice Offline to Bob.
+    await page.getByLabel('Find a friend').fill('')
+    await bobRow.getByRole('button', { name: 'View profile for Bob' }).click()
+    await page.getByTestId('profile-remove-friend').click()
+    await page.keyboard.press('Escape')
+    await expect(page.locator(`[data-friend="${bobPk}"]`)).toHaveCount(0)
+    await expect(bobPage.locator('.dm-status')).toContainText('Offline', { timeout: 10_000 })
 
     expect(errors).toEqual([])
   } finally {
@@ -635,7 +666,7 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
   }
 })
 
-test('message privacy stays independent of presence and unapproved messages wait quietly in Requests', async ({
+test('friend request privacy policies gate incoming requests and work cleanly on mobile', async ({
   browser,
   page,
   baseURL,
@@ -645,8 +676,6 @@ test('message privacy stays independent of presence and unapproved messages wait
   const sender = getPublicKey(senderKey)
   const recipient = getPublicKey(recipientKey)
   const relay = new MemoryRelay()
-  const created_at = Math.floor(Date.now() / 1000)
-  relay.seed(finalizeEvent({ kind: 3, created_at, tags: [['p', recipient, '', 'River']], content: '' }, senderKey))
   const seed = await startLocalFipsWebSocketSeed()
   const other = await browser.newContext({ serviceWorkers: 'block' })
   try {
@@ -655,28 +684,22 @@ test('message privacy stays independent of presence and unapproved messages wait
     const receiving = await other.newPage()
     await installExtensionSigner(page, senderKey, sender)
     await installExtensionSigner(receiving, recipientKey, recipient)
-    await receiving.addInitScript(() => {
-      Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false })
-      Object.assign(window, {
-        Notification: class {
-          static permission = 'granted'
-          constructor() { sessionStorage.setItem('test-notified', '1') }
-        },
-      })
-    })
+
     await receiving.goto(gamesOrigin + '/?settings')
     await signInWithExtension(receiving)
-    const policy = receiving.getByRole('group', { name: 'Who can message you' })
-    await expect(policy.getByRole('button', { name: 'Recent players' })).toHaveAttribute('aria-pressed', 'true')
-    await policy.getByRole('button', { name: 'Friends only' }).click()
+    const statusGroup = receiving.getByRole('group', { name: 'Online status' })
+    const policy = receiving.getByRole('group', { name: 'Who can send friend requests' })
+    await expect(statusGroup.getByRole('button', { name: 'Online', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(policy.getByRole('button', { name: 'Everyone' })).toHaveAttribute('aria-pressed', 'true')
+
+    await policy.getByRole('button', { name: 'Off' }).click()
+    await statusGroup.getByRole('button', { name: 'Invisible' }).click()
     await receiving.reload()
-    await expect(policy.getByRole('button', { name: 'Friends only' })).toHaveAttribute('aria-pressed', 'true')
-    const presence = receiving.getByRole('switch', { name: 'Show online presence' })
-    await expect(presence).not.toBeChecked()
-    expect(relay.published).toEqual([])
-    await presence.click()
-    await expect.poll(() => relay.published.some(e => e.pubkey === recipient && e.tags.some(t => t[0] === 'fips'))).toBe(true)
+    await expect(policy.getByRole('button', { name: 'Off' })).toHaveAttribute('aria-pressed', 'true')
+    await expect(statusGroup.getByRole('button', { name: 'Invisible' })).toHaveAttribute('aria-pressed', 'true')
+
     await policy.getByRole('button', { name: 'Everyone' }).click()
+    await statusGroup.getByRole('button', { name: 'Online' }).click()
     await receiving.setViewportSize({ width: 360, height: 740 })
     await policy.scrollIntoViewIfNeeded()
     expect(await receiving.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
@@ -685,37 +708,38 @@ test('message privacy stays independent of presence and unapproved messages wait
     }
     await receiving.setViewportSize({ width: 1280, height: 800 })
 
+    // Sender sends a private encrypted friend request; Recipient opens Friends, sees it, accepts, and both chat directly!
     await page.goto(gamesOrigin + '/?games')
     await signInWithExtension(page)
     await page.getByRole('button', { name: 'Friends', exact: true }).click()
-    await page.getByRole('button', { name: 'Go online' }).click()
-    await expect.poll(() => relay.published.some(e => e.pubkey === sender && e.tags.some(t => t[0] === 'fips'))).toBe(true)
-    await page.getByRole('button', { name: 'Load friends' }).click()
-    await page.locator(`[data-friend="${recipient}"]`).getByRole('button', { name: /Message / }).click()
-    await page.getByRole('textbox', { name: 'Direct message' }).fill('Another round tomorrow?')
-    await page.getByRole('button', { name: 'Send direct message' }).click()
-    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Delivered')
+    await page.getByLabel('Find a friend').fill(npubEncode(recipient))
+    await page.getByRole('dialog', { name: 'Friends' }).getByRole('button', { name: 'Add friend', exact: true }).click()
 
-    const friends = receiving.getByRole('button', { name: 'Friends', exact: true })
-    await expect(friends).not.toHaveClass(/unread/)
-    expect(await receiving.evaluate(() => sessionStorage.getItem('test-notified'))).toBeNull()
-    await friends.click()
-    await receiving.getByRole('button', { name: /Message requests/ }).click()
-    await expect(receiving.getByRole('dialog')).toContainText('Another round tomorrow?')
+    await receiving.getByRole('button', { name: 'Friends', exact: true }).click()
+    await expect(receiving.getByTestId('friend-requests-btn')).toBeVisible({ timeout: 10_000 })
+    await receiving.getByTestId('friend-requests-btn').click()
     await expect(receiving.getByRole('dialog')).not.toContainText(/npub1|FIPS/i)
     await receiving.setViewportSize({ width: 360, height: 740 })
     expect(await receiving.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
     if (process.env.CAPTURE_SHOTS) await receiving.screenshot({ path: process.env.CAPTURE_SHOTS + '/request-mobile.png' })
     await receiving.getByRole('button', { name: 'Accept', exact: true }).click()
+
+    await expect(page.locator(`[data-friend="${recipient}"]`).getByRole('button', { name: /Message/ })).toBeVisible({
+      timeout: 10_000,
+    })
+    await page.locator(`[data-friend="${recipient}"]`).getByRole('button', { name: /Message/ }).click()
+    await page.getByRole('textbox', { name: 'Direct message' }).fill('Another round tomorrow?')
+    await page.getByRole('button', { name: 'Send direct message' }).click()
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('Delivered', { timeout: 10_000 })
+
+    await receiving.locator(`[data-friend="${sender}"]`).getByRole('button', { name: /Message/ }).click()
     await expect(receiving.getByRole('log', { name: 'Direct messages' })).toContainText('Another round tomorrow?')
-    await expect(receiving.getByTestId('dm-audio-call')).toHaveCount(0)
     await receiving.getByRole('textbox', { name: 'Direct message' }).fill('See you tomorrow!')
     await receiving.getByRole('button', { name: 'Send direct message' }).click()
-    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('See you tomorrow!')
-    // Hashtree may signal independently. Neither user signs anything except presence.
-    const signed = relay.published.filter((e) => e.pubkey === sender || e.pubkey === recipient)
-    expect([...new Set(signed.map((e) => e.kind))]).toEqual([PRESENCE_KIND])
-    expect(relay.published.some((event) => [4, 1059, 1060].includes(event.kind))).toBe(false)
+    await expect(page.getByRole('log', { name: 'Direct messages' })).toContainText('See you tomorrow!', { timeout: 10_000 })
+
+    // Neither user's real pubkey ever appeared on a presence event, and no DM text ever touched relays.
+    expect(relay.published.some((e) => e.kind === PRESENCE_KIND && (e.pubkey === sender || e.pubkey === recipient))).toBe(false)
     expect(JSON.stringify(relay.published)).not.toMatch(/Another round tomorrow|See you tomorrow/)
   } finally {
     await other.close()

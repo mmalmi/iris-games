@@ -1,18 +1,16 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
-import { FriendChatEngine, encodeWire, decodeWire } from '../src/friend-chat.ts'
-import { recordRecentPlayers } from '../src/message-requests.ts'
-import { buildPresenceEvent } from '../src/presence.ts'
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { LocalFriendsStore } from '../src/friends-store.ts'
+import { readRecentPlayerSet, recordRecentPlayers } from '../src/message-requests.ts'
+import { generatePresenceChannel, type OpenedFriendWrap } from '../src/presence.ts'
 import { readGamesSettings, writeGamesSettings } from '../src/playtime.ts'
 
 const day = 86_400_000
 
 function fixture() {
   let now = 1_760_000_000_000
-  let outgoing = 0
-  let dials = 0
-  let id = 0
+  let wrapSeq = 0
   const data = new Map<string, string>()
   const storage = {
     getItem: (key: string) => data.get(key) ?? null,
@@ -20,185 +18,133 @@ function fixture() {
     removeItem: (key: string) => { data.delete(key) },
   }
   const viewer = getPublicKey(generateSecretKey())
-  function open(ownerPubkey = viewer) {
-    return new FriendChatEngine({
-      ownerPubkey,
-      localPeerFull: '02' + getPublicKey(generateSecretKey()),
-      sendDatagram: (_, bytes) => { if (decodeWire(bytes)?.type === 'ack') outgoing++ },
-      dialDirect: () => { dials++ },
-      storage,
-      nowMs: () => now,
-    })
-  }
-  function peer() {
-    const key = generateSecretKey()
-    const pubkey = getPublicKey(key)
-    const addr = getPublicKey(generateSecretKey())
-    const proof = () => finalizeEvent(
-      buildPresenceEvent({ mode: 'online', fipsPeer: '02' + addr, nowSec: Math.floor(now / 1000) }),
-      key,
-    )
-    function message(text = 'Hello', attach = true) {
-      return encodeWire({ v: 1, type: 'msg', id: (++id).toString(16).padStart(16, '0'), text, proof: attach ? proof() : undefined })
+  const open = (owner = viewer) => new LocalFriendsStore({ owner, storage, now: () => now })
+  const makeWrapId = () => (++wrapSeq).toString(16).padStart(64, '0')
+  const makeReq = (sender: string): OpenedFriendWrap => ({
+    wrapId: makeWrapId(),
+    sender,
+    createdAt: Math.floor(now / 1000),
+    signal: { v: 1, app: 'iris-games', type: 'friend_request' },
+  })
+  const makeGrant = (sender: string, epoch = 1): OpenedFriendWrap => {
+    const ch = generatePresenceChannel(epoch - 1, Math.floor(now / 1000))
+    return {
+      wrapId: makeWrapId(),
+      sender,
+      createdAt: Math.floor(now / 1000),
+      signal: {
+        v: 1,
+        app: 'iris-games',
+        type: 'presence_grant',
+        channelPk: ch.channelPk,
+        readSk: ch.readSk,
+        epoch: ch.epoch,
+      },
     }
-    return { pubkey, addr, message, hello: () => encodeWire({ v: 1, type: 'hello', proof: proof() }) }
   }
   return {
-    open, peer, storage, viewer, now: () => now,
-    acks: () => outgoing, dials: () => dials,
+    open,
+    makeReq,
+    makeGrant,
+    storage,
+    viewer,
+    now: () => now,
     advance: (delta: number) => { now += delta },
   }
 }
 
-test('recent players can request a chat without opening a thread, call or direct connection', () => {
-  const { open, peer, acks, dials } = fixture()
-  const chat = open()
-  const player = peer()
-  const other = peer()
-  const msg = player.message()
-  assert.equal(chat.handleDatagram(player.addr, msg), false)
-  chat.rememberPlayers([player.pubkey])
-  assert.equal(chat.handleDatagram(other.addr, msg), false)
-  assert.equal(chat.handleDatagram(player.addr, msg), true)
-  assert.equal(chat.handleDatagram(player.addr, msg), false)
-  assert.equal(acks(), 2)
-  assert.equal(chat.handleDatagram(player.addr, player.message('spam')), false)
-  assert.equal(acks(), 2)
-  assert.deepEqual(chat.getRequests().map(m => m.text), ['Hello'])
-  assert.equal(chat.getThreads().size, 0)
-  assert.equal(chat.getLastIncoming(), null)
-  assert.equal(chat.getTotalUnread(), 0)
-  assert.equal(chat.getFriendForFipsPeer(player.addr), null)
-  assert.equal(chat.isAllowedFipsPeer(player.addr), false)
-  assert.equal(chat.getPresence(player.pubkey), undefined)
-  assert.equal(dials(), 0)
-  assert.equal(chat.acceptRequest(player.pubkey), true)
-  assert.equal(chat.getRequests().length, 0)
-  assert.equal(chat.getThreads().get(player.pubkey)?.[0].text, 'Hello')
-  assert.equal(chat.getLastIncoming(), null)
-  assert.equal(chat.getTotalUnread(), 0)
-  assert.equal(chat.handleDatagram(player.addr, player.message('reply')), true)
-  assert.equal(chat.getLastIncoming()?.text, 'reply')
-  assert.equal(chat.getTotalUnread(), 1)
-  assert.equal(chat.getFriendForFipsPeer(player.addr), null)
-  assert.equal(chat.isAllowedFipsPeer(player.addr), false)
-  chat.setMessagePolicy('friends')
-  assert.equal(chat.handleDatagram(player.addr, player.message('blocked')), false)
-  chat.setAllowedFriends([player.pubkey])
-  assert.equal(chat.handleDatagram(player.addr, player.message('friend')), true)
-  assert.equal(chat.getFriendForFipsPeer(player.addr)?.pubkey, player.pubkey)
-  chat.close()
-})
+test('local friend requests enforce recent/everyone/off policies, decline cooldown, and account isolation', () => {
+  const { open, makeReq, storage, viewer, now, advance } = fixture()
+  const store = open()
+  const player = getPublicKey(generateSecretKey())
+  const other = getPublicKey(generateSecretKey())
 
-test('requests allow a separate signed hello, expire and respect account isolation and decline cooldown', () => {
-  const { open, peer, advance } = fixture()
-  const p = peer()
-  const first = open()
-  first.rememberPlayers([p.pubkey])
-  assert.equal(first.handleDatagram(p.addr, p.hello()), true)
-  assert.equal(first.handleDatagram(p.addr, p.message('Hi', false)), true)
-  first.close()
-  const other = open(getPublicKey(generateSecretKey()))
-  assert.equal(other.getRequests().length, 0)
-  assert.equal(other.handleDatagram(p.addr, p.message()), false)
-  other.close()
-  const same = open()
-  assert.equal(same.getRequests()[0]?.text, 'Hi')
-  same.declineRequest(p.pubkey)
-  same.close()
-  const resumed = open()
-  advance(day)
-  resumed.rememberPlayers([p.pubkey])
-  assert.equal(resumed.handleDatagram(p.addr, p.message()), false)
+  // Under recent policy, non-recent player is ignored.
+  assert.deepEqual(store.applyIncomingWrap(makeReq(player), 'recent', readRecentPlayerSet(viewer, storage, now())), {
+    action: 'ignored',
+  })
+
+  recordRecentPlayers(viewer, storage, [player, viewer, 'guest'], now())
   advance(6 * day)
-  assert.equal(resumed.handleDatagram(p.addr, p.message()), true)
+  assert.deepEqual(store.applyIncomingWrap(makeReq(other), 'recent', readRecentPlayerSet(viewer, storage, now())), {
+    action: 'ignored',
+  })
+  assert.deepEqual(store.applyIncomingWrap(makeReq(player), 'recent', readRecentPlayerSet(viewer, storage, now())), {
+    action: 'incoming_request',
+    pubkey: player,
+  })
+  assert.equal(store.getIncomingRequests().length, 1)
+
+  // Account isolation: a different account sees zero requests.
+  const otherAccount = open(getPublicKey(generateSecretKey()))
+  assert.equal(otherAccount.getIncomingRequests().length, 0)
+
+  // Declining mutes retries for 7 days.
+  assert.equal(store.declineRequest(player), true)
+  const reloaded = open()
+  assert.equal(reloaded.getIncomingRequests().length, 0)
+  assert.deepEqual(reloaded.applyIncomingWrap(makeReq(player), 'everyone', new Set()), { action: 'ignored' })
   advance(7 * day)
-  assert.equal(resumed.getRequests().length, 0)
-  assert.equal(resumed.handleDatagram(p.addr, p.message()), false)
-  resumed.close()
+  assert.deepEqual(reloaded.applyIncomingWrap(makeReq(player), 'everyone', new Set()), {
+    action: 'incoming_request',
+    pubkey: player,
+  })
+
+  // Policy off prunes pending incoming requests.
+  assert.equal(reloaded.pruneIncomingByPolicy('off', new Set()), true)
+  assert.equal(reloaded.getIncomingRequests().length, 0)
 })
 
-test('everyone still limits requests, including across reloads, without blocking friends', () => {
-  const { open, peer, advance } = fixture()
-  const chat = open()
-  chat.setMessagePolicy('everyone')
-  const peers = Array.from({ length: 11 }, peer)
-  for (const p of peers) chat.handleDatagram(p.addr, p.message())
-  assert.equal(chat.getRequests().length, 10)
-  chat.declineRequest(peers[0].pubkey)
-  chat.close()
-  const next = open()
-  next.setMessagePolicy('everyone')
-  const last = peers.at(-1)!
-  assert.equal(next.handleDatagram(last.addr, last.message()), false)
-  advance(day / 24)
-  assert.equal(next.handleDatagram(last.addr, last.message()), true)
-  const friend = peer()
-  next.setAllowedFriends([friend.pubkey])
-  assert.equal(next.handleDatagram(friend.addr, friend.message()), true)
-  assert.equal(next.getTotalUnread(), 1)
-  next.setMessagePolicy('friends')
-  assert.equal(next.getRequests().length, 0)
-  next.close()
+test('crossed friend requests and accepted grants promote automatically and unfriend rotates the channel', () => {
+  const { open, makeReq, makeGrant } = fixture()
+  const store = open()
+  const alice = getPublicKey(generateSecretKey())
+  const bob = getPublicKey(generateSecretKey())
+
+  // Outgoing request + incoming presence grant from recipient promotes to mutual friend and triggers return grant.
+  assert.deepEqual(store.requestFriend(alice, 'Alice'), { status: 'outgoing', needsRequest: true })
+  const grantWrap = makeGrant(alice, 1)
+  assert.deepEqual(store.applyIncomingWrap(grantWrap, 'everyone', new Set()), {
+    action: 'send_grant',
+    pubkey: alice,
+    promoted: true,
+  })
+  assert.equal(store.isFriend(alice), true)
+  assert.equal(store.getGrants().length, 1)
+
+  // Crossed outgoing + incoming friend_request promotes immediately.
+  assert.deepEqual(store.requestFriend(bob, 'Bob'), { status: 'outgoing', needsRequest: true })
+  assert.deepEqual(store.applyIncomingWrap(makeReq(bob), 'everyone', new Set()), {
+    action: 'send_grant',
+    pubkey: bob,
+    promoted: true,
+  })
+  assert.equal(store.isFriend(bob), true)
+
+  const chBefore = store.ensureChannel()
+  store.markGrantDelivered(alice, chBefore.epoch)
+  store.markGrantDelivered(bob, chBefore.epoch)
+  assert.deepEqual(store.listPendingGrants(), [])
+
+  // Removing Bob rotates our channel key and queues re-grant for Alice.
+  const removed = store.removeFriend(bob)
+  assert.equal(removed.removed, true)
+  assert.equal(removed.oldChannel?.channelPk, chBefore.channelPk)
+  assert.notEqual(removed.nextChannel?.channelPk, chBefore.channelPk)
+  assert.ok((removed.nextChannel?.epoch ?? 0) > chBefore.epoch)
+  assert.deepEqual(removed.remainingFriends, [alice])
+  assert.deepEqual(store.listPendingGrants(), [alice])
+  assert.equal(store.isFriend(bob), false)
 })
 
-test('the default policy is recent players and does not enable public presence', () => {
+test('default presence settings are friends-only online with everyone friend requests and toggle cleanly', () => {
   const { storage } = fixture()
-  assert.equal(readGamesSettings(storage).messagePolicy, 'recent')
-  assert.equal(writeGamesSettings({ messagePolicy: 'friends' }, storage).showPresence, false)
-  assert.equal(writeGamesSettings({ showPlaying: true }, storage).messagePolicy, 'friends')
-  assert.equal(writeGamesSettings({ messagePolicy: 'everyone' }, storage).showPresence, false)
-})
+  const defaults = readGamesSettings(storage)
+  assert.equal(defaults.presenceStatus, 'online')
+  assert.equal(defaults.showPlaying, true)
+  assert.equal(defaults.friendRequestPolicy, 'everyone')
 
-test('verified sessions played with public presence off still count locally for one week', () => {
-  const { open, peer, storage, viewer, now, advance } = fixture()
-  const player = peer()
-  const other = peer()
-  recordRecentPlayers(viewer, storage, [player.pubkey, viewer, 'guest'], now())
-  assert.equal(readGamesSettings(storage).showPresence, false)
-  advance(6 * day)
-  const chat = open()
-  assert.equal(chat.handleDatagram(other.addr, other.message()), false)
-  assert.equal(chat.handleDatagram(player.addr, player.message()), true)
-  chat.close()
-  advance(day)
-  const expired = open()
-  assert.equal(expired.handleDatagram(player.addr, player.message()), false)
-  expired.close()
-})
-
-test('friends-only suspends approved chats without deleting approvals or enabling calls', () => {
-  const { open, peer } = fixture()
-  const player = peer()
-  const chat = open()
-  chat.setMessagePolicy('everyone')
-  assert.equal(chat.handleDatagram(player.addr, player.message()), true)
-  assert.equal(chat.acceptRequest(player.pubkey), true)
-  chat.setMessagePolicy('friends')
-  chat.close()
-  const next = open()
-  next.setMessagePolicy('friends')
-  assert.equal(next.handleDatagram(player.addr, player.message()), false)
-  next.setMessagePolicy('recent')
-  assert.equal(next.handleDatagram(player.addr, player.message()), true)
-  assert.equal(next.getTotalUnread(), 1)
-  assert.equal(next.getRequests().length, 0)
-  assert.equal(next.getFriendForFipsPeer(player.addr), null)
-  next.close()
-})
-
-test('a late follow list delivers a pending message and unfollow revokes access', () => {
-  const { open, peer } = fixture()
-  const player = peer()
-  const chat = open()
-  chat.setMessagePolicy('everyone')
-  assert.equal(chat.handleDatagram(player.addr, player.message()), true)
-  chat.setAllowedFriends([player.pubkey])
-  assert.equal(chat.getTotalUnread(), 1)
-  assert.equal(chat.getRequests().length, 0)
-  assert.equal(chat.getThreads().get(player.pubkey)?.length, 1)
-  chat.setAllowedFriends([])
-  assert.equal(chat.handleDatagram(player.addr, player.message()), false)
-  assert.equal(chat.getFriendForFipsPeer(player.addr), null)
-  chat.close()
+  assert.equal(writeGamesSettings({ presenceStatus: 'invisible' }, storage).presenceStatus, 'invisible')
+  assert.equal(writeGamesSettings({ friendRequestPolicy: 'off' }, storage).friendRequestPolicy, 'off')
+  assert.equal(readGamesSettings(storage).presenceStatus, 'invisible')
 })

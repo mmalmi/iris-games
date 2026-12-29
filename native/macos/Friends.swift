@@ -109,10 +109,19 @@ private struct FriendsView: View {
     HStack(spacing: 0) {
       VStack(alignment: .leading, spacing: 14) {
         HStack {
-          Text(
-            settings.prefs.show_presence
-              ? (settings.connected ? "Online" : "Connecting…") : "Offline"
-          ).font(.headline)
+          Button {
+            settings.update("presence")
+          } label: {
+            HStack(spacing: 6) {
+              Circle()
+                .fill(settings.prefs.show_presence ? Color.green : Color.secondary)
+                .frame(width: 8, height: 8)
+              Text(
+                settings.prefs.show_presence
+                  ? (settings.connected ? "Online" : "Connecting…") : "Invisible"
+              ).font(.headline)
+            }
+          }.help(settings.prefs.show_presence ? "Switch to Invisible" : "Switch to Online")
           Spacer()
           Button {
             panel.togglePin()
@@ -210,11 +219,11 @@ private struct FriendsView: View {
           Spacer()
           Image(systemName: "bubble.left.and.bubble.right.fill").font(.system(size: 34))
             .foregroundStyle(overlayAccent)
-          Text(settings.prefs.show_presence ? "Messages" : "You’re offline").font(.title2.bold())
+          Text(settings.prefs.show_presence ? "Friends" : "You’re invisible").font(.title2.bold())
           Text(
             settings.prefs.show_presence
-              ? "Choose an online friend or a recent player. Messages stay in this session."
-              : "Turn on public online presence to chat with friends. Your game stays private."
+              ? "Choose an online friend. Your friends list and online status stay private."
+              : "You can still see online friends. Switch to Online to share your status and chat."
           ).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
           Button("Privacy settings") { showSettings = true }
           Spacer()

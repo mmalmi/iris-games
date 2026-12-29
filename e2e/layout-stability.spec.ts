@@ -758,17 +758,19 @@ test('follow, favorite, load friends, and save profile buttons keep fixed geomet
       expectSameBox((await irisLink.boundingBox())!, pIrisBefore)
       expect(Math.abs((await gamesSection.boundingBox())!.y - pGamesBefore.y)).toBeLessThanOrEqual(0.5)
 
-      // 3. Friends modal: Load friends -> Loading… keeps button width fixed.
+      // 3. Friends modal: Online <-> Invisible toggle keeps status bar geometry fixed.
       await page.getByRole('button', { name: 'Friends', exact: true }).click()
-      const loadBtn = page.getByRole('dialog').getByRole('button', { name: 'Load friends' })
-      await expect(loadBtn).toBeVisible()
-      const loadBefore = (await loadBtn.boundingBox())!
-      await loadBtn.click()
-      const loadingBtn = page.getByRole('dialog').locator('.load-btn')
-      if (await loadingBtn.isVisible()) {
-        const loadDuring = await loadingBtn.boundingBox()
-        if (loadDuring) expectSameBox(loadDuring, loadBefore)
-      }
+      const statusBar = page.getByTestId('friends-status-bar')
+      await expect(statusBar).toBeVisible()
+      const barBefore = (await statusBar.boundingBox())!
+      await statusBar.getByRole('button', { name: 'Invisible', exact: true }).click()
+      await expect(statusBar.getByRole('button', { name: 'Invisible', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      expectSameBox((await statusBar.boundingBox())!, barBefore)
+      await statusBar.getByRole('button', { name: 'Online', exact: true }).click()
+      expectSameBox((await statusBar.boundingBox())!, barBefore)
       await page.keyboard.press('Escape')
 
       // 4. Settings ProfileEditor: Save profile -> Saving… keeps button width fixed.

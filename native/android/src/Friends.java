@@ -146,19 +146,19 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
             body.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
             if(current==null){
                 boolean online=state.optBoolean("online");
-                content.addView(ui.label(online ? (state.optBoolean("connected")?"Online as a guest":"Connecting…"):"Offline",16,MINT,true));
+                content.addView(ui.label(online ? (state.optBoolean("connected")?"Online · Friends only":"Connecting…"):"Invisible",16,MINT,true));
                 ui.gap(content,8);
-                content.addView(ui.label("Going online shares a temporary guest profile publicly. Your game stays private. Leaving the app turns this off.",14,DIM,false));
+                content.addView(ui.label("Only accepted friends see when you’re online. Switch to Invisible anytime. Leaving the app turns this off.",14,DIM,false));
                 ui.gap(content,10);
-                content.addView(ui.button(online?"Go offline":"Share online presence",!online,()->update("presence")),MATCH,WRAP);
+                content.addView(ui.button(online?"Appear invisible":"Go online",!online,()->update("presence")),MATCH,WRAP);
                 ui.gap(content,12);
                 String mode=state.optString("requests");
-                String label="friends".equals(mode)?"Friends only":"everyone".equals(mode)?"Everyone":"Recent players";
-                content.addView(ui.button("Message requests   ·   "+label,false,()->update("requests")),MATCH,WRAP);
+                String label="off".equals(mode)?"Off":"recent".equals(mode)?"Recent players":"Everyone";
+                content.addView(ui.button("Friend requests   ·   "+label,false,()->update("requests")),MATCH,WRAP);
                 ui.gap(content,6);
-                content.addView(ui.label("friends".equals(mode)?"Only friends can message you.":
-                    ("everyone".equals(mode)?"Anyone can request a chat. ":"Only verified players from the last 7 days can request a chat. ")+
-                    "Up to 10 silent requests, one per player.",13,DIM,false));
+                content.addView(ui.label("off".equals(mode)?"Incoming friend requests are turned off.":
+                    ("recent".equals(mode)?"Only verified players from the last 7 days can send a friend request. ":"Anyone can send a private friend request. ")+
+                    "Up to 20 pending requests, one per player per week.",13,DIM,false));
                 ui.gap(content,10);
                 content.addView(ui.button("Message alerts   ·   "+(state.optBoolean("notify")?"On":"Off"),
                     false,()->update("messages")),MATCH,WRAP);

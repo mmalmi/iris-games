@@ -360,11 +360,6 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
         .kinds(kinds.iter().map(|&k| Kind::from(k)))
         .authors(authors.to_vec())
         .limit((authors.len() * kinds.len() * 4).clamp(4, 128));
-    let filter = if kinds == [30315] {
-        filter.identifier("iris-games")
-    } else {
-        filter
-    };
     let mut tasks = FuturesUnordered::new();
     let max_per_relay = (authors.len() * kinds.len() * 4 + 4).min(128);
     for url in crate::store::relays(false) {
@@ -375,8 +370,7 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
         for ev in events {
             let author = ev.pubkey.to_hex();
             let kind = ev.kind.as_u16();
-            if (kind == 30315 && single_tag(&ev, "d") != Some("iris-games"))
-                || !kind_set.contains(&kind)
+            if !kind_set.contains(&kind)
                 || !allowed_authors.contains(&author)
                 || ev.tags.len() > 4096
                 || ev.content.len() > 65_536
@@ -395,6 +389,78 @@ pub(crate) async fn query_social_lists(authors: &[PublicKey], kinds: &[u16]) -> 
         }
     }
     winners.into_values().collect()
+}
+
+pub(crate) async fn query_presence_channels(channel_pks: &[PublicKey]) -> Vec<Event> {
+    if channel_pks.is_empty() {
+        return Vec::new();
+    }
+    let filter = Filter::new()
+        .kind(Kind::from(30315))
+        .authors(channel_pks.to_vec())
+        .identifier("p")
+        .limit((channel_pks.len() * 2).clamp(4, 128));
+    let allowed: HashSet<String> = channel_pks.iter().map(PublicKey::to_hex).collect();
+    let mut tasks = FuturesUnordered::new();
+    let max_per_relay = (channel_pks.len() * 2 + 4).min(128);
+    for url in crate::store::relays(false) {
+        tasks.push(query_relay_events(url, &filter, max_per_relay));
+    }
+    let mut winners: HashMap<String, Event> = HashMap::new();
+    while let Some(events) = tasks.next().await {
+        for ev in events {
+            let author = ev.pubkey.to_hex();
+            if ev.kind.as_u16() != 30315
+                || !allowed.contains(&author)
+                || single_tag(&ev, "d") != Some("p")
+                || ev.tags.len() > 8
+                || ev.content.len() > 4096
+                || ev.verify().is_err()
+            {
+                continue;
+            }
+            let replace = winners.get(&author).is_none_or(|prev| {
+                ev.created_at > prev.created_at
+                    || (ev.created_at == prev.created_at && ev.id < prev.id)
+            });
+            if replace {
+                winners.insert(author, ev);
+            }
+        }
+    }
+    winners.into_values().collect()
+}
+
+pub(crate) async fn query_friend_wraps(recipient: PublicKey, since_sec: u64) -> Vec<Event> {
+    let filter = Filter::new()
+        .kind(Kind::from(1059))
+        .pubkey(recipient)
+        .since(Timestamp::from_secs(since_sec))
+        .limit(128);
+    let mut tasks = FuturesUnordered::new();
+    for url in crate::store::relays(false) {
+        tasks.push(query_relay_events(url, &filter, 128));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    while let Some(events) = tasks.next().await {
+        for ev in events {
+            if ev.kind.as_u16() != 1059
+                || ev.tags.len() > 8
+                || ev.content.is_empty()
+                || ev.content.len() > 16_384
+                || !seen.insert(ev.id)
+                || ev.verify().is_err()
+            {
+                continue;
+            }
+            out.push(ev);
+            if out.len() >= 128 {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 async fn query_contact_lists(authors: &[PublicKey]) -> HashMap<String, Event> {

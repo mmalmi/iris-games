@@ -49,7 +49,6 @@ export const PUBLIC_P2P_NOSTR_KINDS = [
   30064, // Public Hashtree root announcements (nostr-event-index)
   30078, // Haps releases, open game sessions
   30311, // Public live game broadcasts
-  30315, // Public NIP-38 game presence
   30402, // Public classifieds (item catalog)
   32267, // Haps game package heads
 ] as const

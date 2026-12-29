@@ -9,10 +9,16 @@ import {
   decodeWire,
   encodeWire,
   sanitizeInvite,
-  verifyPresenceProof,
+  verifyEncryptedPresenceProof,
 } from '../src/friend-chat.ts'
 import { encodeJoinToken } from '../src/haps-address.ts'
-import { buildPresenceEvent, parsePresenceEvents } from '../src/presence.ts'
+import {
+  buildEncryptedPresenceEvent,
+  decryptPresenceEvent,
+  generatePresenceChannel,
+  parseEncryptedPresenceEvents,
+  type FriendPresenceGrant,
+} from '../src/presence.ts'
 import { computeSocialContext, parseProfileEvent } from '../src/publisher-trust.ts'
 import {
   buildUpdatedContactsEvent,
@@ -48,29 +54,47 @@ function makePeerFull(prefix: '02' | '03' = '02'): string {
   return prefix + getPublicKey(generateSecretKey())
 }
 
-test('NIP-38 presence encodes and validates optional fips peer tag and strips it on clear', () => {
-  const sk = generateSecretKey()
-  const pk = getPublicKey(sk)
+test('encrypted presence encodes and validates optional fips peer and strips it on clear', () => {
+  const pk = getPublicKey(generateSecretKey())
+  const ch = generatePresenceChannel(0, 1_760_000_000)
+  const grant: FriendPresenceGrant = {
+    pubkey: pk,
+    channelPk: ch.channelPk,
+    readSk: ch.readSk,
+    epoch: ch.epoch,
+  }
+  const grants = new Map([[grant.channelPk, grant]])
   const peer = makePeerFull('02')
   const now = 1_760_000_000
 
-  const ev = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: peer, nowSec: now }), sk)
-  const parsed = parsePresenceEvents([ev], now + 5).get(pk)
+  const ev = buildEncryptedPresenceEvent(ch, { mode: 'online', fipsPeer: peer, nowSec: now })
+  assert.equal(ev.pubkey, ch.channelPk)
+  assert.notEqual(ev.pubkey, pk)
+  assert.equal(ev.content.includes(peer), false)
+
+  const parsed = parseEncryptedPresenceEvents(grants, [ev], now + 5).online.get(pk)
   assert.equal(parsed?.status, 'online')
   assert.equal(parsed?.fipsPeer, peer)
 
-  const verified = verifyPresenceProof(peer.slice(2), ev, now + 5)
+  const verified = verifyEncryptedPresenceProof(grants, peer.slice(2), ev, now + 5)
   assert.equal(verified?.pubkey, pk)
-  assert.equal(verifyPresenceProof(makePeerFull('02').slice(2), ev, now + 5), null)
-  assert.equal(verifyPresenceProof(peer.slice(2), ev, now + 500), null)
+  assert.equal(verifyEncryptedPresenceProof(grants, makePeerFull('02').slice(2), ev, now + 5), null)
+  assert.equal(verifyEncryptedPresenceProof(grants, peer.slice(2), ev, now + 500), null)
 
-  // Malformed fips tag is ignored.
-  const badEv = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: '04bad', nowSec: now }), sk)
-  assert.equal(parsePresenceEvents([badEv], now + 5).get(pk)?.fipsPeer, undefined)
+  // Malformed fips peer is ignored.
+  const badEv = buildEncryptedPresenceEvent(ch, { mode: 'online', fipsPeer: '04bad', nowSec: now })
+  const badParsed = decryptPresenceEvent(grant, badEv, now + 5)
+  assert.ok(badParsed?.kind === 'presence')
+  assert.equal(badParsed.presence.fipsPeer, undefined)
 
-  // Clear omits fips tag.
-  const clearEv = finalizeEvent(buildPresenceEvent({ mode: 'clear', fipsPeer: peer, nowSec: now + 1 }), sk)
-  assert.equal(clearEv.tags.some((t) => t[0] === 'fips'), false)
+  // Clear produces empty content without leaking fips.
+  const clearEv = buildEncryptedPresenceEvent(ch, { mode: 'clear', fipsPeer: peer, nowSec: now + 1 })
+  assert.equal(clearEv.content, '')
+  assert.deepEqual(decryptPresenceEvent(grant, clearEv, now + 5), {
+    kind: 'clear',
+    pubkey: pk,
+    updatedAt: now + 1,
+  })
 })
 
 test('profile about bio and social graph context parse cleanly', async () => {
@@ -109,13 +133,10 @@ test('profile about bio and social graph context parse cleanly', async () => {
   assert.equal(ctx.followsViewer, true)
 })
 
-test('FriendChatEngine authenticates friends via signed presence proofs, rejects strangers, delivers acks and sanitizes invites', () => {
-  const aliceSk = generateSecretKey()
-  const alicePk = getPublicKey(aliceSk)
-  const bobSk = generateSecretKey()
-  const bobPk = getPublicKey(bobSk)
-  const strangerSk = generateSecretKey()
-  const strangerPk = getPublicKey(strangerSk)
+test('FriendChatEngine authenticates friends via encrypted presence grants, rejects strangers, delivers acks and sanitizes invites', () => {
+  const alicePk = getPublicKey(generateSecretKey())
+  const bobPk = getPublicKey(generateSecretKey())
+  const strangerPk = getPublicKey(generateSecretKey())
 
   const alicePeer = makePeerFull('02')
   const bobPeer = makePeerFull('03')
@@ -124,12 +145,30 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   let nowMs = 1_760_000_000_000
   const nowSec = () => Math.floor(nowMs / 1000)
 
-  const aliceProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: alicePeer, nowSec: nowSec() }), aliceSk)
-  const bobProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: bobPeer, nowSec: nowSec() }), bobSk)
-  const strangerProof = finalizeEvent(
-    buildPresenceEvent({ mode: 'online', fipsPeer: strangerPeer, nowSec: nowSec() }),
-    strangerSk,
-  )
+  const aliceCh = generatePresenceChannel(0, nowSec())
+  const bobCh = generatePresenceChannel(0, nowSec())
+  const strangerCh = generatePresenceChannel(0, nowSec())
+
+  const aliceGrant: FriendPresenceGrant = {
+    pubkey: alicePk,
+    channelPk: aliceCh.channelPk,
+    readSk: aliceCh.readSk,
+    epoch: aliceCh.epoch,
+  }
+  const bobGrant: FriendPresenceGrant = {
+    pubkey: bobPk,
+    channelPk: bobCh.channelPk,
+    readSk: bobCh.readSk,
+    epoch: bobCh.epoch,
+  }
+
+  const aliceProof = buildEncryptedPresenceEvent(aliceCh, { mode: 'online', fipsPeer: alicePeer, nowSec: nowSec() })
+  const bobProof = buildEncryptedPresenceEvent(bobCh, { mode: 'online', fipsPeer: bobPeer, nowSec: nowSec() })
+  const strangerProof = buildEncryptedPresenceEvent(strangerCh, {
+    mode: 'online',
+    fipsPeer: strangerPeer,
+    nowSec: nowSec(),
+  })
 
   const inbox: Array<{ from: string; to: string; payload: Uint8Array }> = []
   let alice!: FriendChatEngine
@@ -142,6 +181,7 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   alice = new FriendChatEngine({
     ownerPubkey: alicePk,
     localPeerFull: alicePeer,
+    localChannel: aliceCh,
     sendDatagram: route(alicePeer),
     nowMs: () => nowMs,
     retryDelaysMs: [],
@@ -150,6 +190,7 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   bob = new FriendChatEngine({
     ownerPubkey: bobPk,
     localPeerFull: bobPeer,
+    localChannel: bobCh,
     sendDatagram: route(bobPeer),
     nowMs: () => nowMs,
     retryDelaysMs: [],
@@ -166,11 +207,13 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
 
   alice.setLocalProof(aliceProof)
   bob.setLocalProof(bobProof)
-  alice.setAllowedFriends([bobPk])
-  bob.setAllowedFriends([alicePk])
+  alice.setFriendGrants([bobPk], [bobGrant])
+  bob.setFriendGrants([alicePk], [aliceGrant])
 
   // Alice learns Bob's live presence and sends a text + canonical game invite.
-  alice.ingestPresence(parsePresenceEvents([bobProof], nowSec()).values())
+  alice.ingestPresence(
+    parseEncryptedPresenceEvents(new Map([[bobGrant.channelPk, bobGrant]]), [bobProof], nowSec()).online.values(),
+  )
   const sent = alice.sendMessage(bobPk, {
     text: 'Ready for Pond Hop?',
     invite: { game: 'Pond Hop', url: 'https://games.iris.to/?pond' },
@@ -207,7 +250,7 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   assert.equal(bob.getLastIncoming()?.invite?.game, 'Pond Hop')
   assert.equal(alice.getLastIncoming()?.text, 'Joining now!')
 
-  // Stranger not in allowedFriends is silently rejected.
+  // Stranger not in grants is silently rejected.
   const spam = encodeWire({ v: 1, type: 'msg', id: 'abcdef0123456789', text: 'spam', proof: strangerProof })
   assert.equal(bob.handleDatagram(strangerPeer.slice(2), spam), false)
   assert.equal(bob.getThreads().has(strangerPk), false)
@@ -220,15 +263,22 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
   const freshBob = new FriendChatEngine({
     ownerPubkey: bobPk,
     localPeerFull: bobPeer,
+    localChannel: bobCh,
     sendDatagram: route(bobPeer),
     nowMs: () => nowMs,
     retryDelaysMs: [],
     deliveryTimeoutMs: 60_000,
   })
-  freshBob.setAllowedFriends([alicePk])
+  freshBob.setFriendGrants([alicePk], [aliceGrant])
   const noProofMsg = encodeWire({ v: 1, type: 'msg', id: '1122334455667788', text: 'hello' })
   assert.equal(freshBob.handleDatagram(alicePeer.slice(2), noProofMsg), false)
   assert.equal(decodeWire(inbox.pop()!.payload)?.type, 'need_proof')
+
+  // Clear event removes friend from online presence immediately.
+  const clearEv = buildEncryptedPresenceEvent(bobCh, { mode: 'clear', nowSec: nowSec() + 2 })
+  const clearRes = decryptPresenceEvent(bobGrant, clearEv, nowSec() + 2)!
+  alice.applyPresenceResult(clearRes)
+  assert.equal(alice.getPresence(bobPk), undefined)
 
   // Invite URL sanitizer restricts to canonical Iris Games origin.
   assert.equal(sanitizeInvite({ game: 'Evil', url: 'javascript:alert(1)' }), undefined)
@@ -252,10 +302,8 @@ test('FriendChatEngine authenticates friends via signed presence proofs, rejects
 })
 
 test('FriendChatEngine queues messages for offline friends, persists across restarts, and delivers on live presence', () => {
-  const aliceSk = generateSecretKey()
-  const alicePk = getPublicKey(aliceSk)
-  const samSk = generateSecretKey()
-  const samPk = getPublicKey(samSk)
+  const alicePk = getPublicKey(generateSecretKey())
+  const samPk = getPublicKey(generateSecretKey())
   const alicePeer = makePeerFull('02')
   const samPeer = makePeerFull('03')
   const storage = makeStorage()
@@ -263,65 +311,80 @@ test('FriendChatEngine queues messages for offline friends, persists across rest
   let nowMs = 1_760_000_000_000
   const nowSec = () => Math.floor(nowMs / 1000)
 
-  const aliceProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: alicePeer, nowSec: nowSec() }), aliceSk)
-  const samProof = finalizeEvent(buildPresenceEvent({ mode: 'online', fipsPeer: samPeer, nowSec: nowSec() }), samSk)
+  const aliceCh = generatePresenceChannel(0, nowSec())
+  const samCh = generatePresenceChannel(0, nowSec())
+  const aliceGrant: FriendPresenceGrant = {
+    pubkey: alicePk,
+    channelPk: aliceCh.channelPk,
+    readSk: aliceCh.readSk,
+    epoch: aliceCh.epoch,
+  }
+  const samGrant: FriendPresenceGrant = {
+    pubkey: samPk,
+    channelPk: samCh.channelPk,
+    readSk: samCh.readSk,
+    epoch: samCh.epoch,
+  }
+
+  const aliceProof = buildEncryptedPresenceEvent(aliceCh, { mode: 'online', fipsPeer: alicePeer, nowSec: nowSec() })
+  const samProof = buildEncryptedPresenceEvent(samCh, { mode: 'online', fipsPeer: samPeer, nowSec: nowSec() })
 
   const inbox: Array<{ from: string; to: string; payload: Uint8Array }> = []
   const route = (fromPeerFull: string) => (dstPeerFull: string, payload: Uint8Array) => {
     inbox.push({ from: fromPeerFull, to: dstPeerFull, payload })
   }
 
-  let queueUpdates: string[][] = []
   const alice1 = new FriendChatEngine({
     ownerPubkey: alicePk,
     localPeerFull: alicePeer,
+    localChannel: aliceCh,
     sendDatagram: route(alicePeer),
     nowMs: () => nowMs,
     storage,
-    onQueueChanged: (r) => queueUpdates.push([...r]),
     retryDelaysMs: [],
     deliveryTimeoutMs: 60_000,
   })
   alice1.setLocalProof(aliceProof)
-  alice1.setAllowedFriends([samPk])
+  alice1.setFriendGrants([samPk], [samGrant])
 
   // Sam is offline -> message is queued locally with distinct status and zero datagrams sent.
   const queued = alice1.sendMessage(samPk, { text: 'Catch you when you are back!' })
   assert.equal(queued.status, 'queued')
   assert.equal(inbox.length, 0)
-  assert.deepEqual(alice1.getQueuedRecipients(), [samPk])
-  assert.deepEqual(queueUpdates.at(-1), [samPk])
   alice1.close()
 
   // Simulate reload: new FriendChatEngine hydrates the persisted queued message.
   const alice2 = new FriendChatEngine({
     ownerPubkey: alicePk,
     localPeerFull: alicePeer,
+    localChannel: aliceCh,
     sendDatagram: route(alicePeer),
     nowMs: () => nowMs,
     storage,
-    onQueueChanged: (r) => queueUpdates.push([...r]),
     retryDelaysMs: [],
     deliveryTimeoutMs: 60_000,
   })
   const sam = new FriendChatEngine({
     ownerPubkey: samPk,
     localPeerFull: samPeer,
+    localChannel: samCh,
     sendDatagram: route(samPeer),
     nowMs: () => nowMs,
     retryDelaysMs: [],
     deliveryTimeoutMs: 60_000,
   })
   alice2.setLocalProof(aliceProof)
-  alice2.setAllowedFriends([samPk])
+  alice2.setFriendGrants([samPk], [samGrant])
   sam.setLocalProof(samProof)
-  sam.setAllowedFriends([alicePk])
+  sam.setFriendGrants([alicePk], [aliceGrant])
 
   assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'queued')
   assert.equal(alice2.getThreads().get(samPk)?.[0].text, 'Catch you when you are back!')
 
-  // Sam comes online -> Alice ingests Sam's NIP-38 presence -> queue flushes automatically and transitions to delivered on ack!
-  alice2.ingestPresence(parsePresenceEvents([samProof], nowSec()).values())
+  // Sam comes online -> Alice ingests Sam's encrypted presence -> queue flushes automatically and transitions to delivered on ack!
+  alice2.ingestPresence(
+    parseEncryptedPresenceEvents(new Map([[samGrant.channelPk, samGrant]]), [samProof], nowSec()).online.values(),
+  )
   assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'sending')
   assert.ok(inbox.length > 0)
 
@@ -333,17 +396,16 @@ test('FriendChatEngine queues messages for offline friends, persists across rest
 
   assert.equal(sam.getThreads().get(alicePk)?.[0].text, 'Catch you when you are back!')
   assert.equal(alice2.getThreads().get(samPk)?.[0].status, 'delivered')
-  assert.deepEqual(alice2.getQueuedRecipients(), [])
 
   // Verify delivered message was cleared from persisted queue storage.
   const alice3 = new FriendChatEngine({
     ownerPubkey: alicePk,
     localPeerFull: alicePeer,
+    localChannel: aliceCh,
     sendDatagram: route(alicePeer),
     nowMs: () => nowMs,
     storage,
   })
-  assert.deepEqual(alice3.getQueuedRecipients(), [])
   assert.equal(alice3.getThreads().has(samPk), false)
 
   alice2.close()

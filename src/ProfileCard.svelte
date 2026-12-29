@@ -11,8 +11,14 @@
   import StableLabel, { type StableLabelState } from './StableLabel.svelte'
   import { profileHref } from './entries'
   import { chatAddress } from './friends'
-  import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
-  import { isPresenceEnabled } from './playtime'
+  import {
+    acceptPrivateFriendRequest,
+    cancelPrivateFriendRequest,
+    declinePrivateFriendRequest,
+    friendChatStore,
+    removePrivateFriend,
+    sendPrivateFriendRequest,
+  } from './friend-chat'
   import type { FriendPresence } from './presence'
   import {
     ensureGraph,
@@ -85,7 +91,6 @@
   let actionError = $state('')
   let actionNotice = $state('')
   let editing = $state(false)
-  let livePresence = $state<FriendPresence | null>(null)
   let fetchAbort: AbortController | undefined
 
   const validPubkey = $derived(pubkey && isHexPubkey(pubkey) ? pubkey : null)
@@ -103,7 +108,6 @@
       actionError = ''
       actionNotice = ''
       editing = false
-      livePresence = null
       fetchAbort?.abort()
       const abort = new AbortController()
       fetchAbort = abort
@@ -118,17 +122,6 @@
           void fetchSubjectFollowList(pk, abort.signal).catch(() => {})
         }
       })
-      if (isPresenceEnabled()) {
-        void import('./presence')
-          .then(({ fetchFriendsPresence }) => fetchFriendsPresence([pk], abort.signal))
-          .then((found) => {
-            if (abort.signal.aborted) return
-            const item = found.get(pk) ?? null
-            livePresence = item
-            if (item) ingestFriendChatPresence([item])
-          })
-          .catch(() => {})
-      }
     } else {
       fetchAbort?.abort()
       editing = false
@@ -154,11 +147,43 @@
   })
   const followPending = $derived(Boolean(validPubkey && $userRelations.followPending.has(validPubkey)))
   const favorite = $derived(Boolean(viewer && validPubkey && !isSelf && $userRelations.favorites.has(validPubkey)))
-  const mutualFavorite = $derived(
-    Boolean(viewer && validPubkey && !isSelf && $userRelations.mutualFavorites.has(validPubkey)),
+  const isStoredFriend = $derived(
+    Boolean(
+      viewer &&
+        validPubkey &&
+        !isSelf &&
+        (($friendChatStore.viewer === viewer && $friendChatStore.friends.has(validPubkey)) ||
+          $userRelations.mutualFavorites.has(validPubkey)),
+    ),
+  )
+  const isStoredOutgoing = $derived(
+    Boolean(
+      viewer &&
+        validPubkey &&
+        !isSelf &&
+        $friendChatStore.viewer === viewer &&
+        $friendChatStore.outgoingRequests.some((r) => r.pubkey === validPubkey),
+    ),
+  )
+  const isStoredIncoming = $derived(
+    Boolean(
+      viewer &&
+        validPubkey &&
+        !isSelf &&
+        $friendChatStore.viewer === viewer &&
+        $friendChatStore.incomingRequests.some((r) => r.pubkey === validPubkey),
+    ),
   )
   const effectiveFriendState = $derived(
-    mutualFavorite ? 'friends' : friendRequestState,
+    isStoredFriend
+      ? 'friends'
+      : friendRequestState !== 'none'
+        ? friendRequestState
+        : isStoredIncoming
+          ? 'incoming'
+          : isStoredOutgoing
+            ? 'sent'
+            : 'none',
   )
   let friendBusy = $state(false)
 
@@ -179,15 +204,15 @@
   )
 
   const effectivePresence = $derived.by((): FriendPresence | null => {
-    if (!validPubkey) return null
-    const fromStore = $friendChatStore.presence.get(validPubkey) ?? null
-    const candidates = [presence, livePresence, fromStore].filter((p): p is FriendPresence => Boolean(p))
+    if (!validPubkey || !isStoredFriend) return null
+    const fromStore = $friendChatStore.viewer === viewer ? ($friendChatStore.presence.get(validPubkey) ?? null) : null
+    const candidates = [presence, fromStore].filter((p): p is FriendPresence => Boolean(p))
     if (!candidates.length) return null
     candidates.sort((a, b) => b.updatedAt - a.updatedAt)
     return candidates[0]
   })
 
-  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && onMessage))
+  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && isStoredFriend && onMessage))
 
   const publishedGames = $derived.by(() => {
     if (!validPubkey || !games.length) return []
@@ -250,13 +275,17 @@
       onSignIn?.()
       return
     }
-    if (!onSendFriendRequest) return
     actionError = ''
     actionNotice = ''
     friendBusy = true
     try {
-      await onSendFriendRequest(validPubkey)
-      actionNotice = 'Private friend request sent.'
+      if (onSendFriendRequest) {
+        await onSendFriendRequest(validPubkey)
+        actionNotice = 'Private friend request sent.'
+      } else {
+        const res = await sendPrivateFriendRequest(viewer, validPubkey, displayName)
+        actionNotice = res === 'friends' ? 'You’re now friends.' : 'Private friend request sent.'
+      }
     } catch (err) {
       actionError = err instanceof Error ? err.message : 'Couldn’t send friend request.'
     } finally {
@@ -265,15 +294,50 @@
   }
 
   async function handleAcceptFriendReq() {
-    if (!validPubkey || isSelf || friendBusy || !onAcceptFriendRequest) return
+    if (!validPubkey || isSelf || friendBusy || !viewer) return
     actionError = ''
     actionNotice = ''
     friendBusy = true
     try {
-      await onAcceptFriendRequest(validPubkey)
+      if (onAcceptFriendRequest && friendRequestState === 'incoming') {
+        await onAcceptFriendRequest(validPubkey)
+      } else {
+        await acceptPrivateFriendRequest(viewer, validPubkey, displayName)
+      }
       actionNotice = 'You’re now friends.'
     } catch (err) {
       actionError = err instanceof Error ? err.message : 'Couldn’t accept friend request.'
+    } finally {
+      friendBusy = false
+    }
+  }
+
+  function handleIgnoreFriendReq() {
+    if (!validPubkey || !viewer) return
+    if (onIgnoreFriendRequest && friendRequestState === 'incoming') {
+      onIgnoreFriendRequest(validPubkey)
+    } else {
+      declinePrivateFriendRequest(viewer, validPubkey)
+    }
+  }
+
+  function handleCancelFriendReq() {
+    if (!validPubkey || !viewer) return
+    actionError = ''
+    cancelPrivateFriendRequest(viewer, validPubkey)
+    actionNotice = 'Friend request canceled.'
+  }
+
+  async function handleRemoveFriend() {
+    if (!validPubkey || !viewer || friendBusy) return
+    actionError = ''
+    actionNotice = ''
+    friendBusy = true
+    try {
+      await removePrivateFriend(viewer, validPubkey)
+      actionNotice = 'Removed from friends.'
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : 'Couldn’t remove friend.'
     } finally {
       friendBusy = false
     }
@@ -415,7 +479,7 @@
           </div>
         {/if}
       {:else}
-        {#if effectiveFriendState === 'incoming' && onAcceptFriendRequest}
+        {#if effectiveFriendState === 'incoming'}
           <div class="friend-req-bar" data-testid="profile-friend-incoming">
             <span>Sent you a friend request</span>
             <div class="friend-req-actions">
@@ -428,14 +492,12 @@
               >
                 <StableLabel active={friendBusy ? 'Accepting…' : 'Accept'} states={acceptFriendStates} />
               </button>
-              {#if onIgnoreFriendRequest}
-                <button
-                  type="button"
-                  class="req-ignore"
-                  disabled={friendBusy}
-                  onclick={() => validPubkey && onIgnoreFriendRequest(validPubkey)}>Ignore</button
-                >
-              {/if}
+              <button
+                type="button"
+                class="req-ignore"
+                disabled={friendBusy}
+                onclick={handleIgnoreFriendReq}>Ignore</button
+              >
             </div>
           </div>
         {/if}
@@ -457,7 +519,7 @@
             </button>
           {/if}
 
-          {#if onSendFriendRequest && effectiveFriendState === 'none'}
+          {#if effectiveFriendState === 'none'}
             <button
               type="button"
               class="add-friend-btn"
@@ -473,9 +535,26 @@
               />
             </button>
           {:else if effectiveFriendState === 'sent'}
-            <span class="req-sent-chip" data-testid="profile-friend-sent">
+            <button
+              type="button"
+              class="req-sent-chip"
+              data-testid="profile-friend-sent"
+              title="Cancel friend request"
+              onclick={handleCancelFriendReq}
+            >
               <StableLabel active="Request sent" states={friendActionStates} iconSize={16} />
-            </span>
+            </button>
+          {:else if effectiveFriendState === 'friends' && viewer && $friendChatStore.viewer === viewer && $friendChatStore.friends.has(validPubkey)}
+            <button
+              type="button"
+              class="remove-friend-btn"
+              data-testid="profile-remove-friend"
+              disabled={friendBusy}
+              title="Remove from friends and rotate your online status key"
+              onclick={handleRemoveFriend}
+            >
+              Remove friend
+            </button>
           {/if}
 
           <button
@@ -760,7 +839,8 @@
     color: #d6dcf5;
   }
   .card .actions .add-friend-btn,
-  .card .actions .req-sent-chip {
+  .card .actions .req-sent-chip,
+  .card .actions .remove-friend-btn {
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
@@ -774,6 +854,21 @@
     font-weight: 600;
     flex: none;
     white-space: nowrap;
+  }
+  .card .actions .remove-friend-btn {
+    cursor: pointer;
+    color: #d6dcf5;
+    background: #ffffff12;
+    border: 1px solid #ffffff22;
+  }
+  .card .actions .remove-friend-btn:hover:not(:disabled) {
+    background: #ff6e8824;
+    border-color: #ff6e8855;
+    color: #ffb8c6;
+  }
+  .card .actions .remove-friend-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
   }
   .card .actions .add-friend-btn {
     cursor: pointer;

@@ -18,9 +18,6 @@ const INDEX_AUTHOR: &str = "2431b9cfad1ed9d0e5fb6204931784fab5eb7e77110e29c07a24
 pub(super) async fn open(root: &Path) -> nostr_pubsub::Result<Arc<FileEventBus>> {
     let filters = vec![
         Filter::new().kind(Kind::from(32267)).hashtag("iris-game"),
-        Filter::new()
-            .kind(Kind::from(30315))
-            .identifier("iris-games"),
         Filter::new().kind(Kind::from(30311)).hashtag("iris-games"),
         Filter::new()
             .kind(Kind::from(30078))
@@ -143,7 +140,6 @@ pub(super) fn allowed_filter(filter: &Filter) -> bool {
                     30064 => tagged(Alphabet::D, "nostr-event-index"),
                     30078 => tagged(Alphabet::T, "iris-game-session"),
                     30311 => tagged(Alphabet::T, "iris-games"),
-                    30315 => tagged(Alphabet::D, "iris-games"),
                     32267 => authored || tagged(Alphabet::T, "iris-game"),
                     _ => false,
                 })
@@ -154,7 +150,7 @@ pub(super) fn live(filter: &Filter) -> bool {
     filter.kinds.as_ref().is_some_and(|kinds| {
         kinds
             .iter()
-            .any(|k| matches!(k.as_u16(), 7 | 1311 | 30078 | 30311 | 30315))
+            .any(|k| matches!(k.as_u16(), 7 | 1311 | 30078 | 30311))
     })
 }
 
@@ -210,7 +206,6 @@ fn admissible(event: &Event, now: u64) -> bool {
                 && matches!(tag(event, "status"), Some("live" | "ended"))
                 && hashtag(event, "iris-games")
         }
-        30315 => age <= 180 && expires.is_some() && d == Some("iris-games"),
         32267 => d.is_some_and(|name| !name.is_empty() && name.len() <= 100),
         _ => false,
     }
@@ -397,9 +392,6 @@ mod tests {
         let peer = format!("02{}", keys.public_key());
         let addr = format!("30311:{}:{peer}", keys.public_key());
         let expires = (now + 180).to_string();
-        let current = make(30315, &[("d", "iris-games"), ("expiration", &expires)]);
-        assert!(seedable(&current, now));
-        assert!(!seedable(&current, now + 180));
         let stream = make(
             30311,
             &[("d", &peer), ("t", "iris-games"), ("status", "live")],
@@ -436,7 +428,8 @@ mod tests {
             ),
             make(30078, &[("d", "crdt:secret")]),
             make(32267, &[("d", "other")]),
-            make(30315, &[("d", "other"), ("expiration", &expires)]),
+            make(30315, &[("d", "p"), ("expiration", &expires)]),
+            make(30315, &[("d", "iris-games"), ("expiration", &expires)]),
         ] {
             assert!(!seedable(&protected, now));
         }

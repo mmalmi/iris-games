@@ -193,6 +193,7 @@ test('gameplay throttling, anti-spam rate limiter, concurrency gate, and privacy
   // Public vs private event and durable index filter gating.
   assert.equal(isPublicP2PEvent({ kind: 32267, tags: [['d', 'game']], content: '{}' }), true)
   assert.equal(isPublicP2PEvent({ kind: 30064, tags: [['d', 'nostr-event-index']], content: '' }), true)
+  assert.equal(isPublicP2PEvent({ kind: 30315, tags: [['d', 'p']], content: 'enc' }), false)
   assert.equal(isPublicP2PEvent({ kind: 1059, tags: [], content: 'wrap' }), false)
   assert.equal(isPublicP2PEvent({ kind: 21184, tags: [], content: '{}' }), false)
   assert.equal(isPublicP2PEvent({ kind: 30078, tags: [['d', 'iris-games/save/v1/slot1']], content: 'enc' }), false)
@@ -906,33 +907,34 @@ test('real P2P nostr-pubsub client supports query, live subscribe, and publish w
     assert.equal(games.length, 1)
     assert.equal(games[0].title, 'Mesh Hopper')
 
-    // 4. Reverse publish: Peer B publishes a public NIP-38 presence event -> Peer A receives it over P2P.
+    // 4. Reverse publish: Peer B publishes a public kind-30311 live broadcast -> Peer A receives it over P2P.
     const receivedByA: Event[] = []
-    const subA = await feedA.subscribe!([{ kinds: [30315] }], ({ event }) => {
+    const subA = await feedA.subscribe!([{ kinds: [30311] }], ({ event }) => {
       receivedByA.push(event as Event)
     })
-    const presenceEvent = finalizeEvent(
+    const liveEvent = finalizeEvent(
       {
-        kind: 30315,
+        kind: 30311,
         created_at: nowSec,
         tags: [
-          ['d', 'iris-games'],
-          ['expiration', String(nowSec + 180)],
+          ['d', 'stream-1'],
+          ['t', 'iris-games'],
+          ['status', 'live'],
         ],
-        content: 'Online',
+        content: '',
       },
       hostSk,
     )
-    const pub = await publishPublicNostr(presenceEvent)
+    const pub = await publishPublicNostr(liveEvent)
     assert.equal(pub.p2pAccepted, true)
     assert.equal(pub.accepted, true)
 
     const pubDeadline = Date.now() + 2000
-    while (Date.now() < pubDeadline && !receivedByA.some((e) => e.id === presenceEvent.id)) {
+    while (Date.now() < pubDeadline && !receivedByA.some((e) => e.id === liveEvent.id)) {
       await new Promise((r) => setTimeout(r, 25))
     }
     subA.close()
-    assert.ok(receivedByA.some((e) => e.id === presenceEvent.id))
+    assert.ok(receivedByA.some((e) => e.id === liveEvent.id))
 
     // 5. Private events (kind 1059 & private save kind 30078) are NEVER sent to P2P pubsub.
     const privateSave = finalizeEvent(

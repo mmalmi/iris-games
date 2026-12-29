@@ -1,22 +1,44 @@
 import { writable } from 'svelte/store'
 import type { Event } from 'nostr-tools/pure'
 import { parsePathRoute } from './haps-address.ts'
-import { directoryRelays, fipsSeeds } from './relays.ts'
-import { subscribePublicNostr } from './nostr-bus.ts'
+import { fipsSeeds } from './relays.ts'
 import {
+  FRIEND_WRAP_JITTER_SEC,
+  FRIEND_WRAP_TTL_SEC,
   GAMES_ORIGIN,
-  PRESENCE_D_TAG,
-  PRESENCE_KIND,
+  buildFriendWrap,
   createPresenceController,
+  decryptPresenceEvent,
+  fetchEncryptedPresence,
   isFipsPeer,
-  parsePresenceEvents,
+  openFriendWrap,
+  publishFriendWrap,
   resolveBrowserSigner,
+  subscribeEncryptedPresence,
+  subscribeFriendWraps,
+  type DecryptedPresenceResult,
   type FriendPresence,
+  type FriendPresenceGrant,
+  type PresenceChannel,
   type PresenceController,
   type PresenceGame,
+  type PresenceSigner,
 } from './presence.ts'
-import { MessageRequests, recordRecentPlayers } from './message-requests.ts'
-import { readGamesSettings, SETTINGS_STORAGE_KEY, type MessagePolicy } from './playtime.ts'
+import {
+  LocalFriendsStore,
+  defaultFriendsStorage,
+  type FriendRelationStatus,
+  type IncomingFriendRequest,
+  type OutgoingFriendRequest,
+  type StoredFriend,
+} from './friends-store.ts'
+import { readRecentPlayerSet, recordRecentPlayers } from './message-requests.ts'
+import {
+  readGamesSettings,
+  SETTINGS_STORAGE_KEY,
+  type FriendRequestPolicy,
+  type PresenceStatus,
+} from './playtime.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import {
   closeNotificationsByTag,
@@ -24,7 +46,7 @@ import {
   isAppInForeground,
   notifyBackgroundMessage,
 } from './notifications.ts'
-import { clearObservedFriendPeers, registerFriendPeerMatcher } from './p2p-policy.ts'
+import { clearObservedFriendPeers, observeVerifiedFriendPeers, registerFriendPeerMatcher } from './p2p-policy.ts'
 
 export const FRIEND_CHAT_PORT = 39521
 export const DM_QUEUE_STORAGE_KEY = 'iris-games.dm-queue.v1'
@@ -67,15 +89,19 @@ export type FriendChatWire =
 export interface FriendChatSnapshot {
   viewer: string | null
   active: boolean
+  status: PresenceStatus
   connected: boolean
   localFipsPeer: string | null
   threads: ReadonlyMap<string, readonly DirectMessage[]>
   unread: ReadonlyMap<string, number>
   totalUnread: number
   friends: ReadonlySet<string>
-  requests: readonly DirectMessage[]
+  friendList: readonly StoredFriend[]
+  outgoingRequests: readonly OutgoingFriendRequest[]
+  incomingRequests: readonly IncomingFriendRequest[]
   lastIncoming: DirectMessage | null
   presence: ReadonlyMap<string, FriendPresence>
+  wrapsReady: boolean
   version: number
 }
 
@@ -145,7 +171,8 @@ function isWireEventShape(value: unknown): value is Event {
     typeof e.kind === 'number' &&
     typeof e.created_at === 'number' &&
     typeof e.content === 'string' &&
-    Array.isArray(e.tags) && e.tags.every((tag) => Array.isArray(tag) && tag.every((item) => typeof item === 'string'))
+    Array.isArray(e.tags) &&
+    e.tags.every((tag) => Array.isArray(tag) && tag.every((item) => typeof item === 'string'))
   )
 }
 
@@ -200,18 +227,24 @@ export function decodeWire(
 }
 
 /**
- * Verify a signed NIP-38 presence event binds `proof.pubkey` to the FIPS-authenticated `fromFipsPeerId`.
+ * Verify a signed encrypted presence event binds an accepted friend's authenticated channel
+ * to the FIPS-authenticated `fromFipsPeerId`.
  */
-export function verifyPresenceProof(
+export function verifyEncryptedPresenceProof(
+  grantsByChannelPk: ReadonlyMap<string, FriendPresenceGrant>,
   fromFipsPeerId: string,
   proof: Event,
   nowSec = Math.floor(Date.now() / 1000),
 ): FriendPresence | null {
   if (!isHexPubkey(fromFipsPeerId) || !isHexPubkey(proof.pubkey)) return null
-  const parsed = parsePresenceEvents([proof], nowSec).get(proof.pubkey)
-  if (!parsed?.fipsPeer || parsed.expiresAt <= nowSec) return null
-  if (parsed.fipsPeer.slice(2) !== fromFipsPeerId) return null
-  return parsed
+  const grant = grantsByChannelPk.get(proof.pubkey)
+  if (!grant) return null
+  const decoded = decryptPresenceEvent(grant, proof, nowSec)
+  if (!decoded || decoded.kind !== 'presence') return null
+  const { presence } = decoded
+  if (!presence.fipsPeer || presence.expiresAt <= nowSec) return null
+  if (presence.fipsPeer.slice(2) !== fromFipsPeerId) return null
+  return presence
 }
 
 function randomMessageId(): string {
@@ -222,14 +255,13 @@ function randomMessageId(): string {
 export interface FriendChatEngineOptions {
   ownerPubkey: string
   localPeerFull: string
+  localChannel?: PresenceChannel | null
   sendDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void> | void
   dialDirect?: (dstPeerFull: string) => void
   allowedOrigins?: readonly string[]
   nowMs?: () => number
   onUpdate?: () => void
-  onQueueChanged?: (recipients: readonly string[]) => void
   storage?: QueueStorageLike | null
-  messagePolicy?: MessagePolicy
   canSendLive?: () => boolean
   retryDelaysMs?: readonly number[]
   deliveryTimeoutMs?: number
@@ -264,19 +296,19 @@ interface PendingOutbound {
 }
 
 /**
- * Pure, transport-agnostic FIPS direct messaging engine.
- * Authenticates friends using signed NIP-38 presence proofs bound to FIPS peer IDs,
- * separates requests from trusted conversations and handles delivery acks/retries.
+ * Pure, transport-agnostic friends-only FIPS direct messaging engine.
+ * Authenticates friends exclusively using their encrypted presence channel grants,
+ * handles offline queueing, delivery acks/retries, and instant presence clears.
  */
 export class FriendChatEngine {
   readonly ownerPubkey: string
-  readonly localPeerFull: string
+  private localPeerFull: string
+  private localChannel: PresenceChannel | null
   private readonly sendDatagram: FriendChatEngineOptions['sendDatagram']
   private readonly dialDirect?: FriendChatEngineOptions['dialDirect']
   private readonly allowedOrigins: readonly string[]
   private readonly nowMs: () => number
   private readonly onUpdate?: () => void
-  private readonly onQueueChanged?: (recipients: readonly string[]) => void
   private readonly storage: QueueStorageLike | null
   private readonly canSendLive: () => boolean
   private readonly retryDelaysMs: readonly number[]
@@ -284,12 +316,10 @@ export class FriendChatEngine {
 
   private localProof: Event | null = null
   private allowedFriends = new Set<string>()
+  private grantsByChannelPk = new Map<string, FriendPresenceGrant>()
   private readonly peerToPubkey = new Map<string, { pubkey: string; peerFull: string; expiresAt: number }>()
   private readonly presenceByPubkey = new Map<string, FriendPresence>()
-  private readonly requests: MessageRequests
-  // A signed hello can precede a large message. Keep unapproved proofs separate
-  // from peerToPubkey so they never authorize calls or a direct WebRTC connection.
-  private readonly requestProofs = new Map<string, FriendPresence>()
+  private readonly clearedAtByPubkey = new Map<string, number>()
   private readonly threads = new Map<string, DirectMessage[]>()
   private readonly unread = new Map<string, number>()
   private readonly seenInbound = new Set<string>()
@@ -304,29 +334,16 @@ export class FriendChatEngine {
   constructor(options: FriendChatEngineOptions) {
     this.ownerPubkey = options.ownerPubkey
     this.localPeerFull = options.localPeerFull
+    this.localChannel = options.localChannel ?? null
     this.sendDatagram = options.sendDatagram
     this.dialDirect = options.dialDirect
     this.allowedOrigins = options.allowedOrigins ?? []
     this.nowMs = options.nowMs ?? (() => Date.now())
     this.onUpdate = options.onUpdate
-    this.onQueueChanged = options.onQueueChanged
     this.storage = options.storage === undefined ? null : options.storage
     this.canSendLive = options.canSendLive ?? (() => true)
     this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS
     this.deliveryTimeoutMs = options.deliveryTimeoutMs ?? DELIVERY_TIMEOUT_MS
-    this.requests = new MessageRequests({
-      viewer: this.ownerPubkey,
-      storage: this.storage,
-      now: this.nowMs,
-      policy: options.messagePolicy ?? 'recent',
-      restore: (item) => {
-        if (typeof item.id !== 'string' || !MSG_ID_RE.test(item.id) || item.to !== this.ownerPubkey) return
-        const text = sanitizeDmText(item.text)
-        const invite = sanitizeInvite(item.invite, this.allowedOrigins)
-        if (!text && !invite) return
-        return { id: item.id, from: item.from, to: this.ownerPubkey, mine: false, text, invite, createdAt: item.createdAt }
-      },
-    })
     this.loadQueuedFromStorage()
   }
 
@@ -407,17 +424,16 @@ export class FriendChatEngine {
     }
   }
 
-  private notifyQueue() {
-    this.persistQueue()
-    if (!this.closed) this.onQueueChanged?.(this.getQueuedRecipients())
+  setLocalPeerFull(peerFull: string) {
+    this.localPeerFull = peerFull
+    this.localProof = null
+    this.helloSentTo.clear()
   }
 
-  getQueuedRecipients(): string[] {
-    const out: string[] = []
-    for (const [pk, list] of this.queued) {
-      if (list.length > 0) out.push(pk)
-    }
-    return out
+  setLocalChannel(channel: PresenceChannel | null) {
+    this.localChannel = channel ? { ...channel } : null
+    this.localProof = null
+    this.helloSentTo.clear()
   }
 
   private enqueueMessage(friendPubkey: string, msg: DirectMessage) {
@@ -433,7 +449,7 @@ export class FriendChatEngine {
         list.splice(0, list.length - MAX_QUEUED_PER_FRIEND)
       }
     }
-    this.notifyQueue()
+    this.persistQueue()
   }
 
   private removeFromQueue(friendPubkey: string, messageId: string) {
@@ -443,7 +459,7 @@ export class FriendChatEngine {
     if (idx === -1) return
     list.splice(idx, 1)
     if (list.length === 0) this.queued.delete(friendPubkey)
-    this.notifyQueue()
+    this.persistQueue()
   }
 
   flushQueued(friendPubkey?: string): number {
@@ -451,6 +467,7 @@ export class FriendChatEngine {
     const targets = friendPubkey ? [friendPubkey] : [...this.queued.keys()]
     let flushed = 0
     for (const pk of targets) {
+      if (!this.allowedFriends.has(pk)) continue
       const list = this.queued.get(pk)
       if (!list || list.length === 0) continue
       const dstPeerFull = this.getPresence(pk)?.fipsPeer
@@ -501,85 +518,64 @@ export class FriendChatEngine {
   }
 
   setLocalProof(proof: Event | null) {
-    if (!proof) {
+    if (!proof || !this.localChannel || !isFipsPeer(this.localPeerFull)) {
       this.localProof = null
       return
     }
-    const verified = verifyPresenceProof(this.localPeerFull.slice(2), proof, this.nowSec())
-    if (verified && verified.pubkey === this.ownerPubkey) {
+    const selfGrant: FriendPresenceGrant = {
+      pubkey: this.ownerPubkey,
+      channelPk: this.localChannel.channelPk,
+      readSk: this.localChannel.readSk,
+      epoch: this.localChannel.epoch,
+    }
+    const decoded = decryptPresenceEvent(selfGrant, proof, this.nowSec())
+    if (
+      decoded?.kind === 'presence' &&
+      decoded.presence.fipsPeer &&
+      decoded.presence.fipsPeer.slice(2) === this.localPeerFull.slice(2)
+    ) {
       this.localProof = proof
       this.helloSentTo.clear()
     }
   }
 
-  setAllowedFriends(pubkeys: Iterable<string>) {
-    const next = new Set<string>()
-    for (const pk of pubkeys) {
-      if (isHexPubkey(pk) && pk !== this.ownerPubkey) next.add(pk)
+  setFriendGrants(friends: Iterable<string>, grants: Iterable<FriendPresenceGrant>) {
+    const nextFriends = new Set<string>()
+    for (const pk of friends) {
+      if (isHexPubkey(pk) && pk !== this.ownerPubkey) nextFriends.add(pk)
     }
-    if (this.allowedFriends.size === next.size && [...next].every((pk) => this.allowedFriends.has(pk))) return
-    this.allowedFriends = next
-    // A follow list may load after the first packet. Don't lose a friend's
-    // first message or leave it stranded behind an unnecessary approval.
-    for (const msg of this.requests.requests()) {
-      if (next.has(msg.from) && this.acceptRequest(msg.from) && this.activeThread !== msg.from) {
-        this.unread.set(msg.from, (this.unread.get(msg.from) ?? 0) + 1)
+    const nextGrants = new Map<string, FriendPresenceGrant>()
+    for (const grant of grants) {
+      if (nextFriends.has(grant.pubkey)) {
+        nextGrants.set(grant.channelPk, grant)
       }
     }
+    const removedFriends: string[] = []
+    for (const pk of this.allowedFriends) {
+      if (!nextFriends.has(pk)) removedFriends.push(pk)
+    }
+    this.allowedFriends = nextFriends
+    this.grantsByChannelPk = nextGrants
+
+    for (const pk of removedFriends) {
+      this.presenceByPubkey.delete(pk)
+      this.clearedAtByPubkey.delete(pk)
+      this.threads.delete(pk)
+      this.unread.delete(pk)
+      this.queued.delete(pk)
+      for (const [id, item] of this.pending) {
+        if (item.friendPubkey === pk) this.clearPending(id)
+      }
+      for (const [peerId, entry] of this.peerToPubkey) {
+        if (entry.pubkey === pk) this.peerToPubkey.delete(peerId)
+      }
+    }
+    if (removedFriends.length) this.persistQueue()
     this.notify()
   }
 
   getFriends(): ReadonlySet<string> {
     return this.allowedFriends
-  }
-
-  setMessagePolicy(policy: MessagePolicy) {
-    this.requests.setPolicy(policy)
-    this.requestProofs.clear()
-    this.notify()
-  }
-
-  rememberPlayers(pubkeys: Iterable<string>) {
-    this.requests.rememberPlayers(pubkeys)
-  }
-
-  getRequests() {
-    return this.requests.requests()
-  }
-
-  private acceptsMessages(pk: string) {
-    return this.allowedFriends.has(pk) || this.requests.allows(pk)
-  }
-
-  acceptRequest(pk: string): boolean {
-    if (this.closed || !this.getRequests().some((m) => m.from === pk)) return false
-    const msg = this.requests.approve(pk, this.allowedFriends.has(pk))
-    if (!msg) return false
-    this.pushMessage(pk, msg)
-    for (const [peerId, proof] of this.requestProofs) {
-      if (proof.pubkey !== pk) continue
-      this.requestProofs.delete(peerId)
-      this.ingestPresence([proof])
-    }
-    this.notify()
-    return true
-  }
-
-  declineRequest(pk: string) {
-    this.requests.decline(pk)
-    for (const [peerId, proof] of this.requestProofs) {
-      if (proof.pubkey === pk) this.requestProofs.delete(peerId)
-    }
-    this.notify()
-  }
-
-  private rememberProof(peerId: string, proof: FriendPresence) {
-    this.requestProofs.set(peerId, proof)
-    if (this.requestProofs.size > 24) this.requestProofs.delete(this.requestProofs.keys().next().value!)
-  }
-
-  addAllowedFriend(pubkey: string) {
-    this.setAllowedFriends([...this.allowedFriends, pubkey])
   }
 
   isAllowedFipsPeer(fipsPeerKey: string): boolean {
@@ -590,13 +586,37 @@ export class FriendChatEngine {
     return this.allowedFriends.has(entry.pubkey)
   }
 
+  applyPresenceResult(result: DecryptedPresenceResult) {
+    if (result.kind === 'clear') {
+      this.clearPresence(result.pubkey, result.updatedAt)
+    } else {
+      this.ingestPresence([result.presence])
+    }
+  }
+
+  clearPresence(friendPubkey: string, updatedAt: number) {
+    const prevClear = this.clearedAtByPubkey.get(friendPubkey) ?? 0
+    if (updatedAt > prevClear) this.clearedAtByPubkey.set(friendPubkey, updatedAt)
+    const prev = this.presenceByPubkey.get(friendPubkey)
+    if (!prev || prev.updatedAt <= updatedAt) {
+      const deleted = this.presenceByPubkey.delete(friendPubkey)
+      for (const [peerId, entry] of this.peerToPubkey) {
+        if (entry.pubkey === friendPubkey) this.peerToPubkey.delete(peerId)
+      }
+      if (deleted) this.notify()
+    }
+  }
+
   ingestPresence(entries: Iterable<FriendPresence>) {
     let changed = false
     const now = this.nowSec()
     const newlyReachable: string[] = []
     for (const item of entries) {
       if (!isHexPubkey(item.pubkey) || item.pubkey === this.ownerPubkey) continue
+      if (!this.allowedFriends.has(item.pubkey)) continue
       if (item.expiresAt <= now) continue
+      const clearedAt = this.clearedAtByPubkey.get(item.pubkey) ?? 0
+      if (item.updatedAt < clearedAt) continue
       const prev = this.presenceByPubkey.get(item.pubkey)
       if (!prev || item.updatedAt >= prev.updatedAt) {
         this.presenceByPubkey.set(item.pubkey, item)
@@ -616,6 +636,22 @@ export class FriendChatEngine {
       flushed += this.flushQueued(pk)
     }
     if (changed && flushed === 0) this.notify()
+  }
+
+  pruneExpiredPresence(): boolean {
+    const now = this.nowSec()
+    let changed = false
+    for (const [pk, item] of this.presenceByPubkey) {
+      if (item.expiresAt <= now) {
+        this.presenceByPubkey.delete(pk)
+        changed = true
+      }
+    }
+    for (const [peerId, entry] of this.peerToPubkey) {
+      if (entry.expiresAt <= now) this.peerToPubkey.delete(peerId)
+    }
+    if (changed) this.notify()
+    return changed
   }
 
   getPresence(friendPubkey: string): FriendPresence | undefined {
@@ -705,7 +741,6 @@ export class FriendChatEngine {
 
     const proof = this.localProof
     if (proof && !forceHello) {
-      // Inline proof in a single datagram whenever it fits inside MTU.
       try {
         const combined = encodeWire({ ...baseMsg, proof })
         this.helloSentTo.add(dstPeerFull)
@@ -739,14 +774,12 @@ export class FriendChatEngine {
     if (!isHexPubkey(friendPubkey) || friendPubkey === this.ownerPubkey) {
       throw new Error('Invalid recipient.')
     }
+    if (!this.allowedFriends.has(friendPubkey)) {
+      throw new Error('Add this player as a friend first.')
+    }
     const text = input.text ? sanitizeDmText(input.text) : ''
     const invite = input.invite ? sanitizeInvite(input.invite, this.allowedOrigins) : undefined
     if (!text && !invite) throw new Error('Enter a message or game invite.')
-
-    // Deliberately starting a conversation permits a reply, never a call.
-    if (!this.acceptsMessages(friendPubkey)) {
-      if (!this.acceptRequest(friendPubkey)) this.requests.approve(friendPubkey)
-    }
 
     const dstPeerFull =
       (overrideFipsPeer && isFipsPeer(overrideFipsPeer) ? overrideFipsPeer : undefined) ??
@@ -793,7 +826,7 @@ export class FriendChatEngine {
   }
 
   retryMessage(friendPubkey: string, messageId: string): boolean {
-    if (this.closed) return false
+    if (this.closed || !this.allowedFriends.has(friendPubkey)) return false
     const list = this.threads.get(friendPubkey)
     const msg = list?.find((m) => m.id === messageId && m.mine)
     if (!msg) return false
@@ -827,7 +860,6 @@ export class FriendChatEngine {
         if (this.closed || !this.pending.has(msg.id)) return
         this.clearPending(msg.id)
         if (msg.status === 'sending') {
-          // If this message came from the offline queue, keep it queued for the next live presence.
           if (this.queued.get(friendPubkey)?.some((m) => m.id === msg.id)) {
             msg.status = 'queued'
           } else {
@@ -855,14 +887,11 @@ export class FriendChatEngine {
     const now = this.nowSec()
 
     if (packet.type === 'hello') {
-      const verified = verifyPresenceProof(fromPeerId, packet.proof, now)
-      if (!verified || verified.pubkey === this.ownerPubkey) return false
-      if (!this.acceptsMessages(verified.pubkey)) {
-        if (!this.requests.canRequest(verified.pubkey)) return false
-        this.rememberProof(fromPeerId, verified)
-      } else {
-        this.ingestPresence([verified])
+      const verified = verifyEncryptedPresenceProof(this.grantsByChannelPk, fromPeerId, packet.proof, now)
+      if (!verified || verified.pubkey === this.ownerPubkey || !this.allowedFriends.has(verified.pubkey)) {
+        return false
       }
+      this.ingestPresence([verified])
       return true
     }
 
@@ -888,30 +917,30 @@ export class FriendChatEngine {
 
     // packet.type === 'msg'
     const proof = packet.proof
-      ? verifyPresenceProof(fromPeerId, packet.proof, now)
-      : this.requestProofs.get(fromPeerId)
+      ? verifyEncryptedPresenceProof(this.grantsByChannelPk, fromPeerId, packet.proof, now)
+      : null
     if (packet.proof && !proof) return false
     const known = this.peerToPubkey.get(fromPeerId)
-    const sender = proof?.fipsPeer && proof.expiresAt > now
-      ? { pubkey: proof.pubkey, peerFull: proof.fipsPeer }
-      : known && known.expiresAt > now ? known : null
+    const sender =
+      proof?.fipsPeer && proof.expiresAt > now
+        ? { pubkey: proof.pubkey, peerFull: proof.fipsPeer }
+        : known && known.expiresAt > now && this.allowedFriends.has(known.pubkey)
+          ? known
+          : null
 
     if (!sender) {
-      // Ask for the signed proof if the datagram arrived before its hello.
-      const ask = encodeWire({ v: 1, type: 'need_proof', id: packet.id })
-      void Promise.resolve(this.sendDatagram('02' + fromPeerId, ask)).catch(() => {})
+      if (!packet.proof) {
+        const ask = encodeWire({ v: 1, type: 'need_proof', id: packet.id })
+        void Promise.resolve(this.sendDatagram('02' + fromPeerId, ask)).catch(() => {})
+      }
       return false
     }
     const { pubkey: senderPubkey, peerFull: senderPeerFull } = sender
-    if (senderPubkey === this.ownerPubkey) return false
-    const trusted = this.acceptsMessages(senderPubkey)
-    if (!trusted && !this.requests.canRequest(senderPubkey, packet.id)) return false
+    if (senderPubkey === this.ownerPubkey || !this.allowedFriends.has(senderPubkey)) return false
 
-    // Retry an ack for the original request, but never ack other messages
-    // until the recipient accepts the sender.
     const ack = encodeWire({ v: 1, type: 'ack', id: packet.id })
     void Promise.resolve(this.sendDatagram(senderPeerFull, ack)).catch(() => {})
-    if (this.allowedFriends.has(senderPubkey)) this.maybeDial(senderPeerFull)
+    this.maybeDial(senderPeerFull)
 
     const dedupeKey = `${senderPubkey}:${packet.id}`
     if (this.seenInbound.has(dedupeKey)) return false
@@ -921,6 +950,7 @@ export class FriendChatEngine {
     }
     this.seenInbound.add(dedupeKey)
 
+    if (proof) this.ingestPresence([proof])
     const incomingMsg: DirectMessage = {
       id: packet.id,
       from: senderPubkey,
@@ -930,13 +960,6 @@ export class FriendChatEngine {
       ...(packet.invite ? { invite: packet.invite } : {}),
       createdAt: this.nowMs(),
     }
-    if (!trusted) {
-      if (!this.requests.add(incomingMsg)) return false
-      if (proof) this.rememberProof(fromPeerId, proof)
-      this.notify()
-      return true
-    }
-    if (proof) this.ingestPresence([proof])
     this.pushMessage(senderPubkey, incomingMsg)
     this.lastIncoming = incomingMsg
 
@@ -965,15 +988,19 @@ function emptySnapshot(): FriendChatSnapshot {
   return {
     viewer: null,
     active: false,
+    status: readGamesSettings().presenceStatus,
     connected: false,
     localFipsPeer: null,
     threads: new Map(),
     unread: new Map(),
     totalUnread: 0,
     friends: new Set(),
-    requests: [],
+    friendList: [],
+    outgoingRequests: [],
+    incomingRequests: [],
     lastIncoming: null,
     presence: new Map(),
+    wrapsReady: false,
     version: 0,
   }
 }
@@ -985,20 +1012,32 @@ export const friendChatStore = {
   subscribe: store.subscribe,
 }
 
+interface FipsRuntime {
+  localPeerFull: string
+  sendDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void>
+  sendCallDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void>
+  dialPeer: (dstPeerFull: string) => void
+  stop: () => void
+}
+
 interface ActiveSession {
   viewer: string
+  status: PresenceStatus
+  friendsStore: LocalFriendsStore
   engine: FriendChatEngine
   presence: PresenceController
   getGame: () => PresenceGame | null
-  stopFips: () => void
-  sendCallDatagram: (dstPeerFull: string, payload: Uint8Array) => Promise<void>
-  dialPeer: (dstPeerFull: string) => void
-  stopQueueWatch: () => void
-  syncQueueWatch: (recipients: readonly string[]) => void
+  fips: FipsRuntime | null
+  fipsStarting: boolean
+  presenceSub: { close(): void } | null
+  presenceSubKey: string
+  wrapSub: { close(): void } | null
+  wrapsReady: boolean
+  expireTimer: ReturnType<typeof setInterval>
   connected: boolean
   localFipsPeer: string | null
   stopped: boolean
-  allowedSeeded: boolean
+  sendingGrants: Set<string>
 }
 
 export interface FriendCallBridge {
@@ -1026,11 +1065,13 @@ export function setFriendCallHooks(hooks: {
 export function getFriendCallBridge(): FriendCallBridge | null {
   if (!session || session.stopped) return null
   const current = session
+  const fips = current.fips
+  if (!fips) return null
   return {
     viewer: current.viewer,
     connected: current.connected,
-    sendDatagram: (dst, payload) => current.sendCallDatagram(dst, payload),
-    dialDirect: (dst) => current.dialPeer(dst),
+    sendDatagram: (dst, payload) => fips.sendCallDatagram(dst, payload),
+    dialDirect: (dst) => fips.dialPeer(dst),
     sendHelloTo: (dst) => current.engine.sendHelloTo(dst),
     getFriendForFipsPeer: (fromPeerId) => current.engine.getFriendForFipsPeer(fromPeerId),
     getFriendFipsPeer: (friendPubkey) => current.engine.getPresence(friendPubkey)?.fipsPeer,
@@ -1039,6 +1080,7 @@ export function getFriendCallBridge(): FriendCallBridge | null {
 
 let session: ActiveSession | null = null
 let activeGameGetter: () => PresenceGame | null = () => null
+let startingPromise: Promise<void> | null = null
 let startingViewer: string | null = null
 let startGen = 0
 let lastBrowserNotifiedDmId = ''
@@ -1067,47 +1109,303 @@ function emitStore() {
     lastBrowserNotifiedDmId = lastIncoming.from + ':' + lastIncoming.id
     notifyFriendDmInBackground(lastIncoming)
   }
+  const presenceMap = session.engine.getAllPresence()
+  observeVerifiedFriendPeers(
+    [...presenceMap.values()].map((entry) => entry.fipsPeer).filter((peer): peer is string => Boolean(peer)),
+  )
   store.set({
     viewer: session.viewer,
     active: true,
+    status: session.status,
     connected: session.connected,
     localFipsPeer: session.localFipsPeer,
     threads: session.engine.getThreads(),
     unread: session.engine.getUnread(),
     totalUnread: session.engine.getTotalUnread(),
-    friends: session.engine.getFriends(),
-    requests: session.engine.getRequests(),
+    friends: session.friendsStore.getFriendPubkeys(),
+    friendList: session.friendsStore.getFriends(),
+    outgoingRequests: session.friendsStore.getOutgoingRequests(),
+    incomingRequests: session.friendsStore.getIncomingRequests(),
     lastIncoming,
-    presence: session.engine.getAllPresence(),
+    presence: presenceMap,
+    wrapsReady: session.wrapsReady,
     version: storeVersion,
   })
 }
 
-async function seedAllowedFriends(current: ActiveSession) {
-  if (current.stopped || current.allowedSeeded) return
-  current.allowedSeeded = true
-  try {
-    const [{ directFollowsFor, ensureGraph, fetchPublisherContext, hydrateCached, setViewer }, { scanMutualFavorites }] =
-      await Promise.all([import('./publisher-directory.ts'), import('./user-relations.ts')])
+function syncEngineFriends(current: ActiveSession) {
+  const pubkeys = current.friendsStore.getFriendPubkeys()
+  const grants = current.friendsStore.getGrants()
+  current.engine.setFriendGrants(pubkeys, grants)
+  syncPresenceSubscription(current, grants)
+}
+
+function syncPresenceSubscription(current: ActiveSession, grants: readonly FriendPresenceGrant[]) {
+  if (current.stopped) return
+  const key = grants
+    .map((g) => `${g.channelPk}:${g.epoch}`)
+    .sort()
+    .join(',')
+  if (key === current.presenceSubKey) return
+  current.presenceSub?.close()
+  current.presenceSub = null
+  current.presenceSubKey = key
+  if (!grants.length) return
+
+  current.presenceSub = subscribeEncryptedPresence(grants, (result) => {
     if (current.stopped) return
-    const syncLocal = () => {
+    current.engine.applyPresenceResult(result)
+  })
+  void fetchEncryptedPresence(grants, AbortSignal.timeout(4000))
+    .then(({ online, cleared }) => {
       if (current.stopped) return
-      const allowed = new Set<string>([
-        ...directFollowsFor(current.viewer),
-        ...scanMutualFavorites(current.viewer),
-      ])
-      current.engine.setAllowedFriends(allowed)
+      for (const [pk, at] of cleared) current.engine.clearPresence(pk, at)
+      if (online.size) current.engine.ingestPresence(online.values())
+    })
+    .catch(() => {})
+}
+
+async function deliverGrantToFriend(
+  current: ActiveSession,
+  targetPubkey: string,
+  signer: PresenceSigner,
+): Promise<boolean> {
+  if (current.stopped || !current.friendsStore.isFriend(targetPubkey)) return false
+  if (!signer.nip44) return false
+  const channel = current.friendsStore.ensureChannel()
+  const dedupeKey = `${targetPubkey}:${channel.epoch}`
+  if (current.sendingGrants.has(dedupeKey)) return false
+  current.sendingGrants.add(dedupeKey)
+  try {
+    const wrap = await buildFriendWrap(signer, targetPubkey, {
+      v: 1,
+      app: 'iris-games',
+      type: 'presence_grant',
+      channelPk: channel.channelPk,
+      readSk: channel.readSk,
+      epoch: channel.epoch,
+    })
+    const ok = await publishFriendWrap(wrap)
+    if (ok && !current.stopped) {
+      current.friendsStore.markGrantDelivered(targetPubkey, channel.epoch)
+      emitStore()
     }
-    setViewer(current.viewer)
-    await hydrateCached()
-    await ensureGraph()
-    syncLocal()
-    const abort = new AbortController()
-    await fetchPublisherContext([current.viewer], abort.signal).catch(() => {})
-    syncLocal()
+    return ok
   } catch {
-    /* Friends allowlist will still be synced whenever Friends or relations update. */
+    return false
+  } finally {
+    current.sendingGrants.delete(dedupeKey)
   }
+}
+
+async function flushPendingGrants(current: ActiveSession, signer: PresenceSigner) {
+  if (current.stopped || !signer.nip44) return
+  const pending = current.friendsStore.listPendingGrants()
+  for (const pk of pending) {
+    if (current.stopped) break
+    await deliverGrantToFriend(current, pk, signer)
+  }
+}
+
+async function handleIncomingWrapEvent(current: ActiveSession, wrap: Event, signer: PresenceSigner) {
+  if (current.stopped || current.friendsStore.hasSeenWrap(wrap.id)) return
+  const opened = await openFriendWrap(signer, wrap)
+  if (current.stopped) return
+  if (!opened) {
+    current.friendsStore.markSeenWrap(wrap.id)
+    return
+  }
+  const settings = readGamesSettings()
+  const recent = readRecentPlayerSet(current.viewer, defaultFriendsStorage())
+  const outcome = current.friendsStore.applyIncomingWrap(opened, settings.friendRequestPolicy, recent)
+  if (outcome.action === 'ignored') return
+
+  syncEngineFriends(current)
+  emitStore()
+
+  if (outcome.action === 'send_grant') {
+    await deliverGrantToFriend(current, outcome.pubkey, signer)
+  }
+}
+
+async function ensureWrapListener(current: ActiveSession, allowInteractive: boolean) {
+  if (current.stopped || current.wrapSub) return
+  const signer = await resolveBrowserSigner(current.viewer)
+  if (current.stopped || !signer || !signer.nip44) return
+  if (signer.interactive && !allowInteractive) return
+
+  current.wrapsReady = true
+  const since = Math.floor(Date.now() / 1000) - (FRIEND_WRAP_TTL_SEC + FRIEND_WRAP_JITTER_SEC)
+  let queue: Promise<void> = Promise.resolve()
+  current.wrapSub = subscribeFriendWraps(current.viewer, since, (wrap) => {
+    if (current.stopped || current.friendsStore.hasSeenWrap(wrap.id)) return
+    queue = queue.then(() => handleIncomingWrapEvent(current, wrap, signer)).catch(() => {})
+  })
+  emitStore()
+  void flushPendingGrants(current, signer)
+}
+
+async function startFipsTransport(current: ActiveSession) {
+  if (current.stopped || current.fips || current.fipsStarting || current.status !== 'online') return
+  current.fipsStarting = true
+  try {
+    const [{ FipsNode, generateIdentity, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
+      await Promise.all([
+        import('@fips/core'),
+        import('@fips/transport-websocket'),
+        import('@fips/transport-webrtc'),
+      ])
+    if (current.stopped || current.status !== 'online') return
+
+    const identity = await generateIdentity()
+    if (current.stopped || current.status !== 'online') {
+      identity.secretKey.fill(0)
+      return
+    }
+    const localPeerFull = toHex(identity.publicKey)
+    const connections = new Set<RTCPeerConnection>()
+
+    const direct = new WebRtcTransport({
+      rtcPeerConnection: class extends RTCPeerConnection {
+        constructor(opts?: RTCConfiguration) {
+          super(opts)
+          connections.add(this)
+        }
+        override close() {
+          connections.delete(this)
+          super.close()
+        }
+      },
+      relays: [],
+      advertiseOnNostr: false,
+      autoConnect: false,
+      acceptConnections: true,
+      allowIncomingPeer: (key) => Boolean(!current.stopped && current.engine.isAllowedFipsPeer(key)),
+      maxConnections: 16,
+      ordered: false,
+      maxRetransmits: 0,
+      ...(typeof location !== 'undefined' && location.hostname === '127.0.0.1' ? { stunServers: [] } : {}),
+    })
+
+    const node = new FipsNode({
+      identity,
+      transports: [new WebSocketTransport({ seedUrls: fipsSeeds }), direct],
+      strictClient: true,
+    })
+
+    const unregister = node.registerService(FRIEND_CHAT_PORT, ({ peerId, srcPort, payload }) => {
+      if (srcPort !== FRIEND_CHAT_PORT || current.stopped) return
+      current.engine.handleDatagram(peerId, payload)
+    })
+
+    const unregisterCall = node.registerService(CALL_PORT, ({ peerId, srcPort, payload }) => {
+      if (srcPort !== CALL_PORT || current.stopped) return
+      if (!current.engine.getFriendForFipsPeer(peerId)) return
+      if (callPacketHandler) {
+        callPacketHandler(peerId, payload)
+        return
+      }
+      void import('./friend-call.ts')
+        .then(({ handleIncomingFriendCallPacket }) => {
+          handleIncomingFriendCallPacket(peerId, payload)
+        })
+        .catch(() => {})
+    })
+
+    let closed = false
+    const fipsRuntime: FipsRuntime = {
+      localPeerFull,
+      sendDatagram: (dst, payload) =>
+        node
+          .sendDatagram({ dst, srcPort: FRIEND_CHAT_PORT, dstPort: FRIEND_CHAT_PORT, payload })
+          .catch(() => {}),
+      sendCallDatagram: (dst, payload) =>
+        node
+          .sendDatagram({ dst, srcPort: CALL_PORT, dstPort: CALL_PORT, payload })
+          .catch(() => {}),
+      dialPeer: (dst) => {
+        void node.connect({ transport: 'webrtc', addr: dst }).catch(() => {})
+      },
+      stop: () => {
+        if (closed) return
+        closed = true
+        unregister()
+        unregisterCall()
+        void node
+          .stop()
+          .catch(() => {})
+          .finally(() => {
+            for (const c of connections) c.close()
+            identity.secretKey.fill(0)
+          })
+      },
+    }
+
+    current.fips = fipsRuntime
+    current.engine.setLocalPeerFull(localPeerFull)
+
+    const connectedSeeds = new Set<string>()
+    node.on('peer', (event) => {
+      if (current.stopped || current.fips !== fipsRuntime) return
+      if (event.remoteAddr.transport === 'websocket') {
+        if (event.state === 'connected') connectedSeeds.add(event.remoteAddr.addr)
+        else connectedSeeds.delete(event.remoteAddr.addr)
+        const nowConnected = connectedSeeds.size > 0
+        if (nowConnected !== current.connected) {
+          current.connected = nowConnected
+          current.localFipsPeer = nowConnected ? localPeerFull : null
+          emitStore()
+          if (nowConnected) {
+            void current.presence.sync()
+            current.engine.flushQueued()
+          }
+        }
+      }
+    })
+
+    void node.start().catch(() => {
+      /* FIPS unreachable; encrypted presence still works. */
+    })
+  } catch {
+    /* Optional FIPS transport. */
+  } finally {
+    current.fipsStarting = false
+  }
+}
+
+function stopFipsTransport(current: ActiveSession) {
+  callSessionStopHook?.()
+  const prev = current.fips
+  current.fips = null
+  current.connected = false
+  current.localFipsPeer = null
+  current.engine.setLocalPeerFull('')
+  prev?.stop()
+}
+
+function applyPresenceStatus(current: ActiveSession, nextStatus: PresenceStatus) {
+  if (current.stopped) return
+  if (current.status === nextStatus) {
+    void current.presence.sync()
+    return
+  }
+  current.status = nextStatus
+  if (nextStatus === 'online') {
+    void current.presence.sync()
+    void startFipsTransport(current)
+  } else {
+    stopFipsTransport(current)
+    void current.presence.sync()
+  }
+  emitStore()
+}
+
+function syncPrivacyFromStorage(event: StorageEvent) {
+  if (event.key !== null && event.key !== SETTINGS_STORAGE_KEY) return
+  if (!session || session.stopped) return
+  const settings = readGamesSettings()
+  applyPresenceStatus(session, settings.presenceStatus)
+  syncFriendRequestPolicy(settings.friendRequestPolicy)
 }
 
 export function setFriendChatGame(getter: () => PresenceGame | null) {
@@ -1118,47 +1416,23 @@ export function setFriendChatGame(getter: () => PresenceGame | null) {
   }
 }
 
-export function syncFriendChatAllowed(viewer: string, pubkeys: Iterable<string>) {
-  if (!session || session.stopped || session.viewer !== viewer) return
-  session.engine.setAllowedFriends(pubkeys)
-}
-
-export function addFriendChatAllowed(viewer: string, pubkey: string) {
-  if (!session || session.stopped || session.viewer !== viewer) return
-  session.engine.addAllowedFriend(pubkey)
-}
-
 export function rememberSessionPlayers(viewer: string, pubkeys: Iterable<string>) {
   if (!isHexPubkey(viewer)) return
-  if (session?.viewer === viewer && !session.stopped) {
-    session.engine.rememberPlayers(pubkeys)
-  } else if (readGamesSettings().messagePolicy !== 'friends') {
-    recordRecentPlayers(viewer, defaultQueueStorage(), pubkeys, Date.now())
+  recordRecentPlayers(viewer, defaultFriendsStorage(), pubkeys, Date.now())
+}
+
+export function syncFriendRequestPolicy(policy: FriendRequestPolicy) {
+  if (!session || session.stopped) return
+  const recent = readRecentPlayerSet(session.viewer, defaultFriendsStorage())
+  if (session.friendsStore.pruneIncomingByPolicy(policy, recent)) {
+    emitStore()
   }
 }
 
-export function acceptMessageRequest(viewer: string, pubkey: string): boolean {
-  return session?.viewer === viewer && session.engine.acceptRequest(pubkey)
-}
-
-export function declineMessageRequest(viewer: string, pubkey: string) {
-  if (session?.viewer === viewer) session.engine.declineRequest(pubkey)
-}
-
-export function syncMessagePolicy(policy: MessagePolicy) {
-  session?.engine.setMessagePolicy(policy)
-}
-
-function syncPrivacyFromStorage(event: StorageEvent) {
-  if (event.key !== null && event.key !== SETTINGS_STORAGE_KEY) return
-  const settings = readGamesSettings()
-  if (!settings.showPresence) stopFriendChat()
-  else syncMessagePolicy(settings.messagePolicy)
-}
-
-export function ingestFriendChatPresence(entries: Iterable<FriendPresence>) {
+export function syncFriendChatPresence() {
   if (!session || session.stopped) return
-  session.engine.ingestPresence(entries)
+  const settings = readGamesSettings()
+  applyPresenceStatus(session, settings.presenceStatus)
 }
 
 export function setActiveFriendThread(friendPubkey: string | null) {
@@ -1177,7 +1451,7 @@ export function sendFriendMessage(
   overrideFipsPeer?: string,
 ): DirectMessage {
   if (!session || session.stopped) {
-    throw new Error('Go online to send direct messages.')
+    throw new Error('Sign in to send direct messages.')
   }
   return session.engine.sendMessage(friendPubkey, input, overrideFipsPeer)
 }
@@ -1187,9 +1461,162 @@ export function retryFriendMessage(friendPubkey: string, messageId: string): boo
   return session.engine.retryMessage(friendPubkey, messageId)
 }
 
+export function getFriendRelationStatus(viewer: string | null | undefined, targetPubkey: string): FriendRelationStatus {
+  if (!viewer || !isHexPubkey(viewer) || !isHexPubkey(targetPubkey) || viewer === targetPubkey) return 'none'
+  if (session && !session.stopped && session.viewer === viewer) {
+    return session.friendsStore.statusFor(targetPubkey)
+  }
+  return new LocalFriendsStore({ owner: viewer }).statusFor(targetPubkey)
+}
+
+export async function syncFriendWrapsInteractive(viewer: string): Promise<void> {
+  if (!isHexPubkey(viewer)) return
+  await startFriendChat(viewer, undefined, { allowInteractive: true })
+  if (session && !session.stopped && session.viewer === viewer) {
+    await ensureWrapListener(session, true)
+  }
+}
+
+async function requireActiveSession(viewer: string): Promise<ActiveSession> {
+  if (!isHexPubkey(viewer)) throw new Error('Sign in first.')
+  if (!session || session.stopped || session.viewer !== viewer) {
+    await startFriendChat(viewer, undefined, { allowInteractive: true })
+  }
+  if (!session || session.stopped || session.viewer !== viewer) {
+    throw new Error('Sign in first.')
+  }
+  return session
+}
+
+async function requireEncryptSigner(viewer: string): Promise<PresenceSigner> {
+  const signer = await resolveBrowserSigner(viewer)
+  if (!signer || signer.pubkey !== viewer) {
+    throw new Error('Sign in with your account first.')
+  }
+  if (!signer.nip44) {
+    throw new Error('Your signing extension does not support private friend encryption.')
+  }
+  return signer
+}
+
+export async function sendPrivateFriendRequest(
+  viewer: string,
+  targetPubkey: string,
+  name?: string | null,
+): Promise<'friends' | 'outgoing'> {
+  const current = await requireActiveSession(viewer)
+  const signer = await requireEncryptSigner(viewer)
+  const result = current.friendsStore.requestFriend(targetPubkey, name)
+  syncEngineFriends(current)
+  emitStore()
+
+  if (result.status === 'friends') {
+    if (result.needsGrant) {
+      await deliverGrantToFriend(current, targetPubkey, signer)
+    }
+    void ensureWrapListener(current, true)
+    return 'friends'
+  }
+
+  if (result.needsRequest) {
+    const wrap = await buildFriendWrap(signer, targetPubkey, {
+      v: 1,
+      app: 'iris-games',
+      type: 'friend_request',
+    })
+    await publishFriendWrap(wrap)
+  }
+  void ensureWrapListener(current, true)
+  return 'outgoing'
+}
+
+export async function acceptPrivateFriendRequest(
+  viewer: string,
+  targetPubkey: string,
+  name?: string | null,
+): Promise<boolean> {
+  const current = await requireActiveSession(viewer)
+  const signer = await requireEncryptSigner(viewer)
+  if (!current.friendsStore.acceptRequest(targetPubkey, name)) return false
+  syncEngineFriends(current)
+  emitStore()
+  await deliverGrantToFriend(current, targetPubkey, signer)
+  void ensureWrapListener(current, true)
+  return true
+}
+
+export function declinePrivateFriendRequest(viewer: string, targetPubkey: string): boolean {
+  if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey)) return false
+  if (session && !session.stopped && session.viewer === viewer) {
+    const ok = session.friendsStore.declineRequest(targetPubkey)
+    if (ok) emitStore()
+    return ok
+  }
+  return new LocalFriendsStore({ owner: viewer }).declineRequest(targetPubkey)
+}
+
+export function cancelPrivateFriendRequest(viewer: string, targetPubkey: string): boolean {
+  if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey)) return false
+  if (session && !session.stopped && session.viewer === viewer) {
+    const ok = session.friendsStore.cancelOutgoingRequest(targetPubkey)
+    if (ok) emitStore()
+    return ok
+  }
+  return new LocalFriendsStore({ owner: viewer }).cancelOutgoingRequest(targetPubkey)
+}
+
+export async function addMutualGameFriend(
+  viewer: string,
+  targetPubkey: string,
+  name?: string | null,
+): Promise<void> {
+  if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey) || viewer === targetPubkey) return
+  const current = await requireActiveSession(viewer)
+  const { needsGrant } = current.friendsStore.addMutualFriend(targetPubkey, name)
+  syncEngineFriends(current)
+  emitStore()
+  if (needsGrant) {
+    const signer = await resolveBrowserSigner(viewer)
+    if (signer?.nip44) {
+      await deliverGrantToFriend(current, targetPubkey, signer)
+      void ensureWrapListener(current, true)
+    }
+  }
+}
+
+export async function removePrivateFriend(viewer: string, targetPubkey: string): Promise<boolean> {
+  if (!isHexPubkey(viewer) || !isHexPubkey(targetPubkey)) return false
+  const current = await requireActiveSession(viewer)
+  const { removed, oldChannel, nextChannel, remainingFriends } = current.friendsStore.removeFriend(targetPubkey)
+  if (!removed) return false
+
+  if (nextChannel) current.engine.setLocalChannel(nextChannel)
+  syncEngineFriends(current)
+  emitStore()
+
+  if (oldChannel) {
+    void current.presence.clearChannel(oldChannel)
+  }
+  if (current.status === 'online') {
+    void current.presence.sync()
+  }
+
+  if (remainingFriends.length) {
+    const signer = await resolveBrowserSigner(viewer)
+    if (signer?.nip44) {
+      for (const pk of remainingFriends) {
+        if (current.stopped) break
+        await deliverGrantToFriend(current, pk, signer)
+      }
+    }
+  }
+  return true
+}
+
 export function stopFriendChat() {
   startGen++
   startingViewer = null
+  startingPromise = null
   registerFriendPeerMatcher(null)
   clearObservedFriendPeers()
   const prev = session
@@ -1198,249 +1625,143 @@ export function stopFriendChat() {
   if (prev && !prev.stopped) {
     prev.stopped = true
     window.removeEventListener('storage', syncPrivacyFromStorage)
+    clearInterval(prev.expireTimer)
     for (const pk of prev.engine.getThreads().keys()) closeNotificationsByTag('iris-games:dm:' + pk)
     lastBrowserNotifiedDmId = ''
-    prev.stopQueueWatch()
+    prev.presenceSub?.close()
+    prev.wrapSub?.close()
     prev.presence.stop()
     prev.engine.close()
-    prev.stopFips()
+    stopFipsTransport(prev)
   }
   emitStore()
 }
 
-export function syncFriendChatPresence() {
-  if (session && !session.stopped) {
-    void session.presence.sync()
-  }
-}
-
 /**
- * Start the shared opt-in presence + FIPS online-friends messaging session for `viewer`.
- * Only call when the user is signed in AND has enabled `showPresence`.
+ * Start the signed-in friends-only presence & messaging session for `viewer`.
+ * Always watches accepted friends' encrypted presence channels (even while Invisible).
+ * Publishes our encrypted channel heartbeat and connects FIPS only when `presenceStatus === 'online'`.
  */
 export async function startFriendChat(
   viewer: string,
   gameGetter?: () => PresenceGame | null,
+  options?: { allowInteractive?: boolean },
 ): Promise<void> {
   if (!isHexPubkey(viewer)) return
   if (gameGetter) activeGameGetter = gameGetter
   if (session && !session.stopped && session.viewer === viewer) {
     session.getGame = activeGameGetter
-    void session.presence.sync()
+    const nextStatus = readGamesSettings().presenceStatus
+    applyPresenceStatus(session, nextStatus)
+    if (options?.allowInteractive) {
+      void ensureWrapListener(session, true)
+    }
     return
   }
-  if (startingViewer === viewer) return
+  if (startingViewer === viewer && startingPromise) {
+    await startingPromise
+    if (options?.allowInteractive && session && !session.stopped && session.viewer === viewer) {
+      void ensureWrapListener(session, true)
+    }
+    return
+  }
   stopFriendChat()
   const gen = ++startGen
   startingViewer = viewer
 
-  try {
-    const [{ FipsNode, generateIdentity, toHex }, { WebSocketTransport }, { WebRtcTransport }] =
-      await Promise.all([
-        import('@fips/core'),
-        import('@fips/transport-websocket'),
-        import('@fips/transport-webrtc'),
-      ])
-    if (gen !== startGen) return
+  const run = (async () => {
+    try {
+      const friendsStore = new LocalFriendsStore({ owner: viewer })
+      const channel = friendsStore.ensureChannel()
+      const settings = readGamesSettings()
+      const extraOrigins = typeof location !== 'undefined' ? [location.origin] : []
 
-    const identity = await generateIdentity()
-    if (gen !== startGen) {
-      identity.secretKey.fill(0)
-      return
-    }
-    const localPeerFull = toHex(identity.publicKey)
-    const connections = new Set<RTCPeerConnection>()
-    const extraOrigins = typeof location !== 'undefined' ? [location.origin] : []
+      let currentRef: ActiveSession | null = null
 
-    let engine!: FriendChatEngine
-    let node!: InstanceType<typeof FipsNode>
-    let currentRef: ActiveSession | null = null
+      const engine = new FriendChatEngine({
+        ownerPubkey: viewer,
+        localPeerFull: '',
+        localChannel: channel,
+        allowedOrigins: extraOrigins,
+        storage: defaultQueueStorage(),
+        canSendLive: () => Boolean(currentRef && !currentRef.stopped && currentRef.connected),
+        sendDatagram: (dst, payload) => currentRef?.fips?.sendDatagram(dst, payload),
+        dialDirect: (dst) => currentRef?.fips?.dialPeer(dst),
+        onUpdate: () => emitStore(),
+      })
 
-    let queueSub: { close(): void } | undefined
-    let queueWatchKey = ''
-
-    const stopQueueWatch = () => {
-      queueWatchKey = ''
-      queueSub?.close()
-      queueSub = undefined
-    }
-
-    const syncQueueWatch = (recipients: readonly string[]) => {
-      if (!currentRef || currentRef.stopped) {
-        stopQueueWatch()
-        return
-      }
-      const unique = [...new Set(recipients.filter(isHexPubkey))].sort().slice(0, 32)
-      const nextKey = unique.join(',')
-      if (nextKey === queueWatchKey) return
-      stopQueueWatch()
-      if (!unique.length) return
-      queueWatchKey = nextKey
-      const since = Math.floor(Date.now() / 1000) - 600
-      queueSub = subscribePublicNostr(
-        [{ kinds: [PRESENCE_KIND], authors: unique, '#d': [PRESENCE_D_TAG], since, limit: unique.length * 2 }],
-        {
-          onEvent(ev) {
-            if (!currentRef || currentRef.stopped) return
-            const parsed = parsePresenceEvents([ev])
-            if (parsed.size > 0) currentRef.engine.ingestPresence(parsed.values())
-          },
-        },
-        { relays: directoryRelays, includeIndex: false, includeP2P: false },
-      )
-    }
-
-    const direct = new WebRtcTransport({
-      rtcPeerConnection: class extends RTCPeerConnection {
-        constructor(opts?: RTCConfiguration) {
-          super(opts)
-          connections.add(this)
-        }
-        override close() {
-          connections.delete(this)
-          super.close()
-        }
-      },
-      relays: [],
-      advertiseOnNostr: false,
-      autoConnect: false,
-      acceptConnections: true,
-      allowIncomingPeer: (key) => Boolean(engine && engine.isAllowedFipsPeer(key)),
-      maxConnections: 16,
-      ordered: false,
-      maxRetransmits: 0,
-      ...(typeof location !== 'undefined' && location.hostname === '127.0.0.1' ? { stunServers: [] } : {}),
-    })
-
-    node = new FipsNode({
-      identity,
-      transports: [new WebSocketTransport({ seedUrls: fipsSeeds }), direct],
-      strictClient: true,
-    })
-
-    engine = new FriendChatEngine({
-      ownerPubkey: viewer,
-      localPeerFull,
-      allowedOrigins: extraOrigins,
-      storage: defaultQueueStorage(),
-      messagePolicy: readGamesSettings().messagePolicy,
-      canSendLive: () => Boolean(currentRef && !currentRef.stopped && currentRef.connected),
-      sendDatagram: (dst, payload) =>
-        node
-          .sendDatagram({ dst, srcPort: FRIEND_CHAT_PORT, dstPort: FRIEND_CHAT_PORT, payload })
-          .catch(() => {}),
-      dialDirect: (dst) => {
-        void node.connect({ transport: 'webrtc', addr: dst }).catch(() => {})
-      },
-      onUpdate: () => emitStore(),
-      onQueueChanged: (recipients) => syncQueueWatch(recipients),
-    })
-
-    const unregister = node.registerService(FRIEND_CHAT_PORT, ({ peerId, srcPort, payload }) => {
-      if (srcPort !== FRIEND_CHAT_PORT) return
-      engine.handleDatagram(peerId, payload)
-    })
-
-    const unregisterCall = node.registerService(CALL_PORT, ({ peerId, srcPort, payload }) => {
-      if (srcPort !== CALL_PORT) return
-      if (!engine.getFriendForFipsPeer(peerId)) return
-      if (callPacketHandler) {
-        callPacketHandler(peerId, payload)
-        return
-      }
-      // Lazy-load call engine only when an authenticated friend actually calls.
-      void import('./friend-call.ts')
-        .then(({ handleIncomingFriendCallPacket }) => {
-          handleIncomingFriendCallPacket(peerId, payload)
-        })
-        .catch(() => {})
-    })
-
-    let fipsClosed = false
-    const stopFips = () => {
-      if (fipsClosed) return
-      fipsClosed = true
-      unregister()
-      unregisterCall()
-      void node
-        .stop()
-        .catch(() => {})
-        .finally(() => {
-          for (const c of connections) c.close()
-          identity.secretKey.fill(0)
-        })
-    }
-
-    const current: ActiveSession = {
-      viewer,
-      engine,
-      presence: null as unknown as PresenceController,
-      getGame: activeGameGetter,
-      stopFips,
-      sendCallDatagram: (dst, payload) =>
-        node
-          .sendDatagram({ dst, srcPort: CALL_PORT, dstPort: CALL_PORT, payload })
-          .catch(() => {}),
-      dialPeer: (dst) => {
-        void node.connect({ transport: 'webrtc', addr: dst }).catch(() => {})
-      },
-      stopQueueWatch,
-      syncQueueWatch,
-      connected: false,
-      localFipsPeer: null,
-      stopped: false,
-      allowedSeeded: false,
-    }
-    currentRef = current
-
-    const presence = createPresenceController({
-      resolveSigner: () => resolveBrowserSigner(viewer),
-      game: () => current.getGame(),
-      fipsPeer: () => (current.connected ? current.localFipsPeer : null),
-      onSigned: (event) => {
-        if (!current.stopped) {
-          current.engine.setLocalProof(event)
-          if (current.connected) current.engine.flushQueued()
-        }
-      },
-    })
-    current.presence = presence
-
-    const connectedSeeds = new Set<string>()
-    node.on('peer', (event) => {
-      if (current.stopped) return
-      if (event.remoteAddr.transport === 'websocket') {
-        if (event.state === 'connected') connectedSeeds.add(event.remoteAddr.addr)
-        else connectedSeeds.delete(event.remoteAddr.addr)
-        const nowConnected = connectedSeeds.size > 0
-        if (nowConnected !== current.connected) {
-          current.connected = nowConnected
-          current.localFipsPeer = nowConnected ? localPeerFull : null
-          emitStore()
-          if (nowConnected) {
-            void current.presence.sync()
-            current.engine.flushQueued()
+      const presence = createPresenceController({
+        channel: () => currentRef?.friendsStore.getChannel() ?? null,
+        game: () => currentRef?.getGame() ?? null,
+        fipsPeer: () => (currentRef?.connected ? currentRef.localFipsPeer : null),
+        nextTimestampSec: () => currentRef?.friendsStore.nextPresenceTimestampSec() ?? Math.floor(Date.now() / 1000),
+        onSigned: (event) => {
+          if (currentRef && !currentRef.stopped) {
+            currentRef.engine.setLocalProof(event)
+            if (currentRef.connected) currentRef.engine.flushQueued()
           }
+        },
+      })
+
+      const expireTimer = setInterval(() => {
+        if (currentRef && !currentRef.stopped) {
+          currentRef.engine.pruneExpiredPresence()
         }
+      }, 30_000)
+
+      const current: ActiveSession = {
+        viewer,
+        status: settings.presenceStatus,
+        friendsStore,
+        engine,
+        presence,
+        getGame: activeGameGetter,
+        fips: null,
+        fipsStarting: false,
+        presenceSub: null,
+        presenceSubKey: '',
+        wrapSub: null,
+        wrapsReady: false,
+        expireTimer,
+        connected: false,
+        localFipsPeer: null,
+        stopped: false,
+        sendingGrants: new Set(),
       }
-    })
+      currentRef = current
 
-    session = current
-    registerFriendPeerMatcher((peerId) => Boolean(session && !session.stopped && session.engine.isAllowedFipsPeer(peerId)))
-    window.addEventListener('storage', syncPrivacyFromStorage)
-    startingViewer = null
-    syncQueueWatch(current.engine.getQueuedRecipients())
-    emitStore()
+      if (gen !== startGen) {
+        clearInterval(expireTimer)
+        presence.stop()
+        engine.close()
+        return
+      }
 
-    // Start presence immediately (does not block on FIPS seeds) and seed allowed friends.
-    void current.presence.sync()
-    void seedAllowedFriends(current)
+      session = current
+      registerFriendPeerMatcher((peerId) =>
+        Boolean(session && !session.stopped && session.engine.isAllowedFipsPeer(peerId)),
+      )
+      window.addEventListener('storage', syncPrivacyFromStorage)
 
-    // Start FIPS node in background; once a WebSocket seed connects, presence re-publishes with ['fips', peer].
-    void node.start().catch(() => {
-      /* FIPS unreachable; presence & Iris Chat fallback still work. */
-    })
-  } catch {
-    if (startingViewer === viewer) startingViewer = null
-  }
+      syncEngineFriends(current)
+      emitStore()
+
+      void ensureWrapListener(current, Boolean(options?.allowInteractive))
+
+      if (current.status === 'online') {
+        void current.presence.sync()
+        void startFipsTransport(current)
+      }
+    } catch {
+      /* Startup is best-effort. */
+    } finally {
+      if (startingViewer === viewer) {
+        startingViewer = null
+        startingPromise = null
+      }
+    }
+  })()
+
+  startingPromise = run
+  await run
 }

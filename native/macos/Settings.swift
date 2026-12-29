@@ -9,7 +9,7 @@ struct Preferences: Decodable {
   var profiles: [GameProfile] = []
   var selected: String?
   var account: GameProfile? { profiles.first { $0.npub == selected } }
-  var show_presence = false
+  var show_presence = true
   var disable_message_notices = false
   var requests = "recent"
   var muted = false
@@ -365,19 +365,19 @@ struct SettingsView: View {
         }
         Section {
           Toggle(
-            "Share online presence",
+            "Online status (friends only)",
             isOn: Binding(
               get: { settings.prefs.show_presence }, set: { _ in settings.update("presence") })
           )
           .disabled(settings.prefs.account == nil)
           Picker(
-            "Message requests",
+            "Friend requests",
             selection: Binding(
               get: { settings.prefs.requests }, set: { settings.update("requests:" + $0) })
           ) {
-            Text("Friends only").tag("friends")
-            Text("Recent players").tag("recent")
             Text("Everyone").tag("everyone")
+            Text("Recent players").tag("recent")
+            Text("Off").tag("off")
           }
           Toggle(
             "Direct message alerts",
@@ -388,7 +388,7 @@ struct SettingsView: View {
           Text("Privacy")
         } footer: {
           Text(
-            "Sign in to share online status publicly. Your game stays private. Recent players includes verified players from the last 7 days. Up to 10 silent requests, one per player."
+            "Only accepted friends see when you’re online. Turn off to appear invisible while still seeing online friends. Up to 20 pending friend requests, one per player per week."
           )
         }
         Section {

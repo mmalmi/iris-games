@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import {
   IDLE_TIMEOUT_MS,
   SESSION_GAP_SECONDS,
@@ -13,7 +13,7 @@ import {
   formatPlaytime,
   isPersonalizationEnabled,
   isPlaytimeTrackingEnabled,
-  isPresenceEnabled,
+  isPresenceOnline,
   isShowPlayingEnabled,
   listPlayedGames,
   readGamesSettings,
@@ -28,7 +28,14 @@ import {
   type HistoryStorage,
 } from '../src/playtime.ts'
 import { listingPath, listingQuery, parseListingAddress } from '../src/haps-address.ts'
-import { GAMES_ORIGIN, PRESENCE_KIND, buildPresenceEvent, parsePresenceEvents } from '../src/presence.ts'
+import {
+  GAMES_ORIGIN,
+  PRESENCE_KIND,
+  buildEncryptedPresenceEvent,
+  decryptPresenceEvent,
+  generatePresenceChannel,
+  parseEncryptedPresenceEvents,
+} from '../src/presence.ts'
 import {
   GAME_LINEAR_FEATURE_COUNT,
   scoreGameLinear,
@@ -501,13 +508,13 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   }
   const now = 1_750_000_000
 
-  // Safe defaults: tracking, local personalization, background message notifications, P2P sharing, HUD chat, overlay hint & voice listening ON; presence, playing & mic speaking strictly OFF, micMode PTT.
+  // Safe defaults: tracking, local personalization, friends-only online status, show playing, background message notifications, P2P sharing, HUD chat, overlay hint & voice listening ON; mic speaking strictly OFF, micMode PTT.
   assert.deepEqual(readGamesSettings(storage), {
     playtimeTracking: true,
     personalizeForYou: true,
-    showPresence: false,
-    showPlaying: false,
-    messagePolicy: 'recent',
+    presenceStatus: 'online',
+    showPlaying: true,
+    friendRequestPolicy: 'everyone',
     desktopNotifications: true,
     p2pSharing: true,
     voiceListen: true,
@@ -564,8 +571,8 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   )
   assert.equal(isPlaytimeTrackingEnabled(storage), true)
   assert.equal(isPersonalizationEnabled(storage), true)
-  assert.equal(isPresenceEnabled(storage), false)
-  assert.equal(isShowPlayingEnabled(storage), false)
+  assert.equal(isPresenceOnline(storage), true)
+  assert.equal(isShowPlayingEnabled(storage), true)
 
   // Record playtime while enabled, then turn tracking OFF and verify no new time or sessions record.
   recordGamePlaytime(viewer, metaA, 1200, true, now - 600, storage)
@@ -618,12 +625,12 @@ test('local settings toggle playtime tracking, personalization, presence and cle
   assert.equal(readViewerHistory(viewer, storage).games[metaB.key], undefined)
   assert.equal(readViewerHistory(viewer, storage).games[metaA.key]?.savedAt, now - 500)
 
-  // showPlaying is gated on showPresence being true.
-  writeGamesSettings({ showPlaying: true, showPresence: false }, storage)
-  assert.equal(isPresenceEnabled(storage), false)
+  // showPlaying is gated on presenceStatus being online.
+  writeGamesSettings({ showPlaying: true, presenceStatus: 'invisible' }, storage)
+  assert.equal(isPresenceOnline(storage), false)
   assert.equal(isShowPlayingEnabled(storage), false)
-  writeGamesSettings({ showPresence: true }, storage)
-  assert.equal(isPresenceEnabled(storage), true)
+  writeGamesSettings({ presenceStatus: 'online' }, storage)
+  assert.equal(isPresenceOnline(storage), true)
   assert.equal(isShowPlayingEnabled(storage), true)
 })
 
@@ -638,75 +645,51 @@ test('listingQuery and parseListingAddress round trip strictly without host or e
   assert.throws(() => parseListingAddress('?game=npub1invalid/pond-hop'))
 })
 
-test('NIP-38 presence builds and verifies online, playing and clear events safely', () => {
-  const skA = generateSecretKey()
-  const pkA = getPublicKey(skA)
-  const skB = generateSecretKey()
-  const pkB = getPublicKey(skB)
+test('encrypted friends-only presence builds and decrypts online, playing, and clear events safely', () => {
+  const pkA = getPublicKey(generateSecretKey())
+  const pkB = getPublicKey(generateSecretKey())
+  const chA = generatePresenceChannel(0, 1_750_000_000)
+  const chB = generatePresenceChannel(0, 1_750_000_000)
   const author = makePubkey()
   const now = 1_750_000_000
 
-  const onlineEv = finalizeEvent(buildPresenceEvent({ mode: 'online', nowSec: now }), skA)
+  const onlineEv = buildEncryptedPresenceEvent(chA, { mode: 'online', nowSec: now })
   assert.equal(onlineEv.kind, PRESENCE_KIND)
+  assert.equal(onlineEv.pubkey, chA.channelPk)
+  assert.notEqual(onlineEv.pubkey, pkA)
+  assert.equal(onlineEv.content.includes('Online'), false)
 
-  const playingEv = finalizeEvent(
-    buildPresenceEvent({
-      mode: 'playing',
-      game: { author, packageName: 'pond-hop', name: 'Pond Hop' },
-      nowSec: now,
-    }),
-    skB,
-  )
-  const parsed = parsePresenceEvents([onlineEv, playingEv], now + 10)
-  assert.equal(parsed.get(pkA)?.status, 'online')
-  assert.equal(parsed.get(pkB)?.status, 'playing')
-  assert.equal(parsed.get(pkB)?.gameName, 'Pond Hop')
-  assert.equal(parsed.get(pkB)?.gameKey, `${author}/pond-hop`)
-  assert.equal(parsed.get(pkB)?.listingPath, listingPath({ author, name: 'pond-hop' }))
+  const playingEv = buildEncryptedPresenceEvent(chB, {
+    mode: 'playing',
+    game: { author, packageName: 'pond-hop', name: 'Pond Hop' },
+    nowSec: now,
+  })
+  assert.equal(playingEv.content.includes('Pond Hop'), false)
 
-  // Legacy ?listing= presence references still parse cleanly into canonical paths.
-  const legacyEv = finalizeEvent(
-    {
-      kind: PRESENCE_KIND,
-      created_at: now + 1,
-      tags: [
-        ['d', 'iris-games'],
-        ['r', 'https://games.iris.to/' + listingQuery({ author, name: 'pond-hop' })],
-        ['expiration', String(now + 180)],
-      ],
-      content: 'Pond Hop',
-    },
-    skB,
-  )
-  assert.equal(
-    parsePresenceEvents([legacyEv], now + 10).get(pkB)?.listingPath,
-    listingPath({ author, name: 'pond-hop' }),
-  )
+  const grantA = { pubkey: pkA, channelPk: chA.channelPk, readSk: chA.readSk, epoch: chA.epoch }
+  const grantB = { pubkey: pkB, channelPk: chB.channelPk, readSk: chB.readSk, epoch: chB.epoch }
+  const grants = new Map([
+    [grantA.channelPk, grantA],
+    [grantB.channelPk, grantB],
+  ])
+  const parsed = parseEncryptedPresenceEvents(grants, [onlineEv, playingEv], now + 10)
+  assert.equal(parsed.online.get(pkA)?.status, 'online')
+  assert.equal(parsed.online.get(pkB)?.status, 'playing')
+  assert.equal(parsed.online.get(pkB)?.gameName, 'Pond Hop')
+  assert.equal(parsed.online.get(pkB)?.gameKey, `${author}/pond-hop`)
+  assert.equal(parsed.online.get(pkB)?.listingPath, listingPath({ author, name: 'pond-hop' }))
 
-  // Clearing presence removes the user from active presence map.
-  const clearEv = finalizeEvent(buildPresenceEvent({ mode: 'clear', nowSec: now + 5 }), skB)
-  const afterClear = parsePresenceEvents([playingEv, clearEv], now + 10)
-  assert.equal(afterClear.has(pkB), false)
+  // Wrong reader key cannot decrypt.
+  const badGrant = { ...grantB, readSk: generatePresenceChannel(0, now).readSk }
+  assert.equal(decryptPresenceEvent(badGrant, playingEv, now + 10), null)
+
+  // Clearing presence moves the user from online to cleared.
+  const clearEv = buildEncryptedPresenceEvent(chB, { mode: 'clear', nowSec: now + 5 })
+  const afterClear = parseEncryptedPresenceEvents(grants, [playingEv, clearEv], now + 10)
+  assert.equal(afterClear.online.has(pkB), false)
+  assert.equal(afterClear.cleared.get(pkB), now + 5)
 
   // Expired presence is ignored.
-  assert.equal(parsePresenceEvents([onlineEv], now + 400).has(pkA), false)
-
-  // Untrusted external `r` URL is never turned into a listing link.
-  const untrustedRef = finalizeEvent(
-    {
-      kind: PRESENCE_KIND,
-      created_at: now,
-      tags: [
-        ['d', 'iris-games'],
-        ['r', 'https://evil.example/?listing=bad'],
-        ['expiration', String(now + 180)],
-      ],
-      content: 'Pond Hop',
-    },
-    skB,
-  )
-  const parsedUntrusted = parsePresenceEvents([untrustedRef], now + 10)
-  assert.equal(parsedUntrusted.get(pkB)?.status, 'playing')
-  assert.equal(parsedUntrusted.get(pkB)?.listingPath, undefined)
+  assert.equal(parseEncryptedPresenceEvents(grants, [onlineEv], now + 400).online.has(pkA), false)
   assert.ok(GAMES_ORIGIN === 'https://games.iris.to')
 })

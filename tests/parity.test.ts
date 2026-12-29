@@ -7,7 +7,14 @@ import { prepare } from '../src/game-import.ts'
 import { MAX_GRAPH_KEYS, MAX_GRAPH_LINKS } from '../src/sandbox/social-snapshot.ts'
 import { readNetOutSlab } from '../src/sandbox/abi.ts'
 import test from 'node:test'
-import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
+import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from 'nostr-tools/pure'
+import * as nip44 from 'nostr-tools/nip44'
+import {
+  PRESENCE_TTL_SEC,
+  decryptPresenceEvent,
+  hexToBytes,
+  openFriendWrap,
+} from '../src/presence.ts'
 import { gameQuery, withHashParam, type SessionParamKey } from '../src/haps-address.ts'
 import {
   emptyRelationship,
@@ -184,6 +191,25 @@ interface ParityVectors {
     nhash: string
     expectedSyncHeadHex: string
     expectedTreeHex: string
+  }
+  friendPresence: {
+    aliceSk: string
+    alicePk: string
+    bobSk: string
+    bobPk: string
+    channelSk: string
+    channelPk: string
+    readSk: string
+    epoch: number
+    nowSec: number
+    fipsPeer: string
+    gameAuthor: string
+    packageName: string
+    gameName: string
+    playingEvent: Event
+    clearEvent: Event
+    requestWrap: Event
+    grantWrap: Event
   }
 }
 
@@ -495,4 +521,50 @@ test('web session chat and voice wire formats match shared web/native parity vec
   ])
   assert.equal(Buffer.from(treeBytes).toString('hex'), ws.expectedTreeHex)
   assert.equal(decodeTreeContainer(treeBytes).length, 2)
+})
+
+test('encrypted friends-only presence and NIP-59 handshake match native parity vectors', async () => {
+  const fp = vectors.friendPresence
+  const bobSkBytes = hexToBytes(fp.bobSk)
+  const bobSigner = {
+    pubkey: fp.bobPk,
+    signEvent: async (draft: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(draft, bobSkBytes),
+    nip44: {
+      encrypt: async (pk: string, pt: string) =>
+        nip44.v2.encrypt(pt, nip44.v2.utils.getConversationKey(bobSkBytes, pk)),
+      decrypt: async (pk: string, ct: string) =>
+        nip44.v2.decrypt(ct, nip44.v2.utils.getConversationKey(bobSkBytes, pk)),
+    },
+  }
+
+  const req = await openFriendWrap(bobSigner, fp.requestWrap, fp.nowSec)
+  assert.ok(req)
+  assert.equal(req.sender, fp.alicePk)
+  assert.deepEqual(req.signal, { v: 1, app: 'iris-games', type: 'friend_request' })
+
+  const grantWrap = await openFriendWrap(bobSigner, fp.grantWrap, fp.nowSec + 1)
+  assert.ok(grantWrap)
+  assert.equal(grantWrap.sender, fp.alicePk)
+  assert.deepEqual(grantWrap.signal, {
+    v: 1,
+    app: 'iris-games',
+    type: 'presence_grant',
+    channelPk: fp.channelPk,
+    readSk: fp.readSk,
+    epoch: fp.epoch,
+  })
+
+  const grant = { pubkey: fp.alicePk, channelPk: fp.channelPk, readSk: fp.readSk, epoch: fp.epoch }
+  const decoded = decryptPresenceEvent(grant, fp.playingEvent, fp.nowSec)
+  assert.ok(decoded && decoded.kind === 'presence')
+  assert.equal(decoded.presence.pubkey, fp.alicePk)
+  assert.equal(decoded.presence.status, 'playing')
+  assert.equal(decoded.presence.gameName, fp.gameName)
+  assert.equal(decoded.presence.gameKey, `${fp.gameAuthor}/${fp.packageName}`)
+  assert.equal(decoded.presence.fipsPeer, fp.fipsPeer)
+  assert.equal(decoded.presence.expiresAt, fp.nowSec + PRESENCE_TTL_SEC)
+  assert.equal(decryptPresenceEvent(grant, fp.playingEvent, fp.nowSec + PRESENCE_TTL_SEC), null)
+
+  const cleared = decryptPresenceEvent(grant, fp.clearEvent, fp.nowSec + 10)
+  assert.deepEqual(cleared, { kind: 'clear', pubkey: fp.alicePk, updatedAt: fp.nowSec + 10 })
 })

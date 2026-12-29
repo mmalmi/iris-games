@@ -390,14 +390,20 @@
     setViewer(initialViewer)
     setRelationsViewer(initialViewer)
   }
+  let fetchedAccountPubkey = ''
   $: if (account) {
     pendingAccount = null
     hadAccount = true
     setViewer(account.pubkey)
     setRelationsViewer(account.pubkey)
     watchPublishers([account.pubkey])
+    if (fetchedAccountPubkey !== account.pubkey) {
+      fetchedAccountPubkey = account.pubkey
+      void fetchPublisherContext([account.pubkey], AbortSignal.timeout(8000)).catch(() => {})
+    }
   } else if (hadAccount) {
     hadAccount = false
+    fetchedAccountPubkey = ''
     setViewer(null)
     setRelationsViewer(null)
   }
@@ -575,32 +581,34 @@
   }
   let presenceActive = false
   function syncStorePresence(
-    enabled: boolean,
+    _status: 'online' | 'invisible',
     _showPlaying: boolean,
     currentAccount: Account | undefined,
     backgroundGame: boolean,
   ) {
-    if (!enabled || !currentAccount) {
+    if (!currentAccount) {
       if (presenceActive) {
         presenceActive = false
-        void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
-      } else if (!enabled && backgroundGame) {
         void import('./friend-chat').then(({ stopFriendChat }) => stopFriendChat()).catch(() => {})
       }
       return
     }
-    if (backgroundGame) return
+    if (backgroundGame) {
+      void import('./friend-chat').then(({ syncFriendChatPresence }) => syncFriendChatPresence()).catch(() => {})
+      return
+    }
     presenceActive = true
     void import('./friend-chat')
       .then(({ startFriendChat, syncFriendChatPresence }) => {
-        if (!$gamePersonal.settings.showPresence || !account || hasBackgroundGame) return
+        if (!account || hasBackgroundGame) return
         void startFriendChat(account.pubkey, () => null)
         syncFriendChatPresence()
       })
       .catch(() => {})
   }
+  $: friendBadge = $friendChatStore.totalUnread + $friendChatStore.incomingRequests.length
   $: syncStorePresence(
-    $gamePersonal.settings.showPresence,
+    $gamePersonal.settings.presenceStatus,
     $gamePersonal.settings.showPlaying,
     account,
     hasBackgroundGame,
@@ -930,15 +938,15 @@
       <div class="tools">
         <button
           class="friends-btn"
-          class:unread={$friendChatStore.totalUnread > 0}
+          class:unread={friendBadge > 0}
           title="Friends (P)"
           aria-label="Friends"
           aria-keyshortcuts="P"
           onclick={() => social.show('friends')}
         >
           <Icon name="friends" /><span class="btn-label">Friends</span>
-          {#if $friendChatStore.totalUnread > 0}
-            <span class="unread-badge" aria-hidden="true">{$friendChatStore.totalUnread}</span>
+          {#if friendBadge > 0}
+            <span class="unread-badge" aria-hidden="true">{friendBadge}</span>
           {/if}
         </button>
         <a

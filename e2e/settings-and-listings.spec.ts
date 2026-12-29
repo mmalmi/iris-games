@@ -3,8 +3,16 @@ import { readFile } from 'node:fs/promises'
 import { loadSharedLoginBundle } from './fixtures/sharedLoginBundle'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import { listingPath } from '../src/haps-address'
+import * as nip44 from 'nostr-tools/nip44'
 import { PLAYTIME_STORAGE_KEY } from '../src/playtime'
-import { PRESENCE_KIND, buildPresenceEvent } from '../src/presence'
+import {
+  PRESENCE_KIND,
+  buildEncryptedPresenceEvent,
+  decryptPresenceEvent,
+  generatePresenceChannel,
+  type FriendPresenceGrant,
+} from '../src/presence'
+import { FRIENDS_STORE_PREFIX } from '../src/friends-store'
 import { buildPublishedWasmGame, type PublishedWasmGame } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 
@@ -262,7 +270,7 @@ test('settings page manages playtime tracking toggle, displays & clears tracked 
   expect(external).toEqual([])
 })
 
-test('presence and currently playing toggles default off, publish NIP-38 when enabled, and show friends playing', async ({
+test('friends-only encrypted presence defaults online, toggles invisible cleanly, and shows friends playing', async ({
   context,
   page,
   baseURL,
@@ -278,37 +286,72 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   const friendSk = generateSecretKey()
   const friendPk = getPublicKey(friendSk)
   const now = Math.floor(Date.now() / 1000)
+  const friendChannel = generatePresenceChannel(0, now)
+  const friendGrant: FriendPresenceGrant = {
+    pubkey: friendPk,
+    channelPk: friendChannel.channelPk,
+    readSk: friendChannel.readSk,
+    epoch: friendChannel.epoch,
+  }
+  const friendPlaying = buildEncryptedPresenceEvent(friendChannel, {
+    mode: 'playing',
+    game: { author: starCatch.author, packageName: starCatch.name, name: starCatch.title },
+    nowSec: now,
+  })
 
-  const followList = finalizeEvent(
-    { kind: 3, created_at: now, tags: [['p', friendPk, '', 'River']], content: '' },
-    viewerSk,
-  )
-  const friendPlaying = finalizeEvent(
-    buildPresenceEvent({
-      mode: 'playing',
-      game: { author: starCatch.author, packageName: starCatch.name, name: starCatch.title },
-      nowSec: now,
-    }),
-    friendSk,
-  )
+  const publishedEvents: Array<{ kind: number; pubkey: string; content: string; tags: string[][]; id: string; sig: string; created_at: number }> = []
 
-  const publishedEvents: Array<{ kind: number; content: string; tags: string[][] }> = []
-
-  // Provide a real NIP-07 test signer in window.nostr on games.iris.to.
+  // Provide a real NIP-07 test signer (with NIP-44) in window.nostr on games.iris.to.
   await page.exposeFunction('__signTestEvent', (draft: { kind: number; created_at: number; tags: string[][]; content: string }) => {
     return finalizeEvent(draft, viewerSk)
   })
-  await page.addInitScript((pk) => {
-    if (location.hostname === 'games.iris.to') {
-      Object.assign(window, {
-        nostr: {
-          getPublicKey: async () => pk,
-          signEvent: async (draft: unknown) =>
-            (window as unknown as { __signTestEvent: (d: unknown) => Promise<unknown> }).__signTestEvent(draft),
-        },
-      })
-    }
-  }, viewerPk)
+  await page.exposeFunction('__nip44Encrypt', (pk: string, plaintext: string) =>
+    nip44.v2.encrypt(plaintext, nip44.v2.utils.getConversationKey(viewerSk, pk)),
+  )
+  await page.exposeFunction('__nip44Decrypt', (pk: string, ciphertext: string) =>
+    nip44.v2.decrypt(ciphertext, nip44.v2.utils.getConversationKey(viewerSk, pk)),
+  )
+  await page.addInitScript(
+    ({ pk, storeKey, friendRecord }) => {
+      if (location.hostname === 'games.iris.to') {
+        if (!localStorage.getItem(storeKey)) {
+          localStorage.setItem(storeKey, JSON.stringify(friendRecord))
+        }
+        Object.assign(window, {
+          nostr: {
+            getPublicKey: async () => pk,
+            signEvent: async (draft: unknown) =>
+              (window as unknown as { __signTestEvent: (d: unknown) => Promise<unknown> }).__signTestEvent(draft),
+            nip44: {
+              encrypt: async (otherPk: string, pt: string) =>
+                (window as unknown as { __nip44Encrypt: (p: string, t: string) => Promise<string> }).__nip44Encrypt(
+                  otherPk,
+                  pt,
+                ),
+              decrypt: async (otherPk: string, ct: string) =>
+                (window as unknown as { __nip44Decrypt: (p: string, t: string) => Promise<string> }).__nip44Decrypt(
+                  otherPk,
+                  ct,
+                ),
+            },
+          },
+        })
+      }
+    },
+    {
+      pk: viewerPk,
+      storeKey: FRIENDS_STORE_PREFIX + viewerPk,
+      friendRecord: {
+        v: 1,
+        friends: [{ pubkey: friendPk, addedAt: now * 1000, name: 'River', grant: friendGrant, grantedEpoch: 1 }],
+        outgoing: [],
+        incoming: [],
+        dismissed: [],
+        arrivals: [],
+        seenWraps: [],
+      },
+    },
+  )
 
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) {
@@ -320,7 +363,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
       const msg = JSON.parse(raw)
       const [type, a, b] = msg
       if (type === 'EVENT') {
-        publishedEvents.push({ kind: a.kind, content: a.content, tags: a.tags })
+        publishedEvents.push(a)
         ws.send(JSON.stringify(['OK', a.id, true, '']))
         return
       }
@@ -329,9 +372,7 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
       const filter = b
       if (filter.kinds?.includes(32267)) {
         ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
-      } else if (filter.kinds?.includes(3) && filter.authors?.includes(viewerPk)) {
-        ws.send(JSON.stringify(['EVENT', id, followList]))
-      } else if (filter.kinds?.includes(PRESENCE_KIND) && filter.authors?.includes(friendPk)) {
+      } else if (filter.kinds?.includes(PRESENCE_KIND) && filter.authors?.includes(friendChannel.channelPk)) {
         ws.send(JSON.stringify(['EVENT', id, friendPlaying]))
       }
       ws.send(JSON.stringify(['EOSE', id]))
@@ -339,11 +380,13 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   })
 
   await page.goto(gamesOrigin + '/?settings')
-  const presenceSwitch = page.getByRole('switch', { name: 'Show online presence' })
+  const statusGroup = page.getByRole('group', { name: 'Online status' })
+  const onlineBtn = statusGroup.getByRole('button', { name: 'Online', exact: true })
+  const invisibleBtn = statusGroup.getByRole('button', { name: 'Invisible', exact: true })
   const playingSwitch = page.getByRole('switch', { name: 'Show what you’re playing' })
-  await expect(presenceSwitch).not.toBeChecked()
-  await expect(playingSwitch).not.toBeChecked()
-  await expect(playingSwitch).toBeDisabled()
+  await expect(onlineBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(playingSwitch).toBeChecked()
+  await expect(playingSwitch).toBeEnabled()
   expect(publishedEvents).toEqual([])
 
   // Sign in modal has no fieldset border and closes cleanly on Escape before signing in.
@@ -357,58 +400,70 @@ test('presence and currently playing toggles default off, publish NIP-38 when en
   await page.keyboard.press('Escape')
   await expect(signInDialog).toHaveCount(0)
 
-  // Sign in directly from the header Sign in button (still publishes nothing while presence is OFF).
+  // Sign in -> automatically publishes encrypted friends-only presence under an opaque channel key (never viewerPk!).
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
-  expect(publishedEvents).toEqual([])
+  await expect
+    .poll(() => publishedEvents.some((e) => e.kind === PRESENCE_KIND && e.content.length > 0))
+    .toBe(true)
+  const firstPresence = publishedEvents.find((e) => e.kind === PRESENCE_KIND && e.content.length > 0)!
+  expect(firstPresence.pubkey).not.toBe(viewerPk)
+  expect(firstPresence.content).not.toContain('Online')
 
-  // Enable online presence + show what you're playing in Settings.
-  await presenceSwitch.click()
-  await expect(presenceSwitch).toBeChecked()
-  await expect(playingSwitch).toBeEnabled()
-  await expect.poll(() => publishedEvents.some((e) => e.kind === PRESENCE_KIND && e.content === 'Online')).toBe(true)
-
-  await playingSwitch.click()
-  await expect(playingSwitch).toBeChecked()
+  // Inspect viewer's stored local channel so we can verify decryption as a friend.
+  const viewerChannel = await page.evaluate((key) => {
+    const doc = JSON.parse(localStorage.getItem(key) || '{}')
+    return doc.channel as { channelPk: string; readSk: string; epoch: number }
+  }, FRIENDS_STORE_PREFIX + viewerPk)
+  expect(firstPresence.pubkey).toBe(viewerChannel.channelPk)
+  const viewerGrant: FriendPresenceGrant = {
+    pubkey: viewerPk,
+    channelPk: viewerChannel.channelPk,
+    readSk: viewerChannel.readSk,
+    epoch: viewerChannel.epoch,
+  }
+  const decodedOnline = decryptPresenceEvent(viewerGrant, firstPresence)
+  expect(decodedOnline?.kind === 'presence' && decodedOnline.presence.status).toBe('online')
 
   // Reloading games.iris.to auto-restores the shared profile and shows Your profile in header.
   await page.reload()
   await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
-  // Friends list shows River playing Star Catch with link to Star Catch's listing page.
+  // Switching to Invisible immediately publishes an empty clear on our channel AND disables showPlaying.
+  await invisibleBtn.click()
+  await expect(invisibleBtn).toHaveAttribute('aria-pressed', 'true')
+  await expect(playingSwitch).toBeDisabled()
+  await expect.poll(() => publishedEvents.some((e) => e.kind === PRESENCE_KIND && e.content === '')).toBe(true)
+
+  // Even while Invisible, Friends still shows River playing Star Catch!
   await page.getByRole('button', { name: 'Friends', exact: true }).click()
-  await page.getByRole('button', { name: 'Load friends', exact: true }).click()
   const playingLink = page.getByRole('link', { name: 'Playing Star Catch' })
   await expect(playingLink).toBeVisible()
   await expect(playingLink).toHaveAttribute(
     'href',
     listingPath({ author: starCatch.author, name: starCatch.name }),
   )
+  // Switch back to Online right inside Friends (Steam-style status bar)!
+  await page.getByTestId('friends-status-bar').getByRole('button', { name: 'Online', exact: true }).click()
   await page.keyboard.press('Escape')
 
-  // Turning Show online presence OFF immediately publishes a clear NIP-38 status.
-  await page.getByRole('switch', { name: 'Show online presence' }).click()
-  await expect.poll(() => publishedEvents.some((e) => e.kind === PRESENCE_KIND && e.content === '')).toBe(true)
-  // Re-enable before launching Star Catch.
-  await page.getByRole('switch', { name: 'Show online presence' }).click()
-  await expect(page.getByRole('switch', { name: 'Show what you’re playing' })).toBeChecked()
-
-  // Launch Star Catch and verify it publishes a NIP-38 currently-playing event with the canonical listing URL.
+  // Launch Star Catch and verify it publishes an encrypted currently-playing event decryptable only with readSk.
   await page.goto(gamesOrigin + starCatch.playPath)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready')
   await expect
     .poll(() =>
-      publishedEvents.some(
-        (e) =>
-          e.kind === PRESENCE_KIND &&
-          e.content === 'Star Catch' &&
-          e.tags.some(
-            (t) =>
-              t[0] === 'r' &&
-              t[1] === 'https://games.iris.to' + listingPath({ author: starCatch.author, name: starCatch.name }),
-          ),
-      ),
+      publishedEvents.some((e) => {
+        if (e.kind !== PRESENCE_KIND || !e.content) return false
+        expect(e.content).not.toContain('Star Catch')
+        const res = decryptPresenceEvent(viewerGrant, e)
+        return (
+          res?.kind === 'presence' &&
+          res.presence.status === 'playing' &&
+          res.presence.gameName === 'Star Catch' &&
+          res.presence.listingPath === listingPath({ author: starCatch.author, name: starCatch.name })
+        )
+      }),
     )
     .toBe(true)
 

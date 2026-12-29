@@ -65,12 +65,17 @@
   } from './tips'
   import { gameLibrary, listingHref as buildListingHref, profileHref } from './entries'
   import { chatAddress } from './friends'
-  import { friendChatStore, ingestFriendChatPresence } from './friend-chat'
+  import {
+    acceptPrivateFriendRequest,
+    cancelPrivateFriendRequest,
+    friendChatStore,
+    removePrivateFriend,
+    sendPrivateFriendRequest,
+  } from './friend-chat'
   import { discoverAuthorGames, isListingImage, listingImageSource } from './haps'
   import { gameLikes, watchGameLikes } from './game-likes'
   import { profilePath } from './haps-address'
   import { followAuthorStreams } from './live/directory'
-  import { isPresenceEnabled } from './playtime'
   import { hasExplicitPublisherName, publisherLabel } from './profile-name'
   import {
     ensureGraph,
@@ -133,7 +138,6 @@
   const initialProfileCache = initialPk ? readProfileCache(initialPk) : undefined
   let fetchedListings = $state<Listing[]>(initialProfileCache?.listings ?? [])
   let loadingGames = $state(false)
-  let livePresence = $state<FriendPresence | null>(initialProfileCache?.livePresence ?? null)
   let authorLiveStreams = $state<LiveStreamListing[]>(initialProfileCache?.streams ?? [])
   let editing = $state(false)
   let tipModalOpen = $state(false)
@@ -165,14 +169,12 @@
     failedCovers = new Set()
     fetchAbort?.abort()
     if (!pk) {
-      livePresence = null
       authorLiveStreams = []
       fetchedListings = []
       loadingGames = false
       return
     }
     const cached = readProfileCache(pk)
-    livePresence = cached?.livePresence ?? null
     authorLiveStreams = cached?.streams ?? []
     fetchedListings = cached?.listings ?? []
     loadingGames = !cached
@@ -205,18 +207,6 @@
       .finally(() => {
         if (!abort.signal.aborted) loadingGames = false
       })
-    if (isPresenceEnabled()) {
-      void import('./presence')
-        .then(({ fetchFriendsPresence }) => fetchFriendsPresence([pk], abort.signal))
-        .then((found) => {
-          if (abort.signal.aborted) return
-          const item = found.get(pk) ?? null
-          livePresence = item
-          updateProfileCache(pk, { livePresence: item })
-          if (item) ingestFriendChatPresence([item])
-        })
-        .catch(() => {})
-    }
     return () => {
       stopStreams()
       abort.abort()
@@ -288,16 +278,34 @@
       .map((key) => publisherLabel(key, $publisherDirectory.profiles.get(key) ?? null)),
   )
 
+  const isFriend = $derived(
+    Boolean(viewer && validPubkey && !isSelf && $friendChatStore.viewer === viewer && $friendChatStore.friends.has(validPubkey)),
+  )
+  const isOutgoingFriend = $derived(
+    Boolean(
+      viewer &&
+        validPubkey &&
+        !isSelf &&
+        $friendChatStore.viewer === viewer &&
+        $friendChatStore.outgoingRequests.some((r) => r.pubkey === validPubkey),
+    ),
+  )
+  const isIncomingFriend = $derived(
+    Boolean(
+      viewer &&
+        validPubkey &&
+        !isSelf &&
+        $friendChatStore.viewer === viewer &&
+        $friendChatStore.incomingRequests.some((r) => r.pubkey === validPubkey),
+    ),
+  )
+
   const effectivePresence = $derived.by((): FriendPresence | null => {
-    if (!validPubkey) return null
-    const fromStore = $friendChatStore.presence.get(validPubkey) ?? null
-    const candidates = [livePresence, fromStore].filter((p): p is FriendPresence => Boolean(p))
-    if (!candidates.length) return null
-    candidates.sort((a, b) => b.updatedAt - a.updatedAt)
-    return candidates[0]
+    if (!validPubkey || !isFriend) return null
+    return $friendChatStore.presence.get(validPubkey) ?? null
   })
 
-  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && effectivePresence?.fipsPeer && onMessage))
+  const canDirectMessage = $derived(Boolean(viewer && validPubkey && !isSelf && isFriend && onMessage))
   const socialUrl = $derived(npub ? `https://social.iris.to/${npub}` : '')
 
   const authorGames = $derived.by((): StoreGame[] => {
@@ -362,6 +370,38 @@
     const next = !favorite
     setFavoriteUser(viewer, validPubkey, next, displayName)
     actionNotice = next ? 'Added to private favorites (only visible to you).' : 'Removed from favorites.'
+  }
+
+  let friendBusy = $state(false)
+
+  async function handleFriendAction() {
+    if (!validPubkey || isSelf || friendBusy) return
+    if (!viewer) {
+      onSignIn()
+      return
+    }
+    actionError = ''
+    actionNotice = ''
+    friendBusy = true
+    try {
+      if (isFriend) {
+        await removePrivateFriend(viewer, validPubkey)
+        actionNotice = 'Removed from friends.'
+      } else if (isIncomingFriend) {
+        await acceptPrivateFriendRequest(viewer, validPubkey, displayName)
+        actionNotice = 'You’re now friends.'
+      } else if (isOutgoingFriend) {
+        cancelPrivateFriendRequest(viewer, validPubkey)
+        actionNotice = 'Friend request canceled.'
+      } else {
+        const res = await sendPrivateFriendRequest(viewer, validPubkey, displayName)
+        actionNotice = res === 'friends' ? 'You’re now friends.' : 'Private friend request sent.'
+      }
+    } catch (err) {
+      actionError = err instanceof Error ? err.message : 'Couldn’t update friend status.'
+    } finally {
+      friendBusy = false
+    }
   }
 
   async function handleToggleFollow() {
@@ -471,6 +511,23 @@
                 />
               </button>
               {#if viewer}
+                <button
+                  type="button"
+                  class="secondary"
+                  data-testid="profile-page-friend"
+                  disabled={friendBusy}
+                  onclick={handleFriendAction}
+                >
+                  {#if isFriend}
+                    Remove friend
+                  {:else if isIncomingFriend}
+                    Accept friend
+                  {:else if isOutgoingFriend}
+                    Request sent
+                  {:else}
+                    Add friend
+                  {/if}
+                </button>
                 <button
                   type="button"
                   class="secondary fav-action-btn"

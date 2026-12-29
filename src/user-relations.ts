@@ -162,7 +162,6 @@ export function setFavoriteUser(
     else next.delete(pubkey)
     activeFavorites = next
     emit()
-    void syncRelationsToFriendChat(viewer)
   }
   return favorite
 }
@@ -360,22 +359,6 @@ export function refreshRelations(): void {
   emit()
 }
 
-async function syncRelationsToFriendChat(viewer: string): Promise<void> {
-  try {
-    const [{ directFollowsFor }, { syncFriendChatAllowed }] = await Promise.all([
-      import('./publisher-directory.ts'),
-      import('./friend-chat.ts'),
-    ])
-    const allowed = new Set<string>([
-      ...directFollowsFor(viewer),
-      ...scanMutualFavorites(viewer),
-    ])
-    syncFriendChatAllowed(viewer, allowed)
-  } catch {
-    /* Friend chat optional. */
-  }
-}
-
 interface ListUpdateOptions {
   signer?: PresenceSigner
   relays?: readonly string[]
@@ -498,7 +481,6 @@ export async function togglePublicFollow(
     if (nextFollowing) {
       rememberContact(viewer, targetPubkey, options?.displayName)
     }
-    void syncRelationsToFriendChat(viewer)
     return signed
   } finally {
     const donePending = new Set(followPending)

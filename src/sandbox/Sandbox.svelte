@@ -46,7 +46,7 @@
     withHashParam,
     withoutHashSessionParams,
   } from '../haps-address'
-  import { friendChatStore, rememberSessionPlayers } from '../friend-chat'
+  import { addMutualGameFriend, friendChatStore, rememberSessionPlayers } from '../friend-chat'
   import {
     gamePersonal,
     setHudChat,
@@ -2435,7 +2435,10 @@
     void fetchPublisherContext([fromPubkey], AbortSignal.timeout(4500), { includeViewerLists: false }).catch(() => {})
     const name = publisherLabel(fromPubkey, $publisherDirectory.profiles.get(fromPubkey) ?? null)
     // A private favorite alone does not grant consent to a two-way friendship.
-    const crossed = sentFriendRequests.has(fromPubkey) || $userRelations.mutualFavorites.has(fromPubkey)
+    const crossed =
+      sentFriendRequests.has(fromPubkey) ||
+      $userRelations.mutualFavorites.has(fromPubkey) ||
+      $friendChatStore.friends.has(fromPubkey)
     const next = new Set(incomingFriendRequests)
     next.add(fromPubkey)
     incomingFriendRequests = next
@@ -2479,6 +2482,7 @@
     incomingFriendRequests = nextIn
     if (effectiveViewer) {
       markMutualFavorite(effectiveViewer, fromPubkey, name)
+      void addMutualGameFriend(effectiveViewer, fromPubkey, name)
     }
     alertsRef?.pushToast({
       kind: 'info',
@@ -2541,6 +2545,7 @@
         sentFriendRequests.delete(pubkey)
         sentFriendRequests = new Set(sentFriendRequests)
         markMutualFavorite(signer.pubkey, pubkey, name)
+        void addMutualGameFriend(signer.pubkey, pubkey, name)
         flash(`You and ${name} are now friends.`)
       } else {
         sentFriendRequests = new Set(sentFriendRequests).add(pubkey)
@@ -5490,7 +5495,7 @@
   {#each authenticatedPeers as p (p.peerId)}
     {@const reqState = friendRequestStateFor(
       p.pubkey,
-      $userRelations.mutualFavorites,
+      new Set([...$userRelations.mutualFavorites, ...$friendChatStore.friends]),
       sentFriendRequests,
       incomingFriendRequests,
     )}
@@ -7013,7 +7018,7 @@
       friendRequestState={profileCardPubkey
         ? friendRequestStateFor(
             profileCardPubkey,
-            $userRelations.mutualFavorites,
+            new Set([...$userRelations.mutualFavorites, ...$friendChatStore.friends]),
             sentFriendRequests,
             incomingFriendRequests,
           )

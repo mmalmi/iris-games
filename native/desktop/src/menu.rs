@@ -2949,14 +2949,14 @@ impl Layout {
         p.card([x, 114., w, 38.], PILL_BG, 12);
         let hint = match lib.settings_tab {
             Privacy => match prefs.requests {
-                iris_games::friends::Requests::Friends => {
-                    "Only people you follow can send messages."
+                iris_games::friends::Requests::Off => {
+                    "Incoming friend requests are off. Existing friends can still see you."
                 }
                 iris_games::friends::Requests::Recent => {
-                    "Recent players can request a chat for 7 days after a game."
+                    "Players from your last 7 days of games can send a friend request."
                 }
                 iris_games::friends::Requests::Everyone => {
-                    "Anyone can request a chat. Up to 10 silent requests, one per player."
+                    "Anyone can send a private friend request. Up to 20 pending, one per player per week."
                 }
             },
             Profiles => {

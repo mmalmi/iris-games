@@ -1,5 +1,3 @@
-import { HASHTREE_INDEX_ARCHIVE_AUTHOR, HASHTREE_INDEX_NAME, HASHTREE_INDEX_ROOT_KINDS } from '../src/nostr-bus'
-import { SESSION_KIND, SESSION_TAG } from '../src/sandbox/lobby'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { seedPublicGraphAuthors } from './fixtures/socialGraph'
 import { expect, test, type BrowserContext } from '@playwright/test'
@@ -180,15 +178,18 @@ test('extension sign-in, canceling pairing and key import stay scoped to the log
   expect(activity.unexpected).toEqual([])
 })
 
-test('the store can invite an Iris contact without publishing anything or putting a game link in Chat’s URL', async ({
+test('the store can invite a local friend via Iris Chat without publishing while invisible or putting a game link in Chat’s URL', async ({
   context,
   page,
   baseURL,
 }) => {
-  const { generateSecretKey, getPublicKey, finalizeEvent } = await import('nostr-tools/pure')
+  const { generateSecretKey, getPublicKey } = await import('nostr-tools/pure')
   const { npubEncode } = await import('nostr-tools/nip19')
+  const { FRIENDS_STORE_PREFIX } = await import('../src/friends-store')
+  const { SETTINGS_STORAGE_KEY } = await import('../src/playtime')
   const activity = await offlineOrigins(context, baseURL!)
   const owner = generateSecretKey(),
+    ownerPk = getPublicKey(owner),
     friendSk = generateSecretKey(),
     friend = getPublicKey(friendSk)
   const starCatch = await buildPublishedWasmGame({
@@ -198,62 +199,53 @@ test('the store can invite an Iris contact without publishing anything or puttin
     description: 'Catch stars with friends.',
   })
   await seedPublicGraphAuthors(page, [starCatch.author])
-  const list = finalizeEvent(
-    { kind: 3, created_at: Math.floor(Date.now() / 1000), tags: [['p', friend, '', 'River']], content: '' },
-    owner,
-  )
-  await page.addInitScript((key) => {
-    if (location.hostname === 'games.iris.to') {
-      Object.assign(window, {
-        nostr: {
-          getPublicKey: async () => key,
-          signEvent: async () => {
-            throw Error('No signatures needed.')
+  await page.addInitScript(
+    ({ key, storeKey, friendPk, settingsKey }) => {
+      if (location.hostname === 'games.iris.to') {
+        localStorage.setItem(settingsKey, JSON.stringify({ presenceStatus: 'invisible' }))
+        localStorage.setItem(
+          storeKey,
+          JSON.stringify({
+            v: 1,
+            friends: [{ pubkey: friendPk, addedAt: Date.now(), name: 'River', grantedEpoch: 1 }],
+            outgoing: [],
+            incoming: [],
+            dismissed: [],
+            arrivals: [],
+            seenWraps: [],
+          }),
+        )
+        Object.assign(window, {
+          nostr: {
+            getPublicKey: async () => key,
+            signEvent: async () => {
+              throw Error('No signatures needed.')
+            },
           },
-        },
-      })
-    }
-  }, list.pubkey)
-  const sent: string[] = []
+        })
+      }
+    },
+    {
+      key: ownerPk,
+      storeKey: FRIENDS_STORE_PREFIX + ownerPk,
+      friendPk: friend,
+      settingsKey: SETTINGS_STORAGE_KEY,
+    },
+  )
+  const publishedKinds: number[] = []
   await page.routeWebSocket('**/*', (ws) => {
     if (ws.url().includes('/fips')) return ws.close()
     ws.onMessage((raw) => {
       const [type, id, filter] = JSON.parse(String(raw))
-      if (type === 'REQ' && filter.kinds?.[0] === SESSION_KIND && filter['#t']?.[0] === SESSION_TAG) {
-        expect(filter.kinds).toEqual([SESSION_KIND])
-        expect(filter['#t']).toEqual([SESSION_TAG])
-        expect(filter.authors).toBeUndefined()
-        ws.send(JSON.stringify(['EOSE', id]))
-        return
-      }
-      if (type === 'REQ' && filter.kinds?.[0] === HASHTREE_INDEX_ROOT_KINDS[0]) {
-        expect(filter.kinds).toEqual(HASHTREE_INDEX_ROOT_KINDS)
-        expect(filter.authors).toEqual([HASHTREE_INDEX_ARCHIVE_AUTHOR])
-        expect(filter['#d']).toEqual([HASHTREE_INDEX_NAME])
-        ws.send(JSON.stringify(['EOSE', id]))
-        return
-      }
-      if (
-        type === 'REQ' &&
-        Array.isArray(filter?.kinds) &&
-        (filter.kinds.every((k: number) => k === 32267 || k === 37195 || k === 7) ||
-          (filter.kinds.every((k: number) => k === 0) && filter.authors?.every((a: string) => a === starCatch.author)) ||
-          (filter.kinds.every((k: number) => k === 3 || k === 10000) &&
-            !filter.authors?.includes(list.pubkey)))
-      ) {
-        if (filter.kinds.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
-        ws.send(JSON.stringify(['EOSE', id]))
-        return
-      }
-      if (type === 'EVENT' && id?.kind === 37195 && id?.pubkey !== list.pubkey) {
+      if (type === 'EVENT') {
+        if (!(id?.kind === 37195 && id?.pubkey !== ownerPk)) {
+          publishedKinds.push(id?.kind ?? -1)
+        }
         ws.send(JSON.stringify(['OK', id.id, true, '']))
         return
       }
-      if (type === 'CLOSE') return
-      sent.push(type)
       if (type === 'REQ') {
-        expect(filter.authors).toEqual([list.pubkey])
-        ws.send(JSON.stringify(['EVENT', id, list]))
+        if (filter?.kinds?.includes(32267)) ws.send(JSON.stringify(['EVENT', id, starCatch.listingEvent]))
         ws.send(JSON.stringify(['EOSE', id]))
       }
     })
@@ -278,10 +270,8 @@ test('the store can invite an Iris contact without publishing anything or puttin
   await button('Friends').click()
   await button('Sign in').click()
   await button('Sign in with extension').click()
-  await expect(button('Load friends')).toBeVisible()
-  expect(sent).toEqual([])
-  await button('Load friends').click()
   const filter = page.getByRole('searchbox', { name: 'Find a friend' })
+  await expect(filter).toBeVisible()
   await filter.fill('riv')
   await button('Invite River').click()
   const invite = catalog + starCatch.unpinnedPlayPath
@@ -292,8 +282,7 @@ test('the store can invite an Iris contact without publishing anything or puttin
   await chat.close()
   await page.bringToFront()
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(invite)
-  expect(sent).toContain('REQ')
-  expect(sent.every((t) => ['REQ', 'CLOSE'].includes(t))).toBe(true)
+  expect(publishedKinds).toEqual([])
   expect(activity.unexpected).toEqual([])
 })
 

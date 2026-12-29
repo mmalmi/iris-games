@@ -1,14 +1,21 @@
-use super::{Link, now};
+use super::{
+    Link, now,
+    protocol::{
+        DecryptedPresenceResult, FRIEND_WRAP_JITTER_SEC, FRIEND_WRAP_TTL_SEC, FriendPresenceGrant,
+        OpenedFriendWrap, PresenceChannel, build_encrypted_presence, decrypt_presence,
+        open_friend_wrap,
+    },
+};
 use crate::net::{
     self,
-    announce::{extract_follows, publish_event_to_relays, query_social_lists, single_tag},
+    announce::{publish_event_to_relays, query_friend_wraps, query_presence_channels},
 };
 use anyhow::{Context, Result};
 use fips_core::{
     FipsEndpoint, Identity, PeerIdentity,
     config::{TransportInstances, WebSocketConfig},
 };
-use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr::{Event, Keys, PublicKey};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use tokio::{
@@ -17,41 +24,47 @@ use tokio::{
 };
 
 const PORT: u16 = 39521;
-const KIND: u16 = 30315;
 const LIMIT: usize = 1280;
-const TTL: u64 = 180;
-const MAX_PEERS: usize = 384;
+const MAX_PEERS: usize = 128;
+
+#[derive(Clone)]
+pub(super) struct TransportConfig {
+    pub online: bool,
+    pub channel: PresenceChannel,
+    pub grants: Vec<FriendPresenceGrant>,
+}
 
 pub(super) enum Send {
     Text(String, String, String),
     Ack(String, String),
+    ClearChannel(PresenceChannel),
+    PublishWrap(Event),
 }
+
 pub(super) enum Update {
     Online(bool),
-    Contacts(HashSet<String>, HashSet<String>),
+    Presence(Vec<DecryptedPresenceResult>),
+    Wrap(OpenedFriendWrap),
     Message(String, String, String),
     Delivery(String, String, bool),
 }
 
 pub(super) fn clean(raw: &str) -> String {
-    raw.trim().chars().filter(|c| !c.is_control() && !matches!(c,'\u{061c}'|'\u{200e}'|'\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(500).collect()
-}
-
-fn presence(keys: &Keys, peer: Option<&str>, at: u64) -> Result<Event> {
-    let expiry = at + if peer.is_some() { TTL } else { 60 };
-    let mut tags = vec![
-        Tag::parse(["d", "iris-games"])?,
-        Tag::parse(["expiration", &expiry.to_string()])?,
-    ];
-    if let Some(key) = peer {
-        tags.push(Tag::parse(["fips", key])?);
-    }
-    Ok(
-        EventBuilder::new(Kind::from(KIND), if peer.is_some() { "Online" } else { "" })
-            .tags(tags)
-            .custom_created_at(Timestamp::from(at))
-            .sign_with_keys(keys)?,
-    )
+    raw.trim()
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(500)
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -60,44 +73,11 @@ struct Route {
     expires: u64,
     created: u64,
 }
-fn verified(event: &Event, source: Option<PeerIdentity>, at: u64) -> Option<Route> {
-    let created = event.created_at.as_secs();
-    if event.kind != Kind::from(KIND)
-        || event.tags.len() > 16
-        || event.content.trim().is_empty()
-        || event.content.chars().count() > 160
-        || single_tag(event, "d") != Some("iris-games")
-        || created > at + 120
-        || at.saturating_sub(created) > TTL * 3
-    {
-        return None;
-    }
-    let expires = single_tag(event, "expiration")?
-        .parse::<u64>()
-        .ok()?
-        .min(created + TTL * 3);
-    if expires <= at {
-        return None;
-    }
-    let key = single_tag(event, "fips")?;
-    if key.len() != 66 || !key.starts_with("02") && !key.starts_with("03") {
-        return None;
-    }
-    let peer = PeerIdentity::from_pubkey_full(key.parse().ok()?);
-    if source.is_some_and(|p| p.pubkey_bytes() != peer.pubkey_bytes()) || event.verify().is_err() {
-        return None;
-    }
-    Some(Route {
-        peer,
-        expires,
-        created,
-    })
-}
 
-pub(super) fn start(keys: Keys) -> Result<Link> {
-    let (send, out) = mpsc::channel(32);
+pub(super) fn start(keys: Keys, initial: TransportConfig) -> Result<Link> {
+    let (send, out) = mpsc::channel(64);
     let (updates, events) = mpsc::channel(64);
-    let (targets, watch) = watch::channel(Vec::new());
+    let (config_tx, config_rx) = watch::channel(initial);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -105,12 +85,12 @@ pub(super) fn start(keys: Keys) -> Result<Link> {
         .name("iris-friends".into())
         .stack_size(4 * 1024 * 1024)
         .spawn(move || {
-            let _ = rt.block_on(run(keys, out, updates, watch));
+            let _ = rt.block_on(run(keys, out, updates, config_rx));
         })?;
     Ok(Link {
         send,
         events,
-        targets,
+        config: config_tx,
     })
 }
 
@@ -122,100 +102,151 @@ async fn send(endpoint: &FipsEndpoint, peer: PeerIdentity, value: Value) {
     }
 }
 
-async fn contacts(
-    owner: PublicKey,
-    mut extra: watch::Receiver<Vec<String>>,
-    tx: mpsc::Sender<(HashSet<String>, Vec<Event>)>,
+async fn poll_directory(
+    keys: Keys,
+    mut config_rx: watch::Receiver<TransportConfig>,
+    tx: mpsc::Sender<(Vec<DecryptedPresenceResult>, Vec<OpenedFriendWrap>)>,
 ) {
-    let mut follows = HashSet::new();
-    let mut tick = interval(Duration::from_secs(60));
+    let mut tick = interval(Duration::from_secs(30));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut seen_wraps = HashSet::<String>::new();
+    let mut last_channel_set = String::new();
     loop {
-        tokio::select! {
-            _=tick.tick()=>{
-                if let Some(e)=query_social_lists(&[owner],&[3]).await.first(){
-                    follows=extract_follows(e).into_iter().collect();
-                }
-            },
-            result=extra.changed()=>if result.is_err(){break;},
-        }
-        let mut keys: Vec<_> = extra.borrow_and_update().clone();
-        keys.extend(follows.iter().cloned());
-        let mut seen = HashSet::new();
-        let authors = keys
-            .iter()
-            .filter_map(|s| PublicKey::from_hex(s).ok())
-            .filter(|&key| key != owner && seen.insert(key))
+        let cfg = config_rx.borrow().clone();
+        let grants: HashMap<String, FriendPresenceGrant> = cfg
+            .grants
+            .into_iter()
+            .filter(FriendPresenceGrant::is_valid)
             .take(MAX_PEERS)
-            .collect::<Vec<_>>();
-        let mut events = vec![];
-        for batch in authors.chunks(96) {
-            events.extend(query_social_lists(batch, &[KIND]).await);
+            .map(|g| (g.channel_pk.clone(), g))
+            .collect();
+        let mut channel_pks: Vec<PublicKey> = grants
+            .keys()
+            .filter_map(|hex| PublicKey::from_hex(hex).ok())
+            .collect();
+        channel_pks.sort();
+        let mut presence_results = Vec::new();
+        let at = now();
+        for batch in channel_pks.chunks(64) {
+            for ev in query_presence_channels(batch).await {
+                if let Some(grant) = grants.get(&ev.pubkey.to_hex())
+                    && let Some(decoded) = decrypt_presence(grant, &ev, at)
+                {
+                    presence_results.push(decoded);
+                }
+            }
         }
-        if tx.send((follows.clone(), events)).await.is_err() {
+        let since = at.saturating_sub(FRIEND_WRAP_TTL_SEC + FRIEND_WRAP_JITTER_SEC);
+        let wraps = query_friend_wraps(keys.public_key(), since).await;
+        let mut opened = Vec::new();
+        for wrap in wraps {
+            let id = wrap.id.to_hex();
+            if !seen_wraps.insert(id) {
+                continue;
+            }
+            if seen_wraps.len() > 512 {
+                seen_wraps.clear();
+            }
+            if let Some(item) = open_friend_wrap(&keys, &wrap, at) {
+                opened.push(item);
+            }
+        }
+        if tx.send((presence_results, opened)).await.is_err() {
             break;
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
-}
-
-// Keep short-lived proofs from unsolicited peers separate from the directory.
-// A forged association must never evict a friend's published route.
-#[derive(Default)]
-struct Routes {
-    directory: HashMap<String, Route>,
-    proofs: HashMap<String, Route>,
-}
-
-impl Routes {
-    fn lookup(&self, key: &str, at: u64) -> Option<PeerIdentity> {
-        [self.directory.get(key), self.proofs.get(key)]
-            .into_iter()
-            .flatten()
-            .filter(|r| r.expires > at)
-            .max_by_key(|r| r.created)
-            .map(|r| r.peer)
-    }
-
-    fn refresh(&mut self, events: Vec<Event>, at: u64) -> HashSet<String> {
-        self.directory.retain(|_, r| r.expires > at);
-        self.proofs.retain(|_, r| r.expires > at);
-        for event in events {
-            let key = event.pubkey.to_hex();
-            if let Some(route) = verified(&event, None, at) {
-                if self
-                    .directory
-                    .get(&key)
-                    .is_some_and(|r| r.created > route.created)
-                {
-                    continue;
-                }
-                if self.directory.len() < MAX_PEERS || self.directory.contains_key(&key) {
-                    self.directory.insert(key, route);
-                }
-            } else if event.content.is_empty() && single_tag(&event, "d") == Some("iris-games") {
-                for set in [&mut self.directory, &mut self.proofs] {
-                    if set
-                        .get(&key)
-                        .is_some_and(|r| r.created <= event.created_at.as_secs())
-                    {
-                        set.remove(&key);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => break,
+                changed = config_rx.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let mut pks: Vec<String> = config_rx
+                        .borrow()
+                        .grants
+                        .iter()
+                        .map(|g| format!("{}:{}", g.channel_pk, g.epoch))
+                        .collect();
+                    pks.sort();
+                    let next_key = pks.join(",");
+                    if next_key != last_channel_set {
+                        last_channel_set = next_key;
+                        break;
                     }
                 }
             }
         }
-        self.directory
-            .keys()
-            .chain(self.proofs.keys())
-            .cloned()
-            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Routes {
+    grants: HashMap<String, FriendPresenceGrant>,
+    directory: HashMap<String, Route>,
+}
+
+impl Routes {
+    fn set_grants(&mut self, grants: &[FriendPresenceGrant]) {
+        self.grants = grants
+            .iter()
+            .filter(|g| g.is_valid())
+            .map(|g| (g.channel_pk.clone(), g.clone()))
+            .collect();
+        let allowed: HashSet<&str> = grants.iter().map(|g| g.pubkey.as_str()).collect();
+        self.directory.retain(|pk, _| allowed.contains(pk.as_str()));
     }
 
-    fn verified_friend_peers(&self, follows: &HashSet<String>, at: u64) -> HashSet<[u8; 32]> {
-        follows
-            .iter()
-            .filter_map(|key| self.lookup(key, at))
-            .map(|peer| peer.pubkey_bytes())
+    fn lookup(&self, key: &str, at: u64) -> Option<PeerIdentity> {
+        self.directory
+            .get(key)
+            .filter(|r| r.expires > at)
+            .map(|r| r.peer)
+    }
+
+    fn apply_presence(&mut self, results: &[DecryptedPresenceResult], at: u64) {
+        self.directory.retain(|_, r| r.expires > at);
+        for item in results {
+            match item {
+                DecryptedPresenceResult::Presence(p) => {
+                    let Some(fips) = p.fips_peer.as_deref() else {
+                        continue;
+                    };
+                    let Ok(pk) = fips.parse() else {
+                        continue;
+                    };
+                    let peer = PeerIdentity::from_pubkey_full(pk);
+                    let route = Route {
+                        peer,
+                        expires: p.expires_at,
+                        created: p.updated_at,
+                    };
+                    if self
+                        .directory
+                        .get(&p.pubkey)
+                        .is_some_and(|r| r.created > route.created)
+                    {
+                        continue;
+                    }
+                    self.directory.insert(p.pubkey.clone(), route);
+                }
+                DecryptedPresenceResult::Clear { pubkey, updated_at } => {
+                    if self
+                        .directory
+                        .get(pubkey)
+                        .is_some_and(|r| r.created <= *updated_at)
+                    {
+                        self.directory.remove(pubkey);
+                    }
+                }
+            }
+        }
+    }
+
+    fn verified_friend_peers(&self, at: u64) -> HashSet<[u8; 32]> {
+        self.directory
+            .values()
+            .filter(|r| r.expires > at)
+            .map(|r| r.peer.pubkey_bytes())
             .collect()
     }
 
@@ -228,30 +259,35 @@ impl Routes {
     ) -> Option<String> {
         if let Some(value) = packet.get("proof") {
             let event: Event = serde_json::from_value(value.clone()).ok()?;
-            let route = verified(&event, Some(source), at)?;
-            if event.pubkey == owner {
+            let grant = self.grants.get(&event.pubkey.to_hex())?;
+            let DecryptedPresenceResult::Presence(p) = decrypt_presence(grant, &event, at)? else {
+                return None;
+            };
+            if p.pubkey == owner.to_hex() {
                 return None;
             }
-            let key = event.pubkey.to_hex();
-            self.proofs.retain(|_, r| r.expires > at);
-            if self
-                .proofs
-                .get(&key)
-                .is_none_or(|r| r.created <= route.created)
-                && (self.proofs.len() < 64 || self.proofs.contains_key(&key))
-            {
-                self.proofs.insert(key.clone(), route);
+            let fips = p.fips_peer.as_deref()?;
+            let peer = PeerIdentity::from_pubkey_full(fips.parse().ok()?);
+            if !same(peer, source) {
+                return None;
             }
-            return self
-                .lookup(&key, at)
-                .filter(|p| same(*p, source))
-                .map(|_| key);
+            let route = Route {
+                peer,
+                expires: p.expires_at,
+                created: p.updated_at,
+            };
+            if self
+                .directory
+                .get(&p.pubkey)
+                .is_none_or(|r| r.created <= route.created)
+            {
+                self.directory.insert(p.pubkey.clone(), route);
+            }
+            return Some(p.pubkey);
         }
-        // Never guess who a sender is when two accounts claim the same address.
         let mut matches = self
             .directory
             .iter()
-            .chain(&self.proofs)
             .filter(|(_, r)| r.expires > at && same(r.peer, source))
             .map(|(key, _)| key);
         let key = matches.next()?;
@@ -285,17 +321,19 @@ impl Pending {
         self.sent + Duration::from_millis([1200, 3000, 6500][self.attempt])
     }
 
-    async fn transmit(&self, endpoint: &FipsEndpoint, proof: &Event) {
+    async fn transmit(&self, endpoint: &FipsEndpoint, proof: Option<&Event>) {
         let mut packet = message(&self.id, &self.text);
-        packet["proof"] = json!(proof);
-        if packet.to_string().len() > LIMIT {
-            send(
-                endpoint,
-                self.peer,
-                json!({"v":1,"type":"hello","proof":proof}),
-            )
-            .await;
-            packet = message(&self.id, &self.text);
+        if let Some(proof) = proof {
+            packet["proof"] = json!(proof);
+            if packet.to_string().len() > LIMIT {
+                send(
+                    endpoint,
+                    self.peer,
+                    json!({"v":1,"type":"hello","proof":proof}),
+                )
+                .await;
+                packet = message(&self.id, &self.text);
+            }
         }
         send(endpoint, self.peer, packet).await;
     }
@@ -329,122 +367,199 @@ async fn run(
     keys: Keys,
     mut out: mpsc::Receiver<Send>,
     updates: mpsc::Sender<Update>,
-    extra: watch::Receiver<Vec<String>>,
+    mut config_rx: watch::Receiver<TransportConfig>,
 ) -> Result<()> {
     let identity = Identity::generate();
     let local = identity.pubkey_full().to_string();
     let mut config = net::base_config();
-    // Routed messages never require granting arbitrary senders a direct IP path.
     config.transports.websocket = TransportInstances::Single(WebSocketConfig {
         seed_urls: net::SEEDS.iter().map(|s| s.to_string()).collect(),
         ..Default::default()
     });
     let endpoint = net::bind(identity, config).await?;
     let rx = endpoint.register_service_receiver(PORT).await?;
-    let (tx, mut directory) = mpsc::channel(2);
-    let directory_task = tokio::spawn(contacts(keys.public_key(), extra, tx));
-    let mut proof = presence(&keys, Some(&local), now())?;
+    let (tx, mut directory) = mpsc::channel(4);
+    let directory_task = tokio::spawn(poll_directory(keys.clone(), config_rx.clone(), tx));
+
+    let mut cfg = config_rx.borrow().clone();
+    let mut routes = Routes::default();
+    routes.set_grants(&cfg.grants);
+
+    let mut proof: Option<Event> = None;
+    let mut published_channel: Option<PresenceChannel> = None;
+    let mut last_created_at: u64 = 0;
     let mut ticker = interval(Duration::from_secs(90));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut publishing: Option<tokio::task::JoinHandle<()>> = None;
-    let mut routes = Routes::default();
-    let mut known_follows = HashSet::new();
     let mut pending = Vec::<Pending>::new();
     let mut batch = Vec::new();
     let mut quota = (now(), 0);
+
     loop {
         let next = pending.iter().map(Pending::deadline).min();
         tokio::select! {
             biased;
-            _=updates.closed()=>break,
-            _=ticker.tick()=>{
-                proof=presence(&keys,Some(&local),now())?;
-                let event=proof.clone();
-                let updates=updates.clone();
-                publishing=Some(tokio::spawn(async move{
-                    let published=publish_event_to_relays(&event).await;
-                    let _=updates.send(Update::Online(published)).await;
-                }));
-            },
-            Some((follows, events)) = directory.recv() => {
+            _ = updates.closed() => break,
+            changed = config_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let next_cfg = config_rx.borrow_and_update().clone();
+                let was_online = cfg.online;
+                let prev_ch = cfg.channel.clone();
+                cfg = next_cfg;
+                routes.set_grants(&cfg.grants);
+                if (!cfg.online && was_online) || (was_online && prev_ch.channel_pk != cfg.channel.channel_pk) {
+                    if let Some(old_ch) = published_channel.take() {
+                        let ts = now().max(last_created_at + 1);
+                        last_created_at = ts;
+                        if let Ok(clear) = build_encrypted_presence(&old_ch, true, None, None, ts) {
+                            tokio::spawn(async move {
+                                let _ = publish_event_to_relays(&clear).await;
+                            });
+                        }
+                    }
+                    proof = None;
+                    if !cfg.online {
+                        let _ = updates.try_send(Update::Online(false));
+                    }
+                }
+                if cfg.online {
+                    let ts = now().max(last_created_at + 1);
+                    last_created_at = ts;
+                    if let Ok(event) = build_encrypted_presence(&cfg.channel, false, Some(&local), None, ts) {
+                        proof = Some(event.clone());
+                        published_channel = Some(cfg.channel.clone());
+                        let updates = updates.clone();
+                        publishing = Some(tokio::spawn(async move {
+                            let ok = publish_event_to_relays(&event).await;
+                            let _ = updates.send(Update::Online(ok)).await;
+                        }));
+                    }
+                }
+            }
+            _ = ticker.tick(), if cfg.online => {
+                let ts = now().max(last_created_at + 1);
+                last_created_at = ts;
+                if let Ok(event) = build_encrypted_presence(&cfg.channel, false, Some(&local), None, ts) {
+                    proof = Some(event.clone());
+                    published_channel = Some(cfg.channel.clone());
+                    let updates = updates.clone();
+                    publishing = Some(tokio::spawn(async move {
+                        let ok = publish_event_to_relays(&event).await;
+                        let _ = updates.send(Update::Online(ok)).await;
+                    }));
+                }
+            }
+            Some((presence_results, wraps)) = directory.recv() => {
                 let at = now();
-                let online = routes.refresh(events, at);
-                known_follows = follows.clone();
-                crate::store::bandwidth::set_verified_friend_peers(
-                    routes.verified_friend_peers(&known_follows, at),
-                );
-                let _ = updates.try_send(Update::Contacts(follows, online));
-            },
+                routes.apply_presence(&presence_results, at);
+                crate::store::bandwidth::set_verified_friend_peers(routes.verified_friend_peers(at));
+                if !presence_results.is_empty() {
+                    let _ = updates.try_send(Update::Presence(presence_results));
+                }
+                for w in wraps {
+                    let _ = updates.try_send(Update::Wrap(w));
+                }
+            }
             _ = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
-                let Some(i) = pending.iter().position(|p|p.deadline()<=Instant::now()) else {continue;};
+                let Some(i) = pending.iter().position(|p| p.deadline() <= Instant::now()) else {
+                    continue;
+                };
                 let item = &mut pending[i];
-                if item.attempt < 2 && routes.lookup(&item.key,now()).is_some_and(|p|same(p,item.peer)) {
+                if item.attempt < 2 && routes.lookup(&item.key, now()).is_some_and(|p| same(p, item.peer)) {
                     item.attempt += 1;
-                    item.transmit(&endpoint,&proof).await;
+                    item.transmit(&endpoint, proof.as_ref()).await;
                 } else {
                     let item = pending.swap_remove(i);
-                    let _ = updates.try_send(Update::Delivery(item.key,item.id,false));
+                    let _ = updates.try_send(Update::Delivery(item.key, item.id, false));
                 }
-            },
+            }
             command = out.recv() => {
                 match command {
                     None => break,
-                    Some(Send::Ack(key,id)) => {
-                        if let Some(peer)=routes.lookup(&key,now()){
-                            send(&endpoint,peer,json!({"v":1,"type":"ack","id":id})).await;
+                    Some(Send::ClearChannel(ch)) => {
+                        let ts = now().max(last_created_at + 1);
+                        last_created_at = ts;
+                        if let Ok(clear) = build_encrypted_presence(&ch, true, None, None, ts) {
+                            tokio::spawn(async move {
+                                let _ = publish_event_to_relays(&clear).await;
+                            });
                         }
                     }
-                    Some(Send::Text(key,id,text)) => {
-                        let Some(peer) = routes.lookup(&key,now()).filter(|_|pending.len()<32) else {
-                            let _ = updates.try_send(Update::Delivery(key,id,false));
+                    Some(Send::PublishWrap(wrap)) => {
+                        tokio::spawn(async move {
+                            let _ = publish_event_to_relays(&wrap).await;
+                        });
+                    }
+                    Some(Send::Ack(key, id)) => {
+                        if let Some(peer) = routes.lookup(&key, now()) {
+                            send(&endpoint, peer, json!({"v":1,"type":"ack","id":id})).await;
+                        }
+                    }
+                    Some(Send::Text(key, id, text)) => {
+                        if !cfg.online {
+                            let _ = updates.try_send(Update::Delivery(key, id, false));
+                            continue;
+                        }
+                        let Some(peer) = routes.lookup(&key, now()).filter(|_| pending.len() < 32) else {
+                            let _ = updates.try_send(Update::Delivery(key, id, false));
                             continue;
                         };
                         endpoint.register_peer_identity(peer).await.ok();
-                        let item=Pending{key,id,peer,text,attempt:0,sent:Instant::now()};
-                        item.transmit(&endpoint,&proof).await;
+                        let item = Pending { key, id, peer, text, attempt: 0, sent: Instant::now() };
+                        item.transmit(&endpoint, proof.as_ref()).await;
                         pending.push(item);
                     }
                 }
-            },
-            result=rx.recv_batch_into(&mut batch,16)=>{
+            }
+            result = rx.recv_batch_into(&mut batch, 16) => {
                 result.context("Direct messages stopped")?;
-                let at=now();
-                if quota.0!=at{quota=(at,0);}
-                for frame in batch.drain(..){
-                    if frame.destination_port!=PORT || frame.source_port!=PORT || frame.data.len()>LIMIT || quota.1>=48 {continue;}
-                    quota.1+=1;
-                    let peer=frame.source_peer;
-                    let Ok(packet)=serde_json::from_slice::<Value>(&frame.data) else {continue;};
-                    if packet["v"]!=1 {continue;}
+                if !cfg.online {
+                    batch.clear();
+                    continue;
+                }
+                let at = now();
+                if quota.0 != at { quota = (at, 0); }
+                for frame in batch.drain(..) {
+                    if frame.destination_port != PORT || frame.source_port != PORT || frame.data.len() > LIMIT || quota.1 >= 48 {
+                        continue;
+                    }
+                    quota.1 += 1;
+                    let peer = frame.source_peer;
+                    let Ok(packet) = serde_json::from_slice::<Value>(&frame.data) else { continue; };
+                    if packet["v"] != 1 { continue; }
                     match packet["type"].as_str() {
                         Some("hello") if packet.get("proof").is_some() => {
-                            if routes.sender(&packet,peer,keys.public_key(),at).is_some() {
+                            if routes.sender(&packet, peer, keys.public_key(), at).is_some() {
                                 crate::store::bandwidth::set_verified_friend_peers(
-                                    routes.verified_friend_peers(&known_follows, at),
+                                    routes.verified_friend_peers(at),
                                 );
                             }
                         }
                         Some("msg") => {
-                            let Some(id) = message_id(&packet) else {continue;};
-                            let Some(text) = incoming_text(&packet) else {continue;};
-                            if let Some(key)=routes.sender(&packet,peer,keys.public_key(),at) {
+                            let Some(id) = message_id(&packet) else { continue; };
+                            let Some(text) = incoming_text(&packet) else { continue; };
+                            if let Some(key) = routes.sender(&packet, peer, keys.public_key(), at) {
                                 crate::store::bandwidth::set_verified_friend_peers(
-                                    routes.verified_friend_peers(&known_follows, at),
+                                    routes.verified_friend_peers(at),
                                 );
-                                let _ = updates.try_send(Update::Message(key,id.into(),text));
+                                let _ = updates.try_send(Update::Message(key, id.into(), text));
                             } else if packet.get("proof").is_none() {
-                                send(&endpoint,peer,json!({"v":1,"type":"need_proof","id":id})).await;
+                                send(&endpoint, peer, json!({"v":1,"type":"need_proof","id":id})).await;
                             }
                         }
-                        Some(kind @ ("ack"|"need_proof")) => {
-                            let Some(id) = message_id(&packet) else {continue;};
-                            let Some(i)=pending.iter().position(|p|p.id==id && same(p.peer,peer)) else {continue;};
-                            if kind=="ack" {
-                                let item=pending.swap_remove(i);
-                                let _ = updates.try_send(Update::Delivery(item.key,item.id,true));
-                            } else if pending[i].attempt==0 {
-                                pending[i].attempt=1;
-                                pending[i].transmit(&endpoint,&proof).await;
+                        Some(kind @ ("ack" | "need_proof")) => {
+                            let Some(id) = message_id(&packet) else { continue; };
+                            let Some(i) = pending.iter().position(|p| p.id == id && same(p.peer, peer)) else {
+                                continue;
+                            };
+                            if kind == "ack" {
+                                let item = pending.swap_remove(i);
+                                let _ = updates.try_send(Update::Delivery(item.key, item.id, true));
+                            } else if pending[i].attempt == 0 {
+                                pending[i].attempt = 1;
+                                pending[i].transmit(&endpoint, proof.as_ref()).await;
                             }
                         }
                         _ => {}
@@ -459,8 +574,11 @@ async fn run(
         task.abort();
     }
     let _ = endpoint.shutdown().await;
-    if let Ok(clear) = presence(&keys, None, now().max(proof.created_at.as_secs() + 1)) {
-        publish_event_to_relays(&clear).await;
+    if let Some(ch) = published_channel {
+        let ts = now().max(last_created_at + 1);
+        if let Ok(clear) = build_encrypted_presence(&ch, true, None, None, ts) {
+            publish_event_to_relays(&clear).await;
+        }
     }
     Ok(())
 }
@@ -468,25 +586,9 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn compatible_presence_is_signed_short_lived_and_bound_to_the_actual_transport() -> Result<()> {
-        let keys = Keys::generate();
-        let addr = Identity::generate().pubkey_full();
-        let other = PeerIdentity::from_pubkey_full(Identity::generate().pubkey_full());
-        let peer = PeerIdentity::from_pubkey_full(addr);
-        let at = now();
-        let mut event = presence(&keys, Some(&addr.to_string()), at)?;
-        assert_eq!(event.kind.as_u16(), 30315);
-        assert!(verified(&event, Some(peer), at).is_some());
-        assert!(verified(&event, Some(other), at).is_none());
-        assert!(verified(&event, Some(peer), at + TTL).is_none());
-        assert!(verified(&presence(&keys, None, at)?, Some(peer), at).is_none());
-        event.content = "forged".into();
-        assert!(verified(&event, Some(peer), at).is_none());
-        Ok(())
-    }
+
     #[tokio::test]
-    async fn encrypted_local_dm_reaches_the_signed_peer_and_returns_an_ack() -> Result<()> {
+    async fn encrypted_local_dm_reaches_the_authenticated_friend_and_returns_an_ack() -> Result<()> {
         use fips_core::{Config, UdpConfig, config::PeerConfig};
         use tokio::time::{sleep, timeout};
         fn local(address: &str) -> Config {
@@ -513,7 +615,14 @@ mod tests {
         let sender = Identity::generate();
         let alice = Keys::generate();
         let bob = Keys::generate();
-        let proof = presence(&alice, Some(&sender.pubkey_full().to_string()), now())?;
+        let alice_channel = PresenceChannel::generate(0, now());
+        let proof = build_encrypted_presence(
+            &alice_channel,
+            false,
+            Some(&sender.pubkey_full().to_string()),
+            None,
+            now(),
+        )?;
         let source = net::bind(sender, cfg).await?;
         let replies = source.register_service_receiver(PORT).await?;
         let item = Pending {
@@ -525,13 +634,19 @@ mod tests {
             sent: Instant::now(),
         };
         let mut routes = Routes::default();
+        routes.set_grants(&[FriendPresenceGrant {
+            pubkey: alice.public_key().to_hex(),
+            channel_pk: alice_channel.channel_pk.clone(),
+            read_sk: alice_channel.read_sk.clone(),
+            epoch: alice_channel.epoch,
+        }]);
         let mut batch = Vec::new();
         timeout(Duration::from_secs(15), async {
             loop {
-                item.transmit(&source, &proof).await;
+                item.transmit(&source, Some(&proof)).await;
                 tokio::select! {
-                    _=sleep(Duration::from_millis(300))=>continue,
-                    result=rx.recv_batch_into(&mut batch,1)=>{result.unwrap();}
+                    _ = sleep(Duration::from_millis(300)) => continue,
+                    result = rx.recv_batch_into(&mut batch, 1) => { result.unwrap(); }
                 }
                 let frame = batch.pop().unwrap();
                 assert_eq!((frame.source_port, frame.destination_port), (PORT, PORT));

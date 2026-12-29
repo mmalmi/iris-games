@@ -1961,12 +1961,12 @@ test('Shift+Tab overlay shows multiplayer profiles and completes private mutual-
     await card.getByTestId('profile-add-friend').waitFor({ state: 'visible' })
     const addFriendBefore = (await card.getByTestId('profile-add-friend').boundingBox())!
     const followBefore = (await card.getByTestId('profile-follow').boundingBox())!
-    const messageBefore = (await card.getByTestId('profile-message').boundingBox())!
+    const messageBefore = (await card.getByTestId('profile-iris-chat').boundingBox())!
     await card.getByTestId('profile-add-friend').click()
     await expect(card.getByTestId('profile-friend-sent')).toBeVisible()
     const sentAfter = (await card.getByTestId('profile-friend-sent').boundingBox())!
     const followAfter = (await card.getByTestId('profile-follow').boundingBox())!
-    const messageAfter = (await card.getByTestId('profile-message').boundingBox())!
+    const messageAfter = (await card.getByTestId('profile-iris-chat').boundingBox())!
     expect(Math.abs(sentAfter.width - addFriendBefore.width)).toBeLessThanOrEqual(0.5)
     expect(Math.abs(sentAfter.height - addFriendBefore.height)).toBeLessThanOrEqual(0.5)
     expect(Math.abs(sentAfter.x - addFriendBefore.x)).toBeLessThanOrEqual(0.5)

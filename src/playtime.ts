@@ -7,10 +7,16 @@ export const IDLE_TIMEOUT_MS = 60_000
 export const FLUSH_INTERVAL_MS = 15_000
 export const SESSION_GAP_SECONDS = 300
 
-export type MessagePolicy = 'friends' | 'recent' | 'everyone'
+export type PresenceStatus = 'online' | 'invisible'
 
-function messagePolicy(value: unknown, fallback: MessagePolicy): MessagePolicy {
-  return value === 'friends' || value === 'recent' || value === 'everyone' ? value : fallback
+function presenceStatus(value: unknown, fallback: PresenceStatus): PresenceStatus {
+  return value === 'online' || value === 'invisible' ? value : fallback
+}
+
+export type FriendRequestPolicy = 'everyone' | 'recent' | 'off'
+
+function friendRequestPolicy(value: unknown, fallback: FriendRequestPolicy): FriendRequestPolicy {
+  return value === 'everyone' || value === 'recent' || value === 'off' ? value : fallback
 }
 
 export type MicMode = 'ptt' | 'open'
@@ -41,11 +47,12 @@ export interface GamesSettings {
   playtimeTracking: boolean
   /** Use the on-device linear taste model to personalize the For you sort. */
   personalizeForYou: boolean
-  /** Opt-in: share online presence when signed in on Iris Games. */
-  showPresence: boolean
-  /** Opt-in: include which game you are currently playing in your presence status. */
+  /** Friends-only online indicator status: online (default) or invisible. */
+  presenceStatus: PresenceStatus
+  /** Include which game you are currently playing for accepted friends while online. */
   showPlaying: boolean
-  messagePolicy: MessagePolicy
+  /** Who can send encrypted friend requests: everyone (default), recent players, or off. */
+  friendRequestPolicy: FriendRequestPolicy
   /** On by default: browser notifications for incoming messages when not in foreground. */
   desktopNotifications: boolean
   /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (slower during games). */
@@ -75,9 +82,9 @@ export interface GamesSettings {
 export const DEFAULT_GAMES_SETTINGS: Readonly<GamesSettings> = Object.freeze({
   playtimeTracking: true,
   personalizeForYou: true,
-  showPresence: false,
-  showPlaying: false,
-  messagePolicy: 'recent',
+  presenceStatus: 'online',
+  showPlaying: true,
+  friendRequestPolicy: 'everyone',
   desktopNotifications: true,
   p2pSharing: true,
   voiceListen: true,
@@ -214,15 +221,15 @@ export function readGamesSettings(storage = defaultStorage()): GamesSettings {
         typeof parsed?.personalizeForYou === 'boolean'
           ? parsed.personalizeForYou
           : DEFAULT_GAMES_SETTINGS.personalizeForYou,
-      showPresence:
-        typeof parsed?.showPresence === 'boolean'
-          ? parsed.showPresence
-          : DEFAULT_GAMES_SETTINGS.showPresence,
+      presenceStatus: presenceStatus(parsed?.presenceStatus, DEFAULT_GAMES_SETTINGS.presenceStatus),
       showPlaying:
         typeof parsed?.showPlaying === 'boolean'
           ? parsed.showPlaying
           : DEFAULT_GAMES_SETTINGS.showPlaying,
-      messagePolicy: messagePolicy(parsed?.messagePolicy, DEFAULT_GAMES_SETTINGS.messagePolicy),
+      friendRequestPolicy: friendRequestPolicy(
+        parsed?.friendRequestPolicy,
+        DEFAULT_GAMES_SETTINGS.friendRequestPolicy,
+      ),
       desktopNotifications:
         typeof parsed?.desktopNotifications === 'boolean'
           ? parsed.desktopNotifications
@@ -279,11 +286,10 @@ export function writeGamesSettings(
       typeof patch.playtimeTracking === 'boolean' ? patch.playtimeTracking : prev.playtimeTracking,
     personalizeForYou:
       typeof patch.personalizeForYou === 'boolean' ? patch.personalizeForYou : prev.personalizeForYou,
-    showPresence:
-      typeof patch.showPresence === 'boolean' ? patch.showPresence : prev.showPresence,
+    presenceStatus: presenceStatus(patch.presenceStatus, prev.presenceStatus),
     showPlaying:
       typeof patch.showPlaying === 'boolean' ? patch.showPlaying : prev.showPlaying,
-    messagePolicy: messagePolicy(patch.messagePolicy, prev.messagePolicy),
+    friendRequestPolicy: friendRequestPolicy(patch.friendRequestPolicy, prev.friendRequestPolicy),
     desktopNotifications:
       typeof patch.desktopNotifications === 'boolean'
         ? patch.desktopNotifications
@@ -332,13 +338,13 @@ export function isPersonalizationEnabled(storage = defaultStorage()): boolean {
   return readGamesSettings(storage).personalizeForYou
 }
 
-export function isPresenceEnabled(storage = defaultStorage()): boolean {
-  return readGamesSettings(storage).showPresence
+export function isPresenceOnline(storage = defaultStorage()): boolean {
+  return readGamesSettings(storage).presenceStatus === 'online'
 }
 
 export function isShowPlayingEnabled(storage = defaultStorage()): boolean {
   const settings = readGamesSettings(storage)
-  return settings.showPresence && settings.showPlaying
+  return settings.presenceStatus === 'online' && settings.showPlaying
 }
 
 export function isDesktopNotificationsEnabled(storage = defaultStorage()): boolean {
@@ -901,8 +907,8 @@ export function startPlaySession(
   let flushTimer: ReturnType<typeof setTimeout> | undefined
   let presenceStop: (() => void) | undefined
 
-  // Opt-in online / currently-playing presence + live FIPS friend messaging (strictly off by default; lazy loaded only if opted in).
-  if (isPresenceEnabled(storage) && typeof window !== 'undefined') {
+  // Friends-only encrypted presence & live friend messaging (lazy loaded only when signed in).
+  if (typeof window !== 'undefined') {
     const slash = meta.key.indexOf('/')
     const packageName = slash > 0 ? meta.key.slice(slash + 1) : ''
     const game = packageName && isHexPubkey(meta.author)
@@ -911,23 +917,10 @@ export function startPlaySession(
     const viewer = getViewer()
     if (viewer && isHexPubkey(viewer) && storage === defaultStorage()) {
       void import('./friend-chat.ts')
-        .then(({ startFriendChat, stopFriendChat }) => {
+        .then(({ startFriendChat, setFriendChatGame }) => {
           if (stopped) return
           void startFriendChat(viewer, () => game)
-          presenceStop = () => stopFriendChat()
-        })
-        .catch(() => {})
-    } else {
-      void import('./presence.ts')
-        .then(({ createPresenceController, resolveBrowserPresenceSigner }) => {
-          if (stopped) return
-          const ctrl = createPresenceController({
-            resolveSigner: () => resolveBrowserPresenceSigner(getViewer()),
-            game: () => game,
-            storage,
-          })
-          presenceStop = () => ctrl.stop()
-          void ctrl.sync()
+          presenceStop = () => setFriendChatGame(() => null)
         })
         .catch(() => {})
     }

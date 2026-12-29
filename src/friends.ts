@@ -7,15 +7,13 @@ export type Friend = { pubkey: string; npub: string; name: string }
 export const nameBatch = 48
 const key = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
-// Keep contact relay hints, profile images and game links out of network
-// requests. This is a one-shot lookup of public follows or one page of names.
-async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
+async function lookupProfiles(authors: string[], signal: AbortSignal) {
   signal.throwIfAborted()
   const latest = new Map<string, Event>()
   const wanted = new Set(authors)
   let budget = authors.length * 6
   const { events } = await queryPublicNostr(
-    [{ kinds: [kind], authors, limit: authors.length }],
+    [{ kinds: [0], authors, limit: authors.length }],
     {
       signal,
       timeoutMs: 4500,
@@ -23,21 +21,21 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
       includeP2P: true,
       cache: 'network-only',
       beforeVerify(e) {
-        let remaining = kind === 3 ? 1024 * 1024 : 131072
+        let remaining = 131072
         return (
           --budget >= 0 &&
           wanted.has(e.pubkey) &&
-          e.kind === kind &&
+          e.kind === 0 &&
           key(e.id) &&
           typeof e.sig === 'string' &&
           e.sig.length === 128 &&
           typeof e.content === 'string' &&
-          e.content.length <= (kind === 3 ? 16384 : 65536) &&
+          e.content.length <= 65536 &&
           Number.isSafeInteger(e.created_at) &&
           e.created_at >= 0 &&
           e.created_at <= Date.now() / 1000 + 300 &&
           Array.isArray(e.tags) &&
-          e.tags.length <= (kind === 3 ? 8192 : 4096) &&
+          e.tags.length <= 4096 &&
           e.tags.every(
             (tag) =>
               Array.isArray(tag) &&
@@ -57,8 +55,9 @@ async function lookup(kind: 0 | 3, authors: string[], signal: AbortSignal) {
       !old ||
       event.created_at > old.created_at ||
       (event.created_at === old.created_at && event.id < old.id)
-    )
+    ) {
       latest.set(event.pubkey, event)
+    }
   }
   return latest
 }
@@ -70,29 +69,12 @@ function label(value: unknown) {
     .join('')
 }
 
-export async function follows(
-  owner: string,
-  signal: AbortSignal,
-  onList?: (event: Event) => void,
-): Promise<Friend[]> {
-  if (!key(owner)) throw Error('Invalid profile.')
-  const list = (await lookup(3, [owner], signal)).get(owner)
-  if (!list) throw Error('Couldn’t find a public list.')
-  onList?.(list)
-  const people = new Map<string, Friend>()
-  for (const [type, pubkey, , alias] of list.tags) {
-    if (type !== 'p' || !key(pubkey) || owner === pubkey || people.has(pubkey)) continue
-    people.set(pubkey, { pubkey, npub: npubEncode(pubkey), name: label(alias) })
-  }
-  return [...people.values()]
-}
-
 export async function withNames(page: Friend[], signal: AbortSignal) {
   signal.throwIfAborted()
   if (page.length > nameBatch) throw Error('Too many profiles.')
   const keys = page.filter((person) => !person.name && key(person.pubkey)).map((person) => person.pubkey)
   if (!keys.length) return page
-  const profiles = await lookup(0, keys, signal)
+  const profiles = await lookupProfiles(keys, signal)
   for (const ev of profiles.values()) {
     void ingestProfileEvent(ev).catch(() => {})
   }

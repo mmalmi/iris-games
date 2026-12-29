@@ -125,31 +125,6 @@ fn latest(mut events: Vec<Event>, kind: u16, now: u64) -> Vec<Event> {
         .collect()
 }
 
-fn presence(e: &Event, now: u64) -> Option<Row> {
-    if tag(e, "d")? != GAMES || e.tags.len() > 16 || !label(&e.content, 80) {
-        return None;
-    }
-    let npub = e.pubkey.to_bech32().ok()?;
-    let title = if e.content.eq_ignore_ascii_case("online") {
-        "Online".into()
-    } else {
-        format!("Playing {}", e.content.trim())
-    };
-    Some(Row {
-        kind: "presence",
-        title,
-        detail: crate::names::fallback(e.pubkey),
-        url: format!("{ORIGIN}{npub}"),
-        expires: expires(e, now, 180)?,
-        host: None,
-        host_key: None,
-        host_badge: None,
-        access: None,
-        players: None,
-        max_players: None,
-    })
-}
-
 fn session(e: &Event, now: u64) -> Option<(PublicKey, Row)> {
     if !topic(e, SESSION)
         || e.tags.len() > 24
@@ -553,10 +528,9 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
     {
         social_authors.push(v);
     }
-    let (sessions, live, players, mut social_events) = tokio::join!(
+    let (sessions, live, mut social_events) = tokio::join!(
         r.query(recent(30078, 180).hashtag(SESSION)),
         r.query(recent(30311, LIVE_TTL).hashtag(GAMES)),
-        r.query(recent(30315, 180).identifier(GAMES)),
         crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
     );
     let now = Timestamp::now().as_secs();
@@ -606,12 +580,6 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
         }
     }
     activity.extend(streams.into_values());
-    activity.extend(
-        latest(players, 30315, now)
-            .iter()
-            .filter_map(|e| presence(e, now))
-            .take(20),
-    );
     activity.extend(messages);
     let now = Timestamp::now().as_secs();
     activity.retain(|row| row.expires > now);
@@ -632,52 +600,6 @@ mod tests {
             .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
             .sign_with_keys(keys)
             .unwrap()
-    }
-
-    #[test]
-    fn presence_ignores_external_links_and_honors_clears_and_expiry() {
-        let keys = Keys::generate();
-        let base: &[&[&str]] = &[
-            &["d", GAMES],
-            &["r", "https://example.org"],
-            &["fips", "peer"],
-        ];
-        let playing = signed(&keys, 30315, NOW - 1, "Star Catch", base);
-        let row = presence(&playing, NOW).unwrap();
-        assert_eq!(row.title, "Playing Star Catch");
-        assert_eq!(
-            row.url,
-            format!("{ORIGIN}{}", keys.public_key().to_bech32().unwrap())
-        );
-        assert!(presence(&playing, NOW + 179).is_none());
-        let cleared = signed(&keys, 30315, NOW, "", base);
-        let current = latest(vec![cleared, playing], 30315, NOW);
-        assert!(current.iter().all(|e| presence(e, NOW).is_none()));
-        for invalid in [
-            signed(&keys, 30315, NOW + 61, "Online", base),
-            signed(&keys, 30315, NOW, "Online", &[&["d", "elsewhere"]]),
-            signed(
-                &keys,
-                30315,
-                NOW,
-                "Online",
-                &[&["d", GAMES], &["expiration", "1"]],
-            ),
-            signed(
-                &keys,
-                30315,
-                NOW,
-                "Online",
-                &[
-                    &["d", GAMES],
-                    &["expiration", "1800000020"],
-                    &["expiration", "1800000020"],
-                ],
-            ),
-            signed(&keys, 30315, NOW, "bad\u{202e}name", base),
-        ] {
-            assert!(presence(&invalid, NOW).is_none());
-        }
     }
 
     #[test]

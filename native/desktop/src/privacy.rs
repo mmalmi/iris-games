@@ -1,6 +1,6 @@
 pub const ROWS: &[(&str, &str)] = &[
-    ("Public online presence", "presence"),
-    ("Message requests", "requests"),
+    ("Online status (friends only)", "presence"),
+    ("Friend requests", "requests"),
     ("Direct message alerts", "messages"),
     ("Player join alerts", "joins"),
 ];

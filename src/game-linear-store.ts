@@ -11,11 +11,12 @@ import {
   resetTasteHistory,
   viewerKey,
   writeGamesSettings,
+  type FriendRequestPolicy,
   type GameHistoryEntry,
   type GameMeta,
   type GamesSettings,
   type MicMode,
-  type MessagePolicy,
+  type PresenceStatus,
 } from './playtime.ts'
 import type { PublisherRelationship } from './publisher-trust.ts'
 import { setPreferredMicDeviceId } from './media-devices.ts'
@@ -189,8 +190,8 @@ export function setPlaytimeTracking(enabled: boolean): void {
   emit()
 }
 
-export function setShowPresence(enabled: boolean): void {
-  settingsState = writeGamesSettings({ showPresence: enabled })
+export function setPresenceStatus(presenceStatus: PresenceStatus): void {
+  settingsState = writeGamesSettings({ presenceStatus })
   emit()
 }
 
@@ -199,8 +200,8 @@ export function setShowPlaying(enabled: boolean): void {
   emit()
 }
 
-export function setMessagePolicy(messagePolicy: MessagePolicy) {
-  settingsState = writeGamesSettings({ messagePolicy })
+export function setFriendRequestPolicy(friendRequestPolicy: FriendRequestPolicy): void {
+  settingsState = writeGamesSettings({ friendRequestPolicy })
   emit()
 }
 

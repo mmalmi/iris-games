@@ -344,9 +344,9 @@ impl Chat {
                 p.privacy_row(privacy_rect(w, i), label, command, lib, false);
             }
             let hint = if lib.settings.prefs.account().is_none() {
-                "Sign in under Settings → Profiles to share your online status."
+                "Sign in under Settings → Profiles to use private friends."
             } else {
-                "Online presence is public. The game you’re playing stays private."
+                "Online status is encrypted and shared only with accepted friends. Invisible still shows who’s online."
             };
             p.text(x, 334., 14., DIM, hint, width);
             p.text(x, 366., 14., LIME, &self.error, width);
@@ -474,18 +474,23 @@ impl Chat {
         } else {
             let (title, detail) = if !friends.enabled() {
                 (
-                    "You’re offline",
-                    "Turn on public online presence in Privacy settings to chat.",
+                    "Sign in to chat",
+                    "Sign in under Settings → Profiles to add friends and see who’s online.",
                 )
-            } else if !friends.connected {
-                ("Connecting…", "Looking for friends online")
+            } else if !friends.online_mode() && rows.is_empty() {
+                (
+                    "You’re invisible",
+                    "You can still see online friends. Switch to Online in Privacy settings to chat.",
+                )
+            } else if friends.online_mode() && !friends.connected {
+                ("Connecting…", "Checking friends’ encrypted online status")
             } else if rows.is_empty() {
                 (
-                    "No one online",
-                    "Friends and recent players will appear here.",
+                    "No friends yet",
+                    "Accepted friends and friend requests appear here.",
                 )
             } else {
-                ("Choose a player", "Use ↑ and ↓ to select a conversation.")
+                ("Choose a friend", "Use ↑ and ↓ to select a conversation.")
             };
             let left = if rows.is_empty() { 28. } else { 270. };
             let width = w - left - 28.;

@@ -169,12 +169,9 @@ test('store cards show publisher small avatars and update checkmarks from signed
   await expect(publishers).toHaveCount(0)
   expect(followQueries).toBe(0)
 
-  await page.getByRole('button', { name: 'Friends', exact: true }).click()
   await page.getByRole('button', { name: 'Sign in', exact: true }).click()
   await page.getByRole('button', { name: 'Sign in with extension', exact: true }).click()
-  await page.getByRole('button', { name: 'Load friends', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Invite Iris Games' })).toBeVisible()
-  await page.keyboard.press('Escape')
+  await expect(page.getByRole('button', { name: 'Your profile', exact: true })).toBeVisible()
 
   // Once the viewer's follow list includes studioAuthor, their game appears with the Following badge.
   await expect(publishers).toHaveCount(1)

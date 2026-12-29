@@ -84,6 +84,7 @@ pub struct Preferences {
     pub disable_peers: bool,
     pub disable_join_notices: bool,
     pub disable_message_notices: bool,
+    #[serde(default = "default_true")]
     pub show_presence: bool,
     pub requests: Requests,
     #[serde(default = "default_mouse_sensitivity")]
@@ -127,7 +128,7 @@ impl Default for Preferences {
             disable_peers: false,
             disable_join_notices: false,
             disable_message_notices: false,
-            show_presence: false,
+            show_presence: true,
             requests: Requests::default(),
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
             hud_chat: true,
@@ -315,10 +316,9 @@ impl Settings {
             settings.prefs.selected = None;
         }
         settings.select_friends_account()?;
-        if settings.prefs.show_presence
+        if settings.prefs.selected.is_some()
             && let Err(e) = settings.start_friends()
         {
-            settings.prefs.show_presence = false;
             settings.warning = Some(e.to_string());
         }
         settings.spawn_profile_name_lookup();
@@ -423,8 +423,8 @@ impl Settings {
     }
 
     fn start_friends(&mut self) -> Result<()> {
-        let keys = self.signing_keys()?.context("Sign in to go online.")?;
-        self.friends.start(keys)?;
+        let keys = self.signing_keys()?.context("Sign in first.")?;
+        self.friends.start(keys, self.prefs.show_presence)?;
         self.friends.configure(&self.prefs);
         self.spawn_profile_name_lookup();
         Ok(())
@@ -443,16 +443,28 @@ impl Settings {
             "joins" => next.disable_join_notices = !next.disable_join_notices,
             "messages" => next.disable_message_notices = !next.disable_message_notices,
             "requests" => next.requests = next.requests.next(),
-            "requests:friends" => next.requests = Requests::Friends,
-            "requests:recent" => next.requests = Requests::Recent,
             "requests:everyone" => next.requests = Requests::Everyone,
+            "requests:recent" => next.requests = Requests::Recent,
+            "requests:off" => next.requests = Requests::Off,
             "presence" => {
                 if cfg!(target_os = "android") && next.selected.is_none() {
                     self.apply("create")?;
                     next = self.prefs.clone();
                 }
-                ensure!(next.selected.is_some(), "Sign in to share online presence.");
+                ensure!(next.selected.is_some(), "Sign in to change online status.");
                 next.show_presence = !next.show_presence;
+            }
+            "presence:online" => {
+                if cfg!(target_os = "android") && next.selected.is_none() {
+                    self.apply("create")?;
+                    next = self.prefs.clone();
+                }
+                ensure!(next.selected.is_some(), "Sign in to change online status.");
+                next.show_presence = true;
+            }
+            "presence:invisible" => {
+                ensure!(next.selected.is_some(), "Sign in to change online status.");
+                next.show_presence = false;
             }
             "sound" => next.muted = !next.muted,
             "fps" => next.show_fps = !next.show_fps,
@@ -525,15 +537,9 @@ impl Settings {
             }
         }
         let switch = self.prefs.selected != next.selected;
-        if switch {
-            next.show_presence = false;
-            if self.prefs.selected.is_some() && self.prefs.requests == Requests::Everyone {
-                next.requests = Requests::default();
-            }
-        }
-        let start = next.show_presence && !self.prefs.show_presence;
-        let keys = if start {
-            Some(self.signing_keys()?.context("Sign in to go online.")?)
+        let keys = if next.selected.is_some() && (switch || !self.friends.enabled()) {
+            let npub = next.selected.as_deref().unwrap();
+            Some(self.vault.get(npub)?)
         } else {
             None
         };
@@ -548,16 +554,17 @@ impl Settings {
         let file = tempfile::NamedTempFile::new_in(&self.root)?;
         serde_json::to_writer(&file, &next)?;
         file.persist(self.root.join("settings.json"))?;
-        let stop = !next.show_presence && self.prefs.show_presence;
         self.prefs = next;
         if switch {
             self.select_friends_account()?;
-        } else if stop {
-            self.friends.go_offline();
         }
         self.warning = None;
         if let Some(keys) = keys {
-            self.friends.start(keys)?;
+            self.friends.start(keys, self.prefs.show_presence)?;
+        } else if self.prefs.selected.is_none() {
+            self.friends.stop();
+        } else {
+            self.friends.set_online(self.prefs.show_presence);
         }
         self.friends.configure(&self.prefs);
         self.spawn_profile_name_lookup();
