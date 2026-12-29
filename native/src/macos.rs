@@ -126,13 +126,19 @@ unsafe extern "C" fn iris_open(
             None
         };
         let voice_enabled = unsafe { settings.as_ref() }
-            .map_or(true, |s| s.prefs.voice_listen || s.prefs.voice_speak);
+            .is_none_or(|s| s.prefs.voice_listen || s.prefs.voice_speak);
+        let game_link = pkg
+            .library_root
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(|dir| macos_library_link(dir, &pkg.id));
         let player = Player::new_with(
             pkg,
             Path::new(saves),
             mode,
             JoinOptions {
                 keys,
+                game_link,
                 voice_enabled,
                 ..JoinOptions::default()
             },
@@ -229,31 +235,39 @@ unsafe extern "C" fn iris_redraw(window: *mut Window, width: u32, height: u32, s
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_status(window: *const Window, players_mode: u8) -> Text {
     let player = &unsafe { &*window }.player;
-    let status = player.status().map_or(Value::Null, |s| {
-        let player_rows = match players_mode {
-            1 => Some(player.hud_players(3)),
-            2 => Some(player.players()),
-            _ => None,
-        };
-        json!({
-            "connected": s.connected,
-            "peers": s.peer_count,
-            "maxPlayers": s.max_players,
-            "access": s.access,
-            "listed": s.listed,
-            "world": s.world,
-            "worldMode": s.world_mode,
-            "invite": s.invite,
-            "detail": s.detail,
-            "rttMs": s.rtt_ms,
-            "direct": s.direct,
-            "role": s.role,
-            "roster": s.peers,
-            "speakingPeers": s.speaking_peers,
-            "chatSeq": s.chat_seq,
-            "playerRows": player_rows,
-        })
-    });
+    let game_update = player.game_update();
+    let status = match player.status() {
+        Some(s) => {
+            let player_rows = match players_mode {
+                1 => Some(player.hud_players(3)),
+                2 => Some(player.players()),
+                _ => None,
+            };
+            json!({
+                "connected": s.connected,
+                "peers": s.peer_count,
+                "maxPlayers": s.max_players,
+                "access": s.access,
+                "listed": s.listed,
+                "world": s.world,
+                "worldMode": s.world_mode,
+                "invite": s.invite,
+                "detail": s.detail,
+                "rttMs": s.rtt_ms,
+                "direct": s.direct,
+                "role": s.role,
+                "roster": s.peers,
+                "speakingPeers": s.speaking_peers,
+                "chatSeq": s.chat_seq,
+                "playerRows": player_rows,
+                "gameUpdate": game_update,
+            })
+        }
+        None => match game_update {
+            Some(update) => json!({ "gameUpdate": update }),
+            None => Value::Null,
+        },
+    };
     owned(status.to_string())
 }
 #[unsafe(no_mangle)]
@@ -397,7 +411,7 @@ unsafe extern "C" fn iris_host(
             None => None,
         };
         let voice_enabled = unsafe { settings.as_ref() }
-            .map_or(true, |s| s.prefs.voice_listen || s.prefs.voice_speak);
+            .is_none_or(|s| s.prefs.voice_listen || s.prefs.voice_speak);
         win.player.host_live_with(HostOptions {
             access,
             max_players,
@@ -713,4 +727,21 @@ unsafe extern "C" fn iris_updater_close(handle: *mut AppUpdater) {
     if !handle.is_null() {
         drop(unsafe { Box::from_raw(handle) });
     }
+}
+
+fn macos_library_link(root: &Path, id: &str) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(root.join("library.json")).ok()?;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
+    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    rows.into_iter().find_map(|row| {
+        (row["id"].as_str() == Some(id))
+            .then(|| {
+                row["link"]
+                    .as_str()
+                    .and_then(crate::address::normalize_stored_link)
+            })
+            .flatten()
+    })
 }

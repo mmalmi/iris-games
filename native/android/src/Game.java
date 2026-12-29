@@ -29,10 +29,16 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     private Button menuButton;
     private LinearLayout hudChatBox;
     private TextView hudMicPill;
+    private LinearLayout hudUpdateBox;
+    private TextView hudUpdateBtn;
+    private TextView hudUpdateDismiss;
     private GameOverlay overlay;
     private TextView banner;
     private LinearLayout slowBanner;
     private long slowSnoozeUntil;
+    private JSONObject availableUpdate;
+    private String dismissedUpdateKey = "";
+    private volatile boolean updatingGame;
     private Runnable pendingMessage;
     private long lastJoin;
     private long lastChatNotice;
@@ -125,6 +131,28 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         hudMicPill.setVisibility(View.GONE);
         root.addView(hudMicPill, micPos);
 
+        hudUpdateBox = ui.box(true);
+        hudUpdateBox.setGravity(Gravity.CENTER_VERTICAL);
+        hudUpdateBtn = ui.label("", 12, WHITE, true);
+        hudUpdateBtn.setPadding(ui.dp(12), ui.dp(7), ui.dp(10), ui.dp(7));
+        hudUpdateBtn.setBackground(ui.background(0xde10152a, 999));
+        hudUpdateBtn.setClickable(true);
+        hudUpdateBtn.setOnClickListener(v -> applyGameUpdate());
+        hudUpdateDismiss = ui.label("×", 14, DIM, true);
+        hudUpdateDismiss.setPadding(ui.dp(9), ui.dp(6), ui.dp(9), ui.dp(6));
+        hudUpdateDismiss.setBackground(ui.background(0xd010152a, 999));
+        hudUpdateDismiss.setContentDescription("Dismiss update");
+        hudUpdateDismiss.setClickable(true);
+        hudUpdateDismiss.setOnClickListener(v -> dismissGameUpdate());
+        hudUpdateBox.addView(hudUpdateBtn, WRAP, WRAP);
+        ui.gap(hudUpdateBox, 4);
+        hudUpdateBox.addView(hudUpdateDismiss, WRAP, WRAP);
+        FrameLayout.LayoutParams updatePos = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END | Gravity.TOP);
+        updatePos.topMargin = ui.dp(68);
+        updatePos.rightMargin = ui.dp(14);
+        hudUpdateBox.setVisibility(View.GONE);
+        root.addView(hudUpdateBox, updatePos);
+
         slowBanner = ui.box(true);
         slowBanner.setGravity(Gravity.CENTER_VERTICAL);
         slowBanner.setPadding(ui.dp(14), ui.dp(6), ui.dp(8), ui.dp(6));
@@ -193,6 +221,95 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
     @Override protected void onDestroy() {
         if (voice != null) voice.close();
         super.onDestroy();
+    }
+
+    boolean hasAvailableUpdate() {
+        return availableUpdate != null;
+    }
+
+    boolean isUpdatingGame() {
+        return updatingGame;
+    }
+
+    String updateActionLabel() {
+        if (updatingGame) return "Updating…";
+        String label = availableUpdate != null ? availableUpdate.optString("label", "") : "";
+        return label.isEmpty() ? "New update" : label;
+    }
+
+    private void syncGameUpdate(JSONObject next) {
+        if (isDestroyed() || isFinishing()) return;
+        String prevKey = availableUpdate != null ? availableUpdate.optString("releaseKey", "") : "";
+        String nextKey = next != null ? next.optString("releaseKey", "") : "";
+        if (prevKey.equals(nextKey) && ((availableUpdate == null) == (next == null))) return;
+        availableUpdate = next;
+        if (next == null) {
+            dismissedUpdateKey = "";
+        } else if (!dismissedUpdateKey.isEmpty() && !dismissedUpdateKey.equals(nextKey)) {
+            dismissedUpdateKey = "";
+        }
+        updateHudOverlays();
+        if (overlay != null) overlay.updateGameUpdateUi();
+    }
+
+    void applyGameUpdate() {
+        JSONObject target = availableUpdate;
+        if (target == null || updatingGame) return;
+        String link = target.optString("link", "");
+        if (link.isEmpty()) return;
+        updatingGame = true;
+        updateHudOverlays();
+        if (overlay != null) overlay.updateGameUpdateUi();
+        new Thread(() -> {
+            try {
+                JSONObject resolved = Imports.request(this, "resolve", link);
+                runOnUiThread(() -> {
+                    updatingGame = false;
+                    if (isDestroyed() || isFinishing()) return;
+                    if (resolved.has("id") && resolved.optJSONObject("manifest") != null) {
+                        restartWithInstalledUpdate(resolved);
+                    } else {
+                        updateHudOverlays();
+                        if (overlay != null) overlay.updateGameUpdateUi();
+                        notice("Couldn’t load update. Try again.", null);
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    updatingGame = false;
+                    if (isDestroyed() || isFinishing()) return;
+                    updateHudOverlays();
+                    if (overlay != null) overlay.updateGameUpdateUi();
+                    notice("Couldn’t load update. Try again.", null);
+                });
+            }
+        }, "Iris Game Update").start();
+    }
+
+    void dismissGameUpdate() {
+        if (availableUpdate == null || updatingGame) return;
+        dismissedUpdateKey = availableUpdate.optString("releaseKey", "");
+        updateHudOverlays();
+    }
+
+    private void restartWithInstalledUpdate(JSONObject installed) {
+        JSONObject spec = installed.optJSONObject("manifest");
+        String nextId = installed.optString("id", "");
+        if (spec == null || nextId.isEmpty()) return;
+        String nextMode = (mode != null && (mode.startsWith("#join=") || mode.startsWith("#world=") || "solo".equals(mode)))
+            ? mode : "";
+        clearAutostartOnClose = true;
+        Intent next = new Intent(this, Game.class)
+            .putExtra("id", nextId)
+            .putExtra("title", visible(installed.optString("title"), "Iris Game"))
+            .putExtra("mode", nextMode)
+            .putExtra("multiplayer", spec.optBoolean("multiplayer"))
+            .putExtra("pointerLock", spec.optBoolean("pointerLock"))
+            .putExtra("spec", spec.toString())
+            .putExtra("listedGame", installed.optString("link", "").startsWith("https://games.iris.to/npub1"))
+            .putExtra("touch", spec.optString("touchControls"));
+        startActivity(next);
+        finish();
     }
     @Override public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -326,6 +443,20 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 hudMicPill.setBackground(ui.background(0xcc10152a, 999));
             }
             hudMicPill.setVisibility(View.VISIBLE);
+        }
+        if (hudUpdateBox != null && hudUpdateBtn != null && hudUpdateDismiss != null) {
+            String key = availableUpdate != null ? availableUpdate.optString("releaseKey", "") : "";
+            boolean showUpdate = !menu && !pinned && availableUpdate != null
+                && (updatingGame || !key.equals(dismissedUpdateKey));
+            if (!showUpdate) {
+                hudUpdateBox.setVisibility(View.GONE);
+            } else {
+                hudUpdateBtn.setText("↻ " + updateActionLabel());
+                hudUpdateBtn.setTextColor(updatingGame ? WHITE : MINT);
+                hudUpdateBtn.setEnabled(!updatingGame);
+                hudUpdateDismiss.setVisibility(updatingGame ? View.GONE : View.VISIBLE);
+                hudUpdateBox.setVisibility(View.VISIBLE);
+            }
         }
     }
     private void refreshChat(long nextSeq, JSONArray messages) {
@@ -927,28 +1058,37 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                 if ((flags & 8) != 0 && !menu && foreground &&
                         getIntent().getBooleanExtra("multiplayer",false))
                     runOnUiThread(() -> showOverlay(GameOverlay.Page.MULTIPLAYER));
-                if (online() && time-lastStatus >= 300000000L) {
+                if (time - lastStatus >= (online() ? 300000000L : 500000000L)) {
                     lastStatus = time;
-                    String next = new String(Native.status(handle, foreground && showingPlayers && !pinned),StandardCharsets.UTF_8);
+                    byte[] statusBytes = Native.status(handle, online() && foreground && showingPlayers && !pinned);
+                    String next = statusBytes != null ? new String(statusBytes, StandardCharsets.UTF_8) : "null";
                     if (!next.equals(previousStatus)) {
                         previousStatus = next;
-                        JSONObject info = new JSONObject(next);
-                        long remoteChatSeq = info.optLong("chatSeq", 0);
-                        if (remoteChatSeq != lastChatSeq) {
-                            byte[] rawChat = Native.chatMessages(handle);
-                            if (rawChat != null) {
-                                JSONObject snap = new JSONObject(new String(rawChat, StandardCharsets.UTF_8));
-                                long seq = snap.optLong("seq", remoteChatSeq);
-                                JSONArray msgs = snap.optJSONArray("messages");
-                                if (msgs != null) {
-                                    lastChatSeq = seq;
-                                    runOnUiThread(() -> refreshChat(seq, msgs));
+                        if (next.startsWith("{")) {
+                            JSONObject info = new JSONObject(next);
+                            final JSONObject nextUpdate = info.optJSONObject("gameUpdate");
+                            runOnUiThread(() -> syncGameUpdate(nextUpdate));
+                            if (online() && info.has("connected")) {
+                                long remoteChatSeq = info.optLong("chatSeq", 0);
+                                if (remoteChatSeq != lastChatSeq) {
+                                    byte[] rawChat = Native.chatMessages(handle);
+                                    if (rawChat != null) {
+                                        JSONObject snap = new JSONObject(new String(rawChat, StandardCharsets.UTF_8));
+                                        long seq = snap.optLong("seq", remoteChatSeq);
+                                        JSONArray msgs = snap.optJSONArray("messages");
+                                        if (msgs != null) {
+                                            lastChatSeq = seq;
+                                            runOnUiThread(() -> refreshChat(seq, msgs));
+                                        }
+                                    }
                                 }
+                                runOnUiThread(() -> refresh(info));
                             }
+                        } else {
+                            runOnUiThread(() -> syncGameUpdate(null));
                         }
-                        runOnUiThread(() -> refresh(info));
                     }
-                    if (!ready) runOnUiThread(() -> status.setText("Connecting to players…"));
+                    if (online() && !ready) runOnUiThread(() -> status.setText("Connecting to players…"));
                 }
             }
         } catch (Exception | LinkageError e) {

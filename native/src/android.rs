@@ -88,7 +88,10 @@ fn library(root: &Path) -> Result<Value> {
         // Listing never loads the WASM or textures. Full content is checked at launch.
         let mut bytes = vec![];
         if let Ok(file) = std::fs::File::open(entry.path().join("game.json"))
-            && file.take((MAX_MANIFEST + 1) as u64).read_to_end(&mut bytes).is_ok()
+            && file
+                .take((MAX_MANIFEST + 1) as u64)
+                .read_to_end(&mut bytes)
+                .is_ok()
             && let Ok(info) = manifest(&bytes)
         {
             games.push(json!({"id": id, "title": info.title, "manifest": info,"link":game_link(root, &id)}));
@@ -339,19 +342,27 @@ unsafe extern "C" fn ig_mix(game: *mut Game, samples: *mut f32, frames: usize) {
 unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
     let status = guard(|| {
         let game = unsafe { &*game };
-        Ok(game.player.status().map_or(Value::Null, |s| {
-            let invite = s
-                .shareable_invite()
-                .map(|inv| format_share_invite(game.link.as_deref().unwrap_or_default(), inv));
-            json!({
-                "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
-                "playerRows":players.then(|| game.player.players()),
-                "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
-                "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed,
-                "rttMs":s.rtt_ms, "direct":s.direct,
-                "speakingPeers":s.speaking_peers, "chatSeq":s.chat_seq
-            })
-        }))
+        let game_update = game.player.game_update();
+        Ok(match game.player.status() {
+            Some(s) => {
+                let invite = s
+                    .shareable_invite()
+                    .map(|inv| format_share_invite(game.link.as_deref().unwrap_or_default(), inv));
+                json!({
+                    "connected":s.connected, "players":1 + s.peer_count.max(s.peers.len() as u32),
+                    "playerRows":players.then(|| game.player.players()),
+                    "roster":s.peers, "invite":invite, "maxPlayers":s.max_players,
+                    "world":s.world, "hosting":s.role == 1 && !s.world, "listed":s.listed,
+                    "rttMs":s.rtt_ms, "direct":s.direct,
+                    "speakingPeers":s.speaking_peers, "chatSeq":s.chat_seq,
+                    "gameUpdate":game_update
+                })
+            }
+            None => match game_update {
+                Some(update) => json!({ "gameUpdate": update }),
+                None => Value::Null,
+            },
+        })
     });
     text(status.unwrap_or(Value::Null).to_string())
 }

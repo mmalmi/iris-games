@@ -134,10 +134,7 @@ impl LoadControl {
     }
 
     pub fn snapshot(&self) -> LoadProgress {
-        self.progress
-            .lock()
-            .map(|p| p.clone())
-            .unwrap_or_default()
+        self.progress.lock().map(|p| p.clone()).unwrap_or_default()
     }
 }
 #[cfg(test)]
@@ -342,10 +339,7 @@ pub fn resolve_with_progress(
                 catalog::resolve(&r, address, library, viewer, &discovery, control.as_ref()).await
             } else {
                 if let Some(c) = control.as_ref() {
-                    c.set_stage(
-                        "Loading activity…",
-                        "Checking open sessions & live streams",
-                    );
+                    c.set_stage("Loading activity…", "Checking open sessions & live streams");
                 }
                 crate::activity::load(&r, viewer).await
             }
@@ -397,6 +391,7 @@ pub struct Player {
     pending: Vec<Texture>,
     last_save: Instant,
     dirty: bool,
+    game_update: Option<crate::game_watch::GameUpdateWatcher>,
     _activity_guard: crate::store::bandwidth::ActiveGameGuard,
     resampler: PcmResampler,
     resampled_pcm: Vec<[f32; 2]>,
@@ -431,12 +426,7 @@ impl Player {
     pub fn new(package: Package, saves: &Path, mode: &str) -> Result<Self> {
         Self::new_with(package, saves, mode, JoinOptions::default())
     }
-    pub fn new_with(
-        package: Package,
-        saves: &Path,
-        mode: &str,
-        join: JoinOptions,
-    ) -> Result<Self> {
+    pub fn new_with(package: Package, saves: &Path, mode: &str, join: JoinOptions) -> Result<Self> {
         Self::new_with_cancel(package, saves, mode, join, CancelToken::new())
     }
     pub fn new_with_cancel(
@@ -447,6 +437,12 @@ impl Player {
         cancel: CancelToken,
     ) -> Result<Self> {
         let host_config = join.host_config.take();
+        let watch_link = join.game_link.clone();
+        let watch_root = package
+            .library_root
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
         let mut seed = rand::random();
         let shaders = crate::runtime::lighting::game_shaders(package.source());
         let package_id = package.id.clone();
@@ -573,6 +569,11 @@ impl Player {
             })
         };
         let save_path = saves.join(&package_id);
+        let game_update = crate::game_watch::GameUpdateWatcher::start_for_installed(
+            watch_root.as_deref(),
+            &package_id,
+            watch_link.as_deref(),
+        );
         let permissions = GamePermissions {
             networking: network.is_some(),
             ..GamePermissions::default()
@@ -612,6 +613,7 @@ impl Player {
             pending: vec![],
             last_save: Instant::now(),
             dirty: false,
+            game_update,
             _activity_guard: crate::store::bandwidth::ActiveGameGuard::enter(),
             resampler: PcmResampler::default(),
             resampled_pcm: Vec::new(),
@@ -624,6 +626,11 @@ impl Player {
     }
     pub fn shaders(&self) -> Option<&crate::runtime::lighting::GameShaders> {
         self.shaders.as_ref()
+    }
+    pub fn game_update(&self) -> Option<crate::game_watch::GameUpdateInfo> {
+        self.game_update
+            .as_ref()
+            .and_then(crate::game_watch::GameUpdateWatcher::available)
     }
     pub fn host_live(&mut self) -> Result<()> {
         self.host_live_with(HostOptions {
@@ -1296,7 +1303,8 @@ impl Player {
                 Some(LazyAsset::Local(data)) => Some(data[range].to_vec()),
                 _ => None,
             };
-            let queued = bytes.is_some_and(|data| self.image_decoder.request(req_id, op, slot, data));
+            let queued =
+                bytes.is_some_and(|data| self.image_decoder.request(req_id, op, slot, data));
             if !queued {
                 push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
             }
@@ -1441,11 +1449,7 @@ impl Player {
                 .unwrap()
                 .push_ready(&frame.cues, &self.resampled_pcm);
         }
-        if let Some(save_res) = self
-            .engine
-            .as_mut()
-            .and_then(Runtime::take_completed_save)
-        {
+        if let Some(save_res) = self.engine.as_mut().and_then(Runtime::take_completed_save) {
             self.persist_save_bytes(save_res?)?;
         }
         if let Some(net) = &mut self.network {
@@ -1507,11 +1511,7 @@ impl Player {
         Ok(())
     }
     pub fn save(&mut self) -> Result<()> {
-        if let Some(save_res) = self
-            .engine
-            .as_mut()
-            .and_then(Runtime::take_completed_save)
-        {
+        if let Some(save_res) = self.engine.as_mut().and_then(Runtime::take_completed_save) {
             self.persist_save_bytes(save_res?)?;
             return Ok(());
         }
@@ -2082,11 +2082,7 @@ mod tests {
     #[test]
     fn post_connect_start_runs_off_thread_and_cancels_on_drop() -> Result<()> {
         let saves = tempfile::tempdir()?;
-        let module = guest(
-            "",
-            r#"(i32.store (i32.const 256) (i32.const 77))"#,
-            "",
-        );
+        let module = guest("", r#"(i32.store (i32.const 256) (i32.const 77))"#, "");
         let files = BTreeMap::from([
             (
                 "game.json".into(),

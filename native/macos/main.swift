@@ -28,6 +28,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var padTimer: Timer?
   private var lastButtons: UInt64 = 0
   private var prefsSub: AnyCancellable?
+  private var gameUpdateTimer: Timer?
+  private var gameUpdateGeneration = 0
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
@@ -519,6 +521,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       session: session, settings: settings,
       multiplayer: multiplayer,
       perform: { [weak self] action in self?.perform(action) },
+      applyUpdate: { [weak self] in self?.applyGameUpdate() },
       sendChat: { [weak self] text in
         guard let self, let player = self.player, let session = self.session else {
           return "Session unavailable."
@@ -610,7 +613,102 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.makeFirstResponder(player)
   }
 
+  private func startGameUpdateWatch() {
+    stopGameUpdateWatch()
+    let timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+      self?.pollGameUpdate()
+    }
+    timer.tolerance = 0.15
+    gameUpdateTimer = timer
+  }
+
+  private func stopGameUpdateWatch() {
+    gameUpdateGeneration &+= 1
+    gameUpdateTimer?.invalidate()
+    gameUpdateTimer = nil
+  }
+
+  private func pollGameUpdate() {
+    guard let session, let player else { return }
+    let next = player.currentGameUpdate()
+    if session.availableUpdate != next {
+      let prevKey = session.availableUpdate?.releaseKey
+      session.availableUpdate = next
+      session.updateError = nil
+      if let next {
+        if !session.dismissedUpdateKey.isEmpty && session.dismissedUpdateKey != next.releaseKey {
+          session.dismissedUpdateKey = ""
+        }
+        if prevKey != next.releaseKey {
+          model.applyListingUpdate(
+            ListingUpdate(
+              path: next.path,
+              removed: false,
+              title: next.title,
+              objective: next.objective,
+              version: next.version,
+              updatedAt: next.updatedAt
+            ))
+        }
+      } else {
+        session.dismissedUpdateKey = ""
+      }
+    }
+  }
+
+  private func applyGameUpdate() {
+    guard let session, let update = session.availableUpdate, !session.updatingGame else { return }
+    session.updatingGame = true
+    session.updateError = nil
+    gameUpdateGeneration &+= 1
+    let gen = gameUpdateGeneration
+    let link = update.link
+    Library.worker.async { [weak self] in
+      let result = try? Library.request("resolve", link)
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.gameUpdateGeneration == gen, let session = self.session else { return }
+        session.updatingGame = false
+        guard let result, result.error == nil, let id = result.id, let manifest = result.manifest
+        else {
+          let message = "Couldn’t load update. Try again."
+          session.updateError = message
+          self.notices.show(message, icon: "exclamationmark.triangle.fill", in: self.window)
+          return
+        }
+        self.reloadWithUpdatedGame(id: id, manifest: manifest, link: result.link ?? link)
+      }
+    }
+  }
+
+  private func dismissGameUpdate() {
+    guard let session, let update = session.availableUpdate, !session.updatingGame else { return }
+    session.dismissedUpdateKey = update.releaseKey
+  }
+
+  private func reloadWithUpdatedGame(id: String, manifest: Manifest, link: String?) {
+    guard let nextGame = model.installResolvedGame(id: id, manifest: manifest, link: link) else {
+      return
+    }
+    let nextMode: String =
+      if activeMode.hasPrefix("#join=") || activeMode.hasPrefix("#world=") || activeMode == "solo" {
+        activeMode
+      } else {
+        ""
+      }
+    miniHost?.removeFromSuperview()
+    miniHost = nil
+    docked = false
+    model.hasDockedGame = false
+    endSession()
+    let saveError = player?.stop(clearAutostart: true)
+    player = nil
+    model.active = nextGame
+    launch(nextGame, nextMode)
+    if let saveError { model.error = saveError }
+  }
+
   private func endSession() {
+    stopGameUpdateWatch()
     closeOverlay()
     notices.endSession()
     session?.voice.stop()
@@ -672,7 +770,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         session: session, settings: settings, voice: session.voice,
         onOpenPlayers: { [weak self] in self?.openMultiplayer() },
         onOpenChat: { [weak self] in self?.openChat() },
-        onAllowMic: { [weak self] in self?.toggleMicFromUser() }))
+        onAllowMic: { [weak self] in self?.toggleMicFromUser() },
+        onApplyUpdate: { [weak self] in self?.applyGameUpdate() },
+        onDismissUpdate: { [weak self] in self?.dismissGameUpdate() }))
     topRightHud.isInteractive = hudInteractive
     topRightHud.translatesAutoresizingMaskIntoConstraints = false
     container.addSubview(topRightHud)
@@ -889,6 +989,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     attachFullscreenPlayer(view, session: session)
     updater.setPlaying(true)
     view.start(game, mode: mode, settings: settings)
+    startGameUpdateWatch()
     if view.online, let status = view.currentStatus() { view.onStatus?(status) }
   }
   private func handleExit(_ error: String?) {
@@ -1132,6 +1233,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard model.busy == nil, model.page?.path == listings[12].path else {
       fail("goForward did not restore listing immediately")
     }
+    // Live listing update refreshes visited item page AND cached Store so revisiting is never stale.
+    model.applyListingUpdate(
+      ListingUpdate(
+        path: listings[12].path,
+        removed: false,
+        title: "Scroll Test 13 Fresh",
+        objective: "Fresh live objective",
+        version: "1.0.5",
+        updatedAt: 1_800_000_000
+      ))
+    pumpRunLoop(0.05)
+    guard model.page?.games?.first?.version == "1.0.5",
+      model.page?.games?.first?.title == "Scroll Test 13 Fresh",
+      model.cachedStore?.games?[12].version == "1.0.5"
+    else {
+      fail("live listing update did not refresh visited item page and cached store")
+    }
+    model.goBack()
+    model.openListing(listings[12])
+    pumpRunLoop(0.05)
+    guard model.page?.games?.first?.version == "1.0.5" else {
+      fail("reopening listing regressed to stale version")
+    }
 
     // 2. Corner mini-player dock -> browse Library -> expand -> quit.
     guard let starter = model.games.first(where: { $0.builtin == "star-catch" }) else {
@@ -1142,6 +1266,53 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard isFullscreenPlaying, player != nil, player?.docked == false else {
       fail("star-catch did not start fullscreen")
     }
+    // Running game update pill (with dismiss) & Shift+Tab overlay bar state publish cleanly.
+    stopGameUpdateWatch()
+    let fakeUpdate = PlayerView.GameUpdate(
+      version: "2.0.0", label: "Update v2.0.0", releaseKey: "2.0.0:rel:pay",
+      link: "https://games.iris.to/npub1testpub/game-1/play", path: "npub1testpub/game-1",
+      title: "Game 1", objective: "Play", updatedAt: 1_800_000_000)
+    session?.availableUpdate = fakeUpdate
+    pumpRunLoop(0.1)
+    guard session?.showFloatingUpdate == true, session?.availableUpdate?.label == "Update v2.0.0"
+    else {
+      fail("running game update state did not publish")
+    }
+    if let shotDir = ProcessInfo.processInfo.environment["IRIS_GAMES_SELFTEST_SCREENSHOT_DIR"],
+      let contentView = window.contentView
+    {
+      let dir = URL(fileURLWithPath: shotDir)
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      contentView.layoutSubtreeIfNeeded()
+      if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
+        if let png = rep.representation(using: .png, properties: [:]) {
+          try? png.write(to: dir.appendingPathComponent("macos-hud-update-pill.png"))
+        }
+      }
+    }
+    dismissGameUpdate()
+    guard session?.showFloatingUpdate == false, session?.availableUpdate != nil else {
+      fail("dismissing floating pill should hide pill while keeping Shift+Tab overlay update available")
+    }
+    if let shotDir = ProcessInfo.processInfo.environment["IRIS_GAMES_SELFTEST_SCREENSHOT_DIR"] {
+      showOverlay(.menu)
+      pumpRunLoop(0.15)
+      if let contentView = window.contentView {
+        let dir = URL(fileURLWithPath: shotDir)
+        contentView.layoutSubtreeIfNeeded()
+        if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+          contentView.cacheDisplay(in: contentView.bounds, to: rep)
+          if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: dir.appendingPathComponent("macos-overlay-update-bar.png"))
+          }
+        }
+      }
+      closeOverlay()
+      pumpRunLoop(0.05)
+    }
+    session?.availableUpdate = nil
+    session?.dismissedUpdateKey = ""
     dockPlayer()
     pumpRunLoop(0.15)
     guard docked, !isFullscreenPlaying, model.hasDockedGame,

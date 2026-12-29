@@ -136,6 +136,20 @@ struct Game {
     fps_frames: u32,
     fps: u32,
     last_voice_state: Option<(bool, bool)>,
+    available_update: Option<iris_games::game_watch::GameUpdateInfo>,
+    dismissed_update_key: String,
+    update_install: Option<PendingUpdateInstall>,
+}
+
+struct PendingUpdateInstall {
+    rx: Receiver<Result<serde_json::Value>>,
+    control: iris_games::app::LoadControl,
+}
+
+impl Drop for PendingUpdateInstall {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
 }
 
 struct StartedPlayer {
@@ -320,6 +334,40 @@ impl Game {
         self.frame.flags & 1 != 0
     }
 
+    fn show_floating_update(&self) -> bool {
+        let Some(update) = self.available_update.as_ref() else {
+            return false;
+        };
+        self.update_install.is_some() || self.dismissed_update_key != update.release_key
+    }
+
+    fn start_update_install(&mut self, library_root: &Path) {
+        if self.update_install.is_some() {
+            return;
+        }
+        let Some(link) = self.available_update.as_ref().map(|u| u.link.clone()) else {
+            return;
+        };
+        let control = iris_games::app::LoadControl::new("Updating game…", "Downloading release");
+        let worker_control = control.clone();
+        let root = library_root.to_path_buf();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("games-apply-update".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let res =
+                    iris_games::app::resolve_with_progress(&link, &root, Some(worker_control));
+                let _ = tx.send(res);
+            })
+            .is_ok()
+        {
+            self.update_install = Some(PendingUpdateInstall { rx, control });
+        } else {
+            self.ui.toast("Couldn’t load update. Try again.");
+        }
+    }
+
     fn from_started(
         started: StartedPlayer,
         sdl: &sdl3::Sdl,
@@ -341,6 +389,7 @@ impl Game {
         } else {
             None
         };
+        let available_update = started.player.game_update();
         Ok(Self {
             id: started.id,
             title: started.title,
@@ -366,6 +415,9 @@ impl Game {
             fps_frames: 0,
             fps: 0,
             last_voice_state: None,
+            available_update,
+            dismissed_update_key: String::new(),
+            update_install: None,
         })
     }
 
@@ -1490,63 +1542,77 @@ fn main() -> Result<()> {
         }
         panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
         let poll_social = lib.settings.friends.enabled() || panel.pending();
+        let watch_game_updating = game.as_ref().is_some_and(|g| g.update_install.is_some());
+        let watch_active =
+            lib.has_listing_watch() || game.as_ref().is_some_and(|g| !g.link.is_empty());
         // Block while idle. Catalog work happens off the window thread.
         let fullscreen_game = game.is_some() && !docked;
         let render_visible = visible && !surface_occluded;
         let first =
             if !fullscreen_game && launch.is_none() && (!redraw || (!render_visible && !smoke)) {
-            if let Some(active) = game.as_ref().filter(|g| g.player.status().is_some()) {
-                let wait = background_wait_ms(active.last.elapsed());
-                if wait > 0 {
-                    events.wait_event_timeout_ms(wait)
-                } else {
-                    None
-                }
-            } else if lib.busy() || pending_start.is_some() {
-                events.wait_event_timeout_ms(33)
-            } else if voice.is_testing() {
-                events.wait_event_timeout_ms(50)
-            } else if lib.issue.as_ref().is_some_and(|i| i.loading)
-                || lib.listing_sessions_loading
-                || folder_rx.is_some()
-            {
-                events.wait_event_timeout_ms(80)
-            } else if poll_social || lib.lobby.as_ref().is_some_and(|room| room.active()) {
-                events.wait_event_timeout_ms(160)
-            } else {
-                Some(events.wait_event())
-            }
-        } else if !smoke
-            && fullscreen_game
-            && let Some(active) = game.as_ref()
-            && (!focused
-                || !visible
-                || (active.ui.open() && !redraw && active.player.status().is_none()))
-        {
-            if active.player.status().is_none() {
-                if lib.issue.as_ref().is_some_and(|i| i.loading)
-                    || poll_social
-                    || active.ui.timeout().is_some()
+                if let Some(active) = game.as_ref().filter(|g| g.player.status().is_some()) {
+                    let wait = background_wait_ms(active.last.elapsed());
+                    if wait > 0 {
+                        events.wait_event_timeout_ms(wait)
+                    } else {
+                        None
+                    }
+                } else if lib.busy() || pending_start.is_some() {
+                    events.wait_event_timeout_ms(33)
+                } else if voice.is_testing() {
+                    events.wait_event_timeout_ms(50)
+                } else if lib.issue.as_ref().is_some_and(|i| i.loading)
+                    || lib.listing_sessions_loading
+                    || folder_rx.is_some()
+                    || watch_game_updating
                 {
-                    let wait = active
-                        .ui
-                        .timeout()
-                        .map_or(160, |d| d.as_millis().clamp(1, 160) as u32);
-                    events.wait_event_timeout_ms(wait)
+                    events.wait_event_timeout_ms(80)
+                } else if poll_social || lib.lobby.as_ref().is_some_and(|room| room.active()) {
+                    events.wait_event_timeout_ms(160)
+                } else if watch_active {
+                    events.wait_event_timeout_ms(400)
                 } else {
                     Some(events.wait_event())
                 }
-            } else {
-                let wait = background_wait_ms(active.last.elapsed());
-                if wait > 0 {
-                    events.wait_event_timeout_ms(wait)
+            } else if !smoke
+                && fullscreen_game
+                && let Some(active) = game.as_ref()
+                && (!focused
+                    || !visible
+                    || (active.ui.open() && !redraw && active.player.status().is_none()))
+            {
+                if active.player.status().is_none() {
+                    if lib.issue.as_ref().is_some_and(|i| i.loading)
+                        || poll_social
+                        || active.ui.timeout().is_some()
+                        || !active.link.is_empty()
+                    {
+                        let base = if active.update_install.is_some() {
+                            80
+                        } else if poll_social || lib.issue.as_ref().is_some_and(|i| i.loading) {
+                            160
+                        } else {
+                            400
+                        };
+                        let wait = active
+                            .ui
+                            .timeout()
+                            .map_or(base, |d| (d.as_millis().clamp(1, u128::from(base))) as u32);
+                        events.wait_event_timeout_ms(wait)
+                    } else {
+                        Some(events.wait_event())
+                    }
                 } else {
-                    None
+                    let wait = background_wait_ms(active.last.elapsed());
+                    if wait > 0 {
+                        events.wait_event_timeout_ms(wait)
+                    } else {
+                        None
+                    }
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let mut leave = false;
         let mut dock_game = false;
         for e in first.into_iter().chain(events.poll_iter().take(256)) {
@@ -1567,6 +1633,7 @@ fn main() -> Result<()> {
                     if action == notices::Action::ReturnToGame {
                         if docked && game.is_some() {
                             docked = false;
+                            lib.pause_listing_watch();
                             text.stop(&window);
                             redraw = true;
                         }
@@ -1816,6 +1883,16 @@ fn main() -> Result<()> {
                                 Action::WaitSlow => {
                                     g.ui.snooze_slow();
                                 }
+                                Action::ApplyUpdate => {
+                                    g.start_update_install(lib.library_root());
+                                }
+                                Action::DismissUpdate => {
+                                    if let Some(update) = g.available_update.as_ref()
+                                        && g.update_install.is_none()
+                                    {
+                                        g.dismissed_update_key = update.release_key.clone();
+                                    }
+                                }
                                 Action::Quit => {
                                     g.player.cancel();
                                     leave = true;
@@ -1920,6 +1997,16 @@ fn main() -> Result<()> {
                             Action::ClickToPlay => {
                                 if g.wants_pointer_lock() {
                                     mouse.set_relative_mouse_mode(&window, true);
+                                }
+                            }
+                            Action::ApplyUpdate => {
+                                g.start_update_install(lib.library_root());
+                            }
+                            Action::DismissUpdate => {
+                                if let Some(update) = g.available_update.as_ref()
+                                    && g.update_install.is_none()
+                                {
+                                    g.dismissed_update_key = update.release_key.clone();
                                 }
                             }
                             _ => match g.perform(action, &mut lib, &video) {
@@ -2037,8 +2124,13 @@ fn main() -> Result<()> {
                     let has_loading = lib.busy() || pending_start.is_some();
                     let has_mini = docked && game.is_some();
                     let is_fullscreen = window.fullscreen_state() != FullscreenType::Off;
-                    let layout =
-                        Layout::with_state(window.size(), &lib, has_loading, has_mini, is_fullscreen);
+                    let layout = Layout::with_state(
+                        window.size(),
+                        &lib,
+                        has_loading,
+                        has_mini,
+                        is_fullscreen,
+                    );
                     if escape_exits_fullscreen(&e, &lib, has_loading, is_fullscreen) {
                         window.set_fullscreen(false)?;
                         continue;
@@ -2131,6 +2223,7 @@ fn main() -> Result<()> {
                             Some(Hit::MiniExpand) => {
                                 if let Some(g) = game.as_ref() {
                                     docked = false;
+                                    lib.pause_listing_watch();
                                     text.stop(&window);
                                     window.set_title(&format!(
                                         "{}   ·   Shift+Tab   Game menu",
@@ -2177,6 +2270,7 @@ fn main() -> Result<()> {
         }
         if dock_game && let Some(g) = game.as_mut() {
             docked = true;
+            lib.resume_listing_watch();
             voice.set_ptt_held(false);
             g.overlay(Page::Hidden);
             g.input = Input::default();
@@ -2197,6 +2291,7 @@ fn main() -> Result<()> {
                     lib.notice = e.to_string()
                 }
             }
+            lib.resume_listing_watch();
             chat.close();
             lib.settings.friends.focus(None);
             window.set_title("Iris Games")?;
@@ -2207,6 +2302,76 @@ fn main() -> Result<()> {
         }
         redraw |= lib.settings.poll_profile_names();
         redraw |= lib.settings.friends.poll();
+        if lib.poll_listing_watch() {
+            redraw = true;
+        }
+        if let Some(g) = game.as_mut() {
+            let next_update = g.player.game_update();
+            if g.available_update != next_update {
+                let prev_key = g.available_update.as_ref().map(|u| u.release_key.clone());
+                if let Some(ref info) = next_update {
+                    if !g.dismissed_update_key.is_empty()
+                        && g.dismissed_update_key != info.release_key
+                    {
+                        g.dismissed_update_key.clear();
+                    }
+                    if prev_key.as_deref() != Some(info.release_key.as_str()) {
+                        lib.apply_listing_update(&iris_games::game_watch::ListingUpdate {
+                            path: info.path.clone(),
+                            removed: false,
+                            title: info.title.clone(),
+                            objective: info.objective.clone(),
+                            version: info.version.clone(),
+                            updated_at: info.updated_at,
+                            head_id: String::new(),
+                            release_id: String::new(),
+                            payload: String::new(),
+                        });
+                    }
+                } else {
+                    g.dismissed_update_key.clear();
+                }
+                g.available_update = next_update;
+                redraw = true;
+            }
+            if let Some(pending) = g.update_install.as_ref() {
+                match pending.rx.try_recv() {
+                    Ok(Ok(data)) => {
+                        g.update_install = None;
+                        let next_mode = if g.mode.starts_with("#join=")
+                            || g.mode.starts_with("#world=")
+                            || g.mode == "solo"
+                        {
+                            g.mode.clone()
+                        } else {
+                            String::new()
+                        };
+                        match lib.open_resolved_update(data, next_mode) {
+                            Ok(next_launch) => {
+                                launch = Some(next_launch);
+                                docked = false;
+                                voice.stop_all();
+                                if let Some(mut old) = game.take() {
+                                    old.player.deactivate_host_autostart();
+                                    let _ = old.player.save();
+                                }
+                                presenter.renderer().clear_game();
+                            }
+                            Err(err) => {
+                                g.ui.toast(err.to_string());
+                            }
+                        }
+                        redraw = true;
+                    }
+                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                        g.update_install = None;
+                        g.ui.toast("Couldn’t load update. Try again.");
+                        redraw = true;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+        }
         if !smoke {
             let cur_update_prefs = (
                 lib.settings.prefs.auto_check_updates,
@@ -2294,6 +2459,7 @@ fn main() -> Result<()> {
                             started.player.set_social_graph_account(
                                 lib.settings.prefs.account().map(|p| p.npub.as_str()),
                             );
+                            lib.pause_listing_watch();
                             chat.close();
                             lib.settings.friends.focus(None);
                             text.stop(&window);
@@ -2348,6 +2514,7 @@ fn main() -> Result<()> {
                 && next.mode.is_empty()
             {
                 docked = false;
+                lib.pause_listing_watch();
                 chat.close();
                 lib.settings.friends.focus(None);
                 text.stop(&window);
@@ -2401,6 +2568,7 @@ fn main() -> Result<()> {
                     started.player.set_social_graph_account(
                         lib.settings.prefs.account().map(|p| p.npub.as_str()),
                     );
+                    lib.pause_listing_watch();
                     chat.close();
                     lib.settings.friends.focus(None);
                     text.stop(&window);
@@ -2607,9 +2775,10 @@ fn main() -> Result<()> {
                     } else {
                         "Connecting to players…"
                     };
-                    active.frame.hud.extend(
-                        menu::waiting(step_size, &font, &active.title, message).hud,
-                    );
+                    active
+                        .frame
+                        .hud
+                        .extend(menu::waiting(step_size, &font, &active.title, message).hud);
                 }
                 if rendered_tick {
                     active.sample_fps(start);
@@ -2626,6 +2795,7 @@ fn main() -> Result<()> {
                         .extend(chat.frame(&lib, step_size, &font, &active.ui.players).hud);
                 } else if active.ui.open()
                     || slow_banner
+                    || active.show_floating_update()
                     || active.ui.timeout().is_some()
                     || (lib.settings.prefs.show_fps && active.fps > 0)
                     || lib.settings.prefs.show_overlay_hint
@@ -2640,6 +2810,9 @@ fn main() -> Result<()> {
                                     .as_ref()
                                     .is_some_and(|s| s.connected && overlay::count(s) > 1))))
                 {
+                    let update_snapshot = active.available_update.clone();
+                    let show_floating_update = active.show_floating_update();
+                    let updating = active.update_install.is_some();
                     overlay::draw(
                         active,
                         &lib,
@@ -2658,6 +2831,9 @@ fn main() -> Result<()> {
                                 mic_no_signal: voice.mic_no_signal(),
                             },
                             voice_error: voice.error.as_deref(),
+                            update: update_snapshot.as_ref(),
+                            show_floating_update,
+                            updating,
                         },
                     );
                 }
@@ -2916,9 +3092,17 @@ fn main() -> Result<()> {
                     let mini_sub;
                     let mini = if docked && let Some(active) = game.as_ref() {
                         let st = active.player.status();
-                        mini_sub = match st.as_ref() {
-                            Some(s) => overlay::label(s),
-                            None => "Paused  ·  Click to resume".into(),
+                        mini_sub = if let Some(update) = active.available_update.as_ref() {
+                            if active.update_install.is_some() {
+                                "Updating game…".into()
+                            } else {
+                                format!("{}  ·  Click to resume", update.label)
+                            }
+                        } else {
+                            match st.as_ref() {
+                                Some(s) => overlay::label(s),
+                                None => "Paused  ·  Click to resume".into(),
+                            }
                         };
                         Some(menu::MiniPlayerInfo {
                             title: &active.title,
@@ -3235,6 +3419,9 @@ mod tests {
             fps_start: None,
             fps_frames: 0,
             fps: 0,
+            available_update: None,
+            dismissed_update_key: String::new(),
+            update_install: None,
         };
         assert!(!game.has_rendered_frame());
 
@@ -3639,8 +3826,16 @@ mod tests {
             which: 0,
             raw: 0,
         };
-        assert!(is_fullscreen_shortcut(&key_event(Key::F11, Mod::NOMOD, false)));
-        assert!(!is_fullscreen_shortcut(&key_event(Key::F11, Mod::NOMOD, true)));
+        assert!(is_fullscreen_shortcut(&key_event(
+            Key::F11,
+            Mod::NOMOD,
+            false
+        )));
+        assert!(!is_fullscreen_shortcut(&key_event(
+            Key::F11,
+            Mod::NOMOD,
+            true
+        )));
         assert!(is_fullscreen_shortcut(&key_event(
             Key::Return,
             Mod::LALTMOD,

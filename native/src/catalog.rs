@@ -9,7 +9,9 @@ use crate::{
     store::{Reader, game_address, game_like_target},
 };
 use anyhow::{Context, Result, bail, ensure};
-use nostr::{Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32};
+use nostr::{
+    Alphabet, Event, Filter, Kind, PublicKey, SingleLetterTag, Timestamp, nips::nip19::ToBech32,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -18,11 +20,12 @@ use std::{
 };
 
 const TARGET: &str = "iris-game-v1";
-struct Listing {
-    event: Event,
-    name: String,
-    payload: String,
-    release: Value,
+#[derive(Clone)]
+pub(crate) struct Listing {
+    pub(crate) event: Event,
+    pub(crate) name: String,
+    pub(crate) payload: String,
+    pub(crate) release: Value,
 }
 fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     let mut tags = event
@@ -84,7 +87,7 @@ fn card_includes_version_and_updated_at() {
     assert_eq!(card["updatedAt"], 1_797_153_200u64);
 }
 
-fn is_deleted_listing_event(event: &Event) -> bool {
+pub(crate) fn is_deleted_listing_event(event: &Event) -> bool {
     if event.kind != Kind::from(32267) || event.content.len() > 16_384 || event.tags.len() > 100 {
         return false;
     }
@@ -115,7 +118,7 @@ fn is_deleted_listing_event(event: &Event) -> bool {
     }
 }
 
-fn is_newer_addressable(candidate: &Event, current: &Event) -> bool {
+pub(crate) fn is_newer_addressable(candidate: &Event, current: &Event) -> bool {
     candidate.created_at > current.created_at
         || (candidate.created_at == current.created_at && candidate.id < current.id)
 }
@@ -127,9 +130,7 @@ fn select_latest_listings(
 ) -> Vec<Listing> {
     let mut latest: HashMap<(PublicKey, String), Event> = HashMap::new();
     for event in events {
-        if event.kind != Kind::from(32267)
-            || event.content.len() > 16_384
-            || event.tags.len() > 100
+        if event.kind != Kind::from(32267) || event.content.len() > 16_384 || event.tags.len() > 100
         {
             continue;
         }
@@ -164,7 +165,7 @@ fn select_latest_listings(
 }
 
 impl Listing {
-    fn select(event: Event, name: String, version: Option<&str>) -> Option<Self> {
+    pub(crate) fn select(event: Event, name: String, version: Option<&str>) -> Option<Self> {
         if is_deleted_listing_event(&event) {
             return None;
         }
@@ -200,20 +201,43 @@ impl Listing {
             release: release.clone(),
         })
     }
-    fn title(&self) -> &str {
+    pub(crate) fn title(&self) -> &str {
         tag(&self.event, "name")
             .filter(|s| label(s, 120))
             .unwrap_or(&self.name)
     }
-    fn card(&self, publisher: &str, cover: Option<String>) -> Value {
-        let title = self.title();
+    pub(crate) fn description(&self) -> String {
         let head = serde_json::from_str::<Value>(&self.event.content).ok();
-        let description = head
-            .as_ref()
+        head.as_ref()
             .and_then(|v| v["description"].as_str())
             .or_else(|| tag(&self.event, "summary"))
             .filter(|s| label(s, 500))
-            .unwrap_or("");
+            .unwrap_or("")
+            .to_owned()
+    }
+    pub(crate) fn version(&self) -> &str {
+        self.release["version"].as_str().unwrap_or_default()
+    }
+    pub(crate) fn release_id(&self) -> &str {
+        self.release["id"].as_str().unwrap_or_default()
+    }
+    pub(crate) fn updated_at(&self) -> u64 {
+        self.event.created_at.as_secs()
+    }
+    pub(crate) fn release_meta(&self) -> crate::game_watch::ReleaseMeta {
+        crate::game_watch::ReleaseMeta {
+            author: self.event.pubkey.to_hex(),
+            name: self.name.clone(),
+            version: self.version().to_owned(),
+            release_id: self.release_id().to_owned(),
+            payload: self.payload.clone(),
+            head_id: self.event.id.to_hex(),
+            updated_at: self.updated_at(),
+        }
+    }
+    fn card(&self, publisher: &str, cover: Option<String>) -> Value {
+        let title = self.title();
+        let description = self.description();
         json!({"title":title,"cover":cover,"publisher":publisher,"objective":description,"path":format!("{}/{}",self.event.pubkey.to_bech32().unwrap(),self.name),"version":self.release["version"],"updatedAt":self.event.created_at.as_secs()})
     }
     async fn pin(&self, reader: &Reader) -> Result<String> {
@@ -260,7 +284,24 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
         Some(name) => filter.identifier(name),
         None => filter.hashtag("iris-game"),
     };
-    select_latest_listings(r.query(filter).await, a.version.as_deref(), limit)
+    let mut events = r.query(filter).await;
+    if !untargeted {
+        events.extend(crate::game_watch::cached_verified_heads(
+            a.author,
+            a.name.as_deref(),
+        ));
+    }
+    let listings = select_latest_listings(events, a.version.as_deref(), limit);
+    if !untargeted {
+        for listing in &listings {
+            crate::game_watch::record_verified_head(
+                listing.event.pubkey,
+                &listing.name,
+                listing.event.clone(),
+            );
+        }
+    }
+    listings
 }
 
 #[test]
@@ -626,46 +667,74 @@ pub async fn resolve(
             json!({"title":title,"path":a.path(),"featured":featured,"games":games.iter().zip(covers).map(|(g,c)|g.card(&names[&g.event.pubkey],c)).collect::<Vec<_>>()}),
         );
     }
-    let mut public_head = None;
-    let (pin, pkg) = if let Some(pin) = &a.pin {
+    let (pkg, link) = if let Some(pin) = &a.pin {
         if let Some(c) = control {
             c.set_stage("Verifying package…", "Checking file manifest");
         }
         let pkg = haps::package_with_progress(r, pin, None, None, control).await?;
-        (pin.clone(), pkg)
+        check_cancel()?;
+        if let Some(c) = control {
+            c.set_stage(
+                format!("Installing {}…", pkg.manifest.title),
+                "Saving verified files to library",
+            );
+        }
+        pkg.install(library)?;
+        (pkg, format!("https://games.iris.to/#/{pin}"))
     } else {
         let Some(game) = games.pop() else {
             bail!("Game release unavailable")
         };
-        check_cancel()?;
-        if let Some(c) = control {
-            c.set_stage(
-                format!("Loading {}…", game.title()),
-                "Verifying signed release",
-            );
-        }
-        r.load_author_blossom_servers(game.event.pubkey).await;
-        if game.event.tags.iter().any(|t| {
-            t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game")
-        }) {
-            r.track_release();
-            public_head = Some(game.event.clone());
-        }
-        let pin = game.pin(r).await?;
-        check_cancel()?;
-        if public_head.is_some() {
-            r.allow_public_blocks();
-        }
-        let pkg = haps::package_with_progress(
-            r,
-            &pin,
-            Some(&game.payload),
-            Some(game.event.pubkey.to_hex()),
-            control,
-        )
-        .await?;
-        (pin, pkg)
+        install_listing(r, &game, library, control).await?
     };
+    Ok(
+        json!({"id":pkg.id,"title":pkg.manifest.title,"manifest":pkg.manifest,"games":[],"link":link,"session":a.session,
+        "peerBlocks":r.hits.load(Ordering::Relaxed)}),
+    )
+}
+
+pub(crate) async fn install_listing(
+    r: &Reader,
+    game: &Listing,
+    library: &Path,
+    control: Option<&crate::app::LoadControl>,
+) -> Result<(crate::package::Package, String)> {
+    let check_cancel = || -> Result<()> {
+        if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+            bail!("Cancelled");
+        }
+        Ok(())
+    };
+    check_cancel()?;
+    if let Some(c) = control {
+        c.set_stage(
+            format!("Loading {}…", game.title()),
+            "Verifying signed release",
+        );
+    }
+    r.load_author_blossom_servers(game.event.pubkey).await;
+    let public_head = game
+        .event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().is_some_and(|k| k == "t") && t.content() == Some("iris-game"))
+        .then(|| {
+            r.track_release();
+            game.event.clone()
+        });
+    let pin = game.pin(r).await?;
+    check_cancel()?;
+    if public_head.is_some() {
+        r.allow_public_blocks();
+    }
+    let pkg = haps::package_with_progress(
+        r,
+        &pin,
+        Some(&game.payload),
+        Some(game.event.pubkey.to_hex()),
+        control,
+    )
+    .await?;
     check_cancel()?;
     if let Some(c) = control {
         c.set_stage(
@@ -674,18 +743,20 @@ pub async fn resolve(
         );
     }
     pkg.install(library)?;
+    if let Err(err) =
+        crate::game_watch::save_installed_release(library, &pkg.id, &game.release_meta())
+    {
+        eprintln!("iris-games: could not record installed release metadata: {err}");
+    }
     if let Some(head) = public_head
         && r.remember_release(&head, library, &pkg.id).is_err()
     {
         eprintln!("iris-games: could not index public release for sharing");
     }
-    let link = if a.name.is_some() && a.pin.is_none() {
-        format!("https://games.iris.to/{}/play", a.path())
-    } else {
-        format!("https://games.iris.to/#/{pin}")
-    };
-    Ok(
-        json!({"id":pkg.id,"title":pkg.manifest.title,"manifest":pkg.manifest,"games":[],"link":link,"session":a.session,
-        "peerBlocks":r.hits.load(Ordering::Relaxed)}),
-    )
+    let link = format!(
+        "https://games.iris.to/{}/{}/play",
+        game.event.pubkey.to_bech32()?,
+        game.name
+    );
+    Ok((pkg, link))
 }

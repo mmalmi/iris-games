@@ -315,6 +315,13 @@ final class PlayerView: NSView {
     let message: ChatMessage?
     let error: String?
   }
+  struct GameUpdate: Decodable, Equatable {
+    let version, label, releaseKey, link, path, title, objective: String
+    let updatedAt: UInt64
+  }
+  private struct StatusEnvelope: Decodable {
+    let gameUpdate: GameUpdate?
+  }
   struct Multiplayer: Decodable, Equatable {
     let detail, invite, access, worldMode: String
     let connected, listed, world: Bool
@@ -401,6 +408,11 @@ final class PlayerView: NSView {
     let mode = playerRowsMode?() ?? 0
     let data = Data(takeString(iris_status(player, mode)).utf8)
     return try? JSONDecoder().decode(Multiplayer.self, from: data)
+  }
+  func currentGameUpdate() -> GameUpdate? {
+    guard let player else { return nil }
+    let data = Data(takeString(iris_status(player, 0)).utf8)
+    return (try? JSONDecoder().decode(StatusEnvelope.self, from: data))?.gameUpdate
   }
   func chatMessages() -> (UInt64, [ChatMessage]) {
     guard let player else { return (0, []) }

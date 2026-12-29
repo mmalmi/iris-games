@@ -50,12 +50,32 @@ struct Game: Identifiable, Codable {
     canonicalLink.flatMap(URL.init(string:))
   }
 }
+struct ListingUpdate: Equatable {
+  let path: String
+  let removed: Bool
+  let title: String
+  let objective: String
+  let version: String
+  let updatedAt: UInt64
+}
 struct Listing: Decodable, Identifiable {
   let title, objective, publisher, path, version: String
   let updatedAt: UInt64?
   let coverImage: NSImage?
   var id: String { path }
   enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, updatedAt, cover }
+  init(
+    title: String, objective: String, publisher: String, path: String, version: String,
+    updatedAt: UInt64?, coverImage: NSImage?
+  ) {
+    self.title = title
+    self.objective = objective
+    self.publisher = publisher
+    self.path = path
+    self.version = version
+    self.updatedAt = updatedAt
+    self.coverImage = coverImage
+  }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     title = try c.decode(String.self, forKey: .title)
@@ -65,6 +85,18 @@ struct Listing: Decodable, Identifiable {
     version = try c.decode(String.self, forKey: .version)
     updatedAt = try c.decodeIfPresent(UInt64.self, forKey: .updatedAt)
     coverImage = try c.decodeIfPresent(Data.self, forKey: .cover).flatMap(NSImage.init(data:))
+  }
+
+  func applying(_ update: ListingUpdate) -> Listing {
+    Listing(
+      title: update.title.isEmpty ? title : update.title,
+      objective: update.objective,
+      publisher: publisher,
+      path: path,
+      version: update.version.isEmpty ? version : update.version,
+      updatedAt: update.updatedAt > 0 ? update.updatedAt : updatedAt,
+      coverImage: coverImage
+    )
   }
 
   var updatedLabel: String? {
@@ -179,7 +211,9 @@ final class Library: ObservableObject {
   @Published var busy: String?
   @Published var error: String?
   @Published var join: (Game, String)?
-  @Published var active: Game?
+  @Published var active: Game? {
+    didSet { syncListingWatch() }
+  }
   @Published var hasDockedGame = false
   @Published var selected = 0
   @Published private(set) var selectionScrollTick = 0
@@ -193,7 +227,192 @@ final class Library: ObservableObject {
   private(set) var cachedActivity: Response?
   private var cachedPages: [String: Response] = [:]
   private var cachedListingSessions: [String: [Activity]] = [:]
+  private var listingRefreshGeneration = 0
+  private static let listingRefresher = DispatchQueue(
+    label: "to.iris.games.listing-refresh", qos: .utility)
   private let maxHistory = 40
+
+  private func syncListingWatch() {
+    listingRefreshGeneration &+= 1
+    guard active == nil, busy == nil, let page, page.activity == nil,
+      let path = page.path, path.contains("/"),
+      ProcessInfo.processInfo.environment["IRIS_GAMES_TEST_HOME"] == nil
+    else {
+      return
+    }
+    let gen = listingRefreshGeneration
+    Self.listingRefresher.async { [weak self] in
+      guard let fresh = try? Self.request("resolve", path), fresh.error == nil else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.listingRefreshGeneration == gen else { return }
+        if let updated = fresh.games?.first(where: { $0.path == path }) {
+          self.applyListing(updated)
+        } else if fresh.games?.isEmpty == true {
+          self.applyListingUpdate(
+            ListingUpdate(
+              path: path, removed: true, title: "", objective: "", version: "", updatedAt: 0))
+        }
+      }
+    }
+  }
+
+  private static func updatingResponse(_ response: Response, with fresh: Listing) -> Response? {
+    guard let games = response.games else { return nil }
+    var changed = false
+    var nextGames: [Listing] = []
+    nextGames.reserveCapacity(games.count)
+    for item in games {
+      if item.path == fresh.path {
+        let newer =
+          (fresh.updatedAt ?? 0) > (item.updatedAt ?? 0)
+          || ((fresh.updatedAt ?? 0) == (item.updatedAt ?? 0)
+            && (fresh.version != item.version || fresh.title != item.title
+              || fresh.objective != item.objective))
+        if newer {
+          changed = true
+          nextGames.append(
+            Listing(
+              title: fresh.title,
+              objective: fresh.objective,
+              publisher: fresh.publisher.isEmpty ? item.publisher : fresh.publisher,
+              path: fresh.path,
+              version: fresh.version,
+              updatedAt: fresh.updatedAt ?? item.updatedAt,
+              coverImage: fresh.coverImage ?? item.coverImage
+            ))
+        } else {
+          nextGames.append(item)
+        }
+      } else {
+        nextGames.append(item)
+      }
+    }
+    guard changed else { return nil }
+    let nextTitle = response.path == fresh.path ? fresh.title : response.title
+    return Response(
+      activity: response.activity,
+      error: response.error,
+      title: nextTitle,
+      id: response.id,
+      link: response.link,
+      path: response.path,
+      session: response.session,
+      games: nextGames,
+      featured: response.featured,
+      manifest: response.manifest,
+      peerBlocks: response.peerBlocks
+    )
+  }
+
+  func applyListing(_ fresh: Listing) {
+    if let store = cachedStore, let updated = Self.updatingResponse(store, with: fresh) {
+      cachedStore = updated
+    }
+    if let cached = cachedPages[fresh.path] {
+      if let updated = Self.updatingResponse(cached, with: fresh) {
+        cachedPages[fresh.path] = updated
+      }
+    } else {
+      cachedPages[fresh.path] = Response(title: fresh.title, path: fresh.path, games: [fresh])
+    }
+    for (key, cached) in cachedPages where key != fresh.path {
+      if let updated = Self.updatingResponse(cached, with: fresh) {
+        cachedPages[key] = updated
+      }
+    }
+    for idx in history.indices {
+      if let entryPage = history[idx].page,
+        let updated = Self.updatingResponse(entryPage, with: fresh)
+      {
+        history[idx].page = updated
+      }
+    }
+    if let currentPage = page, let updated = Self.updatingResponse(currentPage, with: fresh) {
+      page = updated
+    }
+  }
+
+  private static func updatingResponse(_ response: Response, with update: ListingUpdate) -> Response? {
+    guard let games = response.games else { return nil }
+    var changed = false
+    var nextGames: [Listing] = []
+    nextGames.reserveCapacity(games.count)
+    for item in games {
+      if item.path == update.path {
+        changed = true
+        if !update.removed {
+          nextGames.append(item.applying(update))
+        }
+      } else {
+        nextGames.append(item)
+      }
+    }
+    guard changed else { return nil }
+    let nextTitle: String? =
+      if response.path == update.path, !update.removed, !update.title.isEmpty {
+        update.title
+      } else {
+        response.title
+      }
+    let nextFeatured: [Int]? = update.removed ? nil : response.featured
+    return Response(
+      activity: response.activity,
+      error: response.error,
+      title: nextTitle,
+      id: response.id,
+      link: response.link,
+      path: response.path,
+      session: response.session,
+      games: nextGames,
+      featured: nextFeatured,
+      manifest: response.manifest,
+      peerBlocks: response.peerBlocks
+    )
+  }
+
+  func applyListingUpdate(_ update: ListingUpdate) {
+    if let store = cachedStore, let updated = Self.updatingResponse(store, with: update) {
+      cachedStore = updated
+    }
+    if update.removed {
+      cachedPages.removeValue(forKey: update.path)
+    } else if let cached = cachedPages[update.path],
+      let updated = Self.updatingResponse(cached, with: update)
+    {
+      cachedPages[update.path] = updated
+    }
+    for (key, cached) in cachedPages where key != update.path {
+      if let updated = Self.updatingResponse(cached, with: update) {
+        cachedPages[key] = updated
+      }
+    }
+    for idx in history.indices {
+      if let entryPage = history[idx].page,
+        let updated = Self.updatingResponse(entryPage, with: update)
+      {
+        history[idx].page = updated
+      }
+    }
+    if let currentPage = page, let updated = Self.updatingResponse(currentPage, with: update) {
+      page = updated
+    }
+  }
+
+  func installResolvedGame(id: String, manifest: Manifest, link: String?) -> Game? {
+    let game = Game(id: id, manifest: manifest, link: link, builtin: nil)
+    if !games.contains(where: { $0.id == id && $0.builtin != nil }) {
+      games.removeAll { $0.id == id }
+      games.insert(game, at: 0)
+      do {
+        try JSONEncoder().encode(games.filter { $0.builtin == nil })
+          .write(to: Self.index, options: .atomic)
+      } catch {
+        self.error = "Could not save your library."
+        return nil
+      }
+    }
+    return game
+  }
 
   func moveSelection(_ delta: Int, count: Int) {
     guard count > 0 else { return }
@@ -329,6 +548,7 @@ final class Library: ObservableObject {
         self.scrollToTopTick &+= 1
       }
       syncHistoryFlags()
+      syncListingWatch()
       return
     }
     if historyIndex >= 0 && historyIndex + 1 < history.count {
@@ -349,6 +569,7 @@ final class Library: ObservableObject {
     self.selected = selected
     self.currentEntryID = entry.id
     syncHistoryFlags()
+    syncListingWatch()
   }
 
   private func applyHistoryEntry(at index: Int) {
@@ -366,6 +587,7 @@ final class Library: ObservableObject {
     selected = entry.selected
     currentEntryID = entry.id
     syncHistoryFlags()
+    syncListingWatch()
   }
 
   func goBack() {
@@ -383,7 +605,13 @@ final class Library: ObservableObject {
     requestID = UUID()
     busy = nil
     error = nil
-    let detail = Response(title: game.title, path: game.path, games: [game])
+    let candidates = [
+      game,
+      cachedStore?.games?.first(where: { $0.path == game.path }),
+      cachedPages[game.path]?.games?.first(where: { $0.path == game.path }),
+    ].compactMap { $0 }
+    let freshest = candidates.max(by: { ($0.updatedAt ?? 0) < ($1.updatedAt ?? 0) }) ?? game
+    let detail = Response(title: freshest.title, path: freshest.path, games: [freshest])
     pushEntry(showingStore: true, section: "", page: detail)
   }
 
@@ -639,6 +867,7 @@ final class Library: ObservableObject {
             self.page = result
             self.saveCurrentEntry()
             self.syncHistoryFlags()
+            self.syncListingWatch()
           } else {
             self.pushEntry(showingStore: nextStore, section: targetSection, page: result)
           }

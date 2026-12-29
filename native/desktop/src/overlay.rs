@@ -27,6 +27,9 @@ pub struct HudContext<'a> {
     pub slow_banner: bool,
     pub voice: VoiceSnapshot,
     pub voice_error: Option<&'a str>,
+    pub update: Option<&'a iris_games::game_watch::GameUpdateInfo>,
+    pub show_floating_update: bool,
+    pub updating: bool,
 }
 
 // HUD colors are ABGR.
@@ -116,6 +119,8 @@ pub enum Action {
     ChatSend,
     ClickToPlay,
     WaitSlow,
+    ApplyUpdate,
+    DismissUpdate,
 }
 
 pub struct Overlay {
@@ -1261,6 +1266,48 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         );
         ui.hits.clear();
         let mut painter = Painter { p, ui };
+        let content_top = if let Some(update) = ctx.update {
+            let bar_y = header + 42.;
+            let bar_h = if compact { 34. } else { 42. };
+            let bar_w = w - 2. * margin;
+            let bar_rect = [margin, bar_y, bar_w, bar_h];
+            painter.p.card(bar_rect, PANEL, 14);
+            painter.p.round_outline(bar_rect, 0x5578ffd5, 14);
+            painter
+                .p
+                .center_icon([margin + 10., bar_y, 20., bar_h], 15., Icon::Refresh, LIME);
+            let action_label = if ctx.updating {
+                "Updating…"
+            } else {
+                update.label.as_str()
+            };
+            let btn_w = (painter.p.measure(13.5, action_label) + 28.).clamp(112., 184.);
+            let btn_h = bar_h - 10.;
+            let btn_rect = [margin + bar_w - btn_w - 6., bar_y + 5., btn_w, btn_h];
+            let copy = if ctx.updating {
+                "Updating game…"
+            } else {
+                "New version available"
+            };
+            painter.p.strong(
+                margin + 36.,
+                painter.p.text_top(bar_y + bar_h * 0.5, 13.5),
+                13.5,
+                WHITE,
+                copy,
+                (bar_w - btn_w - 50.).max(80.),
+            );
+            painter.button(
+                Action::ApplyUpdate,
+                btn_rect,
+                action_label,
+                "",
+                !ctx.updating,
+            );
+            bar_y + bar_h + if compact { 8. } else { 14. }
+        } else {
+            header + 47.
+        };
         let mut actions = vec![(Action::Resume, "Resume", "Esc")];
         if status.is_some() {
             actions.push((
@@ -1310,8 +1357,12 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         }
         actions.push((Action::Library, "Back to library", "F1"));
         actions.push((Action::Quit, "Quit game", ""));
-        let stride = if compact { 33. } else { 48. };
-        let mut top = ((h - stride * actions.len() as f32 - 86.) * 0.5).max(header + 47.);
+        let stride = if compact {
+            if ctx.update.is_some() { 30. } else { 33. }
+        } else {
+            48.
+        };
+        let mut top = ((h - stride * actions.len() as f32 - 86.) * 0.5).max(content_top);
         painter.p.strong(
             margin + 4.,
             top,
@@ -1459,8 +1510,8 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                     _ => 270.,
                 },
             }
-            .min(h - if compact { 76. } else { 142. });
-            let y = ((h - height) * 0.5).max(header + 47.);
+            .min((h - content_top - if compact { 14. } else { 62. }).max(180.));
+            let y = ((h - height) * 0.5).max(content_top);
             painter.p.card([left, y, width, height], PANEL, 18);
             let area = [left + 16., y + 16., width - 32., height - 32.];
             if page == Page::Controls {
@@ -1545,6 +1596,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 ));
             }
         }
+        let mut top_right_y = 10.;
         let share = iris_games::store::bandwidth::sharing_snapshot();
         if share.high_bandwidth {
             let text = format!(
@@ -1557,12 +1609,20 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 .map(|ch| font.metrics(ch, 12.).advance_width)
                 .sum::<f32>();
             let pill_w = tw + 22.;
-            let rect = [w - pill_w - 10., 10., pill_w, 24.];
+            let rect = [w - pill_w - 10., top_right_y, pill_w, 24.];
             p.pill(rect, 0xd8190b08);
-            p.strong(rect[0] + 11., 15., 12., 0xff24bffb, &text, tw + 4.);
+            p.strong(
+                rect[0] + 11.,
+                top_right_y + 5.,
+                12.,
+                0xff24bffb,
+                &text,
+                tw + 4.,
+            );
             if !ctx.locked {
                 ui.hud_hits.push((Action::ToggleSharingPause, rect));
             }
+            top_right_y += 30.;
         }
         if status.is_some() && lib.settings.prefs.hud_chat {
             let recent: &[ChatMessage] = if ui.chat_messages.len() > 3 {
@@ -1629,7 +1689,6 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 }
             }
         }
-        let mut top_right_y = 10.;
         if let Some(st) = status
             && st.connected
             && lib.settings.prefs.show_players
@@ -1715,6 +1774,55 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 ui.hud_hits.push((Action::Page(Page::Multiplayer), rect));
             }
             top_right_y += card_h + 6.;
+        }
+        if ctx.show_floating_update
+            && let Some(update) = ctx.update
+        {
+            let pill_text = if ctx.updating {
+                "Updating…".to_owned()
+            } else if ctx.locked {
+                format!("{}  ·  Shift+Tab", update.label)
+            } else {
+                update.label.clone()
+            };
+            let show_dismiss = !ctx.updating;
+            let dismiss_w = if show_dismiss { 26. } else { 0. };
+            let text_w: f32 = pill_text
+                .chars()
+                .map(|ch| font.metrics(ch, 12.).advance_width)
+                .sum();
+            let main_w = (text_w + 36.).min((w - 40. - dismiss_w).max(110.));
+            let total_w = main_w + if show_dismiss { dismiss_w + 4. } else { 0. };
+            let main_rect = [w - total_w - 10., top_right_y, main_w, 26.];
+            p.pill(main_rect, 0xde190b08);
+            p.round_outline(main_rect, 0x8878ffd5, 13);
+            p.center_icon(
+                [main_rect[0] + 6., top_right_y, 18., 26.],
+                13.,
+                Icon::Refresh,
+                LIME,
+            );
+            p.strong(
+                main_rect[0] + 25.,
+                top_right_y + 6.,
+                12.,
+                WHITE,
+                &pill_text,
+                main_w - 32.,
+            );
+            if !ctx.locked && !ctx.updating {
+                ui.hud_hits.push((Action::ApplyUpdate, main_rect));
+            }
+            if show_dismiss {
+                let dismiss_rect = [w - dismiss_w - 10., top_right_y, dismiss_w, 26.];
+                p.pill(dismiss_rect, 0xd4190b08);
+                p.round_outline(dismiss_rect, 0x5578ffd5, 13);
+                p.center_icon(dismiss_rect, 11., Icon::Close, MUTED);
+                if !ctx.locked {
+                    ui.hud_hits.push((Action::DismissUpdate, dismiss_rect));
+                }
+            }
+            top_right_y += 32.;
         }
         if status.is_some() && ctx.voice.capturing {
             let (label, bg, fg) = if ctx.voice.mic_no_signal {
@@ -2153,7 +2261,12 @@ impl Game {
                 return lib.relaunch(&self.id, mode).map(Some);
             }
             Action::WaitSlow => self.ui.snooze_slow(),
-            Action::Messages | Action::Library | Action::Quit | Action::Fullscreen => {
+            Action::ApplyUpdate
+            | Action::DismissUpdate
+            | Action::Messages
+            | Action::Library
+            | Action::Quit
+            | Action::Fullscreen => {
                 unreachable!("window command")
             }
         }
@@ -2204,8 +2317,21 @@ mod tests {
             fps_start: None,
             fps_frames: 0,
             fps: 0,
+            available_update: None,
+            dismissed_update_key: String::new(),
+            update_install: None,
         };
         let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        let sample_update = iris_games::game_watch::GameUpdateInfo {
+            version: "1.2.3".into(),
+            label: "Update v1.2.3".into(),
+            release_key: "1.2.3:rel:pay".into(),
+            link: "https://games.iris.to/npub1a/game/play".into(),
+            path: "npub1a/game".into(),
+            title: "Local game".into(),
+            objective: "Play".into(),
+            updated_at: 1_800_000_000,
+        };
         for size in [(680, 460), (950, 510), (1024, 680), (1920, 1080)] {
             for page in [Page::Menu, Page::Chat, Page::Multiplayer, Page::Controls] {
                 game.overlay(page);
@@ -2223,9 +2349,18 @@ mod tests {
                         slow_banner: false,
                         voice: VoiceSnapshot::default(),
                         voice_error: None,
+                        update: Some(&sample_update),
+                        show_floating_update: false,
+                        updating: false,
                     },
                 );
                 assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Resume));
+                assert!(
+                    game.ui
+                        .hits
+                        .iter()
+                        .any(|(id, _)| *id == Action::ApplyUpdate)
+                );
                 if page == Page::Multiplayer {
                     assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Host));
                 }
@@ -2267,6 +2402,9 @@ mod tests {
                     slow_banner: false,
                     voice: VoiceSnapshot::default(),
                     voice_error: None,
+                    update: None,
+                    show_floating_update: false,
+                    updating: false,
                 },
             );
             assert!(
@@ -2327,6 +2465,9 @@ mod tests {
             fps_start: None,
             fps_frames: 0,
             fps: 0,
+            available_update: None,
+            dismissed_update_key: String::new(),
+            update_install: None,
         };
         let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
         let guest_status = Status {
@@ -2364,6 +2505,9 @@ mod tests {
                 slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
+                update: None,
+                show_floating_update: false,
+                updating: false,
             },
         );
         assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2392,6 +2536,9 @@ mod tests {
                 slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
+                update: None,
+                show_floating_update: false,
+                updating: false,
             },
         );
         assert!(!game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2416,6 +2563,9 @@ mod tests {
                 slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
+                update: None,
+                show_floating_update: false,
+                updating: false,
             },
         );
         assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2446,6 +2596,9 @@ mod tests {
                 slow_banner: false,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
+                update: None,
+                show_floating_update: false,
+                updating: false,
             },
         );
         assert!(matches!(game.frame.hud[1],Hud::Clip {xywh} if xywh==[0.;4]));
@@ -2461,6 +2614,49 @@ mod tests {
                 .iter()
                 .any(|cmd| matches!(cmd,Hud::Sprite{texture,xywh,..}
             if *texture==iris_games::renderer::HOST_ICON_TEXTURE && xywh[2]==15. && xywh[0]>500.))
+        );
+
+        // Floating in-game update pill exposes ApplyUpdate + DismissUpdate when unlocked.
+        let sample_update = iris_games::game_watch::GameUpdateInfo {
+            version: "1.5.0".into(),
+            label: "Update v1.5.0".into(),
+            release_key: "1.5.0:rel:pay".into(),
+            link: "https://games.iris.to/npub1a/game/play".into(),
+            path: "npub1a/game".into(),
+            title: "Local game".into(),
+            objective: "Play".into(),
+            updated_at: 1_800_000_000,
+        };
+        game.frame.clear();
+        draw(
+            &mut game,
+            &lib,
+            (1024, 680),
+            &font,
+            HudContext {
+                status: None,
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                slow_banner: false,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+                update: Some(&sample_update),
+                show_floating_update: true,
+                updating: false,
+            },
+        );
+        assert!(
+            game.ui
+                .hud_hits
+                .iter()
+                .any(|(id, _)| *id == Action::ApplyUpdate)
+        );
+        assert!(
+            game.ui
+                .hud_hits
+                .iter()
+                .any(|(id, _)| *id == Action::DismissUpdate)
         );
 
         // Slow-step banner draws Wait and Stop targets while the overlay menu is closed.
@@ -2480,6 +2676,9 @@ mod tests {
                 slow_banner: true,
                 voice: VoiceSnapshot::default(),
                 voice_error: None,
+                update: None,
+                show_floating_update: false,
+                updating: false,
             },
         );
         assert!(

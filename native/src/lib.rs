@@ -10,6 +10,7 @@ mod catalog;
 pub mod covers;
 pub mod frame;
 pub mod friends;
+pub mod game_watch;
 pub mod haps;
 #[cfg(test)]
 mod lazy_parity;

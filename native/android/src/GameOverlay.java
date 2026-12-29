@@ -30,6 +30,7 @@ final class GameOverlay extends FrameLayout {
     private int players;
     private String access = "link";
     private Button resume;
+    private Button updateButton;
     private EditText code;
     private LinearLayout chatLog;
     private ScrollView chatScroll;
@@ -121,6 +122,7 @@ final class GameOverlay extends FrameLayout {
         removeAllViews();
         roster = null;
         resume = null;
+        updateButton = null;
         code = null;
         chatLog = null;
         chatScroll = null;
@@ -149,6 +151,22 @@ final class GameOverlay extends FrameLayout {
             });
         icon(header,android.R.drawable.ic_menu_close_clear_cancel,"Close overlay",game::resumeGame);
         shell.addView(header, MATCH, WRAP);
+        if (game.hasAvailableUpdate()) {
+            ui.gap(shell, 10);
+            LinearLayout bar = ui.box(true);
+            bar.setGravity(Gravity.CENTER_VERTICAL);
+            bar.setBackground(ui.background(0xf618192d, 14));
+            bar.setPadding(ui.dp(14), ui.dp(8), ui.dp(10), ui.dp(8));
+            TextView copy = ui.label(
+                game.isUpdatingGame() ? "↻ Updating game…" : "↻ New version available",
+                14, WHITE, true);
+            bar.addView(copy, stretch());
+            ui.gap(bar, 10);
+            updateButton = ui.button(game.updateActionLabel(), true, game::applyGameUpdate);
+            updateButton.setEnabled(!game.isUpdatingGame());
+            bar.addView(updateButton);
+            shell.addView(bar, MATCH, WRAP);
+        }
         ui.gap(shell, 10);
         LinearLayout body = ui.box(true);
         shell.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -287,6 +305,18 @@ final class GameOverlay extends FrameLayout {
     }
 
     boolean isChatOpen() { return page == Page.CHAT; }
+
+    void updateGameUpdateUi() {
+        boolean hasUpdate = game.hasAvailableUpdate();
+        if (hasUpdate != (updateButton != null)) {
+            render();
+            return;
+        }
+        if (updateButton != null) {
+            updateButton.setText(game.updateActionLabel());
+            updateButton.setEnabled(!game.isUpdatingGame());
+        }
+    }
 
     private void chat(LinearLayout box) {
         SharedPreferences p = prefs(game);

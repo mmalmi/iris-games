@@ -73,6 +73,15 @@ final class GameSession: ObservableObject {
   @Published var page = Page.menu
   @Published var selected: Action?
   @Published var status: PlayerView.Multiplayer?
+  @Published var availableUpdate: PlayerView.GameUpdate?
+  @Published var dismissedUpdateKey = ""
+  @Published var updatingGame = false
+  @Published var updateError: String?
+
+  var showFloatingUpdate: Bool {
+    guard let update = availableUpdate else { return false }
+    return updatingGame || update.releaseKey != dismissedUpdateKey
+  }
   @Published var pinned = false
   @Published var fullscreen = false
   @Published var sensitivity: Float = 1
@@ -575,6 +584,7 @@ struct GameOverlay: View {
   @ObservedObject var settings: GameSettings
   let multiplayer: MultiplayerView
   let perform: (GameSession.Action) -> Void
+  let applyUpdate: () -> Void
   let sendChat: (String) -> String?
   let toggleMic: () -> Void
   let toggleFullscreen: () -> Void
@@ -711,6 +721,44 @@ struct GameOverlay: View {
                 ? "arrow.down.forward.and.arrow.up.backward" : "arrow.up.left.and.arrow.down.right",
               toggleFullscreen)
             tool("Close overlay", "xmark") { perform(.resume) }
+          }
+          if let update = session.availableUpdate {
+            HStack(spacing: 12) {
+              Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(overlayAccent)
+              VStack(alignment: .leading, spacing: 2) {
+                Text(session.updatingGame ? "Updating game…" : "New version available")
+                  .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                  .foregroundStyle(.white)
+                if let err = session.updateError, !err.isEmpty {
+                  Text(err)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(latencyBad)
+                }
+              }
+              Spacer(minLength: 10)
+              if session.updatingGame {
+                ProgressView().controlSize(.small)
+              }
+              Button(action: applyUpdate) {
+                Text(session.updatingGame ? "Updating…" : update.label)
+                  .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                  .padding(.horizontal, 14)
+                  .padding(.vertical, 6)
+              }
+              .buttonStyle(OverlayButton(emphasized: true, round: true))
+              .disabled(session.updatingGame)
+              .accessibilityLabel(session.updatingGame ? "Updating game" : update.label)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(panelColor.opacity(0.92), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+              RoundedRectangle(cornerRadius: 14)
+                .stroke(overlayAccent.opacity(0.32), lineWidth: 1)
+            )
+            .padding(.top, 12)
           }
           Spacer(minLength: 0)
 
@@ -867,7 +915,14 @@ struct MiniPlayerChrome: View {
             .foregroundStyle(.white)
             .lineLimit(1)
           Spacer(minLength: 4)
-          if let status = session.status, status.connected {
+          if session.availableUpdate != nil {
+            Text(session.updatingGame ? "Updating…" : "Update")
+              .font(.system(size: 10.5, weight: .bold, design: .rounded))
+              .foregroundStyle(ink)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 2)
+              .background(overlayAccent, in: Capsule())
+          } else if let status = session.status, status.connected {
             if let rtt = status.rttMs {
               Text("\(rtt) ms")
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
@@ -1072,6 +1127,8 @@ struct HudTopRightView: View {
   let onOpenPlayers: () -> Void
   let onOpenChat: () -> Void
   let onAllowMic: () -> Void
+  let onApplyUpdate: () -> Void
+  let onDismissUpdate: () -> Void
 
   private func avatarView(_ encoded: String?, checked: Bool) -> some View {
     Group {
@@ -1153,23 +1210,28 @@ struct HudTopRightView: View {
   }
 
   var body: some View {
-    if let status = session.status, !session.overlayOpen {
-      let showRoster = status.connected && settings.prefs.show_players && status.players > 1
-      let rows = status.playerRows ?? []
+    if !session.overlayOpen {
+      let status = session.status
+      let showRoster =
+        status.map { $0.connected && settings.prefs.show_players && $0.players > 1 } ?? false
+      let rows = status?.playerRows ?? []
       let selfRow = rows.first(where: \.isSelf)
       let peerRows = Array(rows.filter { !$0.isSelf }.prefix(3))
-      let totalPeers = max(status.roster.count, status.peers)
+      let totalPeers = status.map { max($0.roster.count, $0.peers) } ?? 0
       let hiddenPeers = max(0, totalPeers - peerRows.count)
 
-      let showLiveMic = voice.speaking
-      let showAllowMic = !showLiveMic && voice.permissionNeeded && settings.prefs.voice_speak
+      let showLiveMic = status != nil && voice.speaking
+      let showAllowMic =
+        status != nil && !showLiveMic && voice.permissionNeeded && settings.prefs.voice_speak
       let showStandbyPtt =
-        !showLiveMic && !showAllowMic && settings.prefs.voice_speak
+        status != nil && !showLiveMic && !showAllowMic && settings.prefs.voice_speak
         && settings.prefs.mic_mode == "ptt"
+      let update = session.availableUpdate
+      let showUpdatePill = session.showFloatingUpdate
 
-      if showRoster || showLiveMic || showAllowMic || showStandbyPtt {
+      if showRoster || showUpdatePill || showLiveMic || showAllowMic || showStandbyPtt {
         VStack(alignment: .trailing, spacing: 6) {
-          if showRoster {
+          if showRoster, let status {
             Button(action: onOpenPlayers) {
               VStack(alignment: .leading, spacing: 2) {
                 if let me = selfRow {
@@ -1221,6 +1283,51 @@ struct HudTopRightView: View {
             }
             .buttonStyle(.plain)
             .help("Show all players")
+          }
+
+          if showUpdatePill, let update {
+            let pillText = session.updatingGame ? "Updating…" : update.label
+            HStack(spacing: 0) {
+              Button(action: onApplyUpdate) {
+                HStack(spacing: 6) {
+                  Image(systemName: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(overlayAccent)
+                  Text(pillText)
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white.opacity(0.95))
+                  if session.pointerCaptured && !session.updatingGame {
+                    Text("⇧ Tab")
+                      .font(.system(size: 10, weight: .bold, design: .monospaced))
+                      .padding(.horizontal, 5)
+                      .padding(.vertical, 1)
+                      .background(.white.opacity(0.14), in: Capsule())
+                      .foregroundStyle(.white.opacity(0.82))
+                  }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, session.updatingGame ? 10 : 7)
+                .padding(.vertical, 5)
+              }
+              .buttonStyle(.plain)
+              .disabled(session.updatingGame)
+              .help(session.updatingGame ? "Downloading update…" : "Install new version and reload game")
+
+              if !session.updatingGame {
+                Button(action: onDismissUpdate) {
+                  Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.68))
+                    .frame(width: 22, height: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss update")
+                .help("Dismiss (still available in Shift+Tab menu)")
+              }
+            }
+            .background(ink.opacity(0.86), in: Capsule())
+            .overlay(Capsule().stroke(overlayAccent.opacity(0.45), lineWidth: 1))
           }
 
           if showLiveMic {

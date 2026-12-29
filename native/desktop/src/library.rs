@@ -27,6 +27,7 @@ pub struct Item {
     pub detail: String,
     pub publisher: String,
     pub version: String,
+    pub updated_at: u64,
     pub updated_label: Option<String>,
     pub path: String,
     pub net_mode: String,
@@ -158,6 +159,8 @@ pub struct Library {
     pub lobby: Option<iris_games::lobby::Lobby>,
     pub draft: String,
     root: PathBuf,
+    isolated: bool,
+    listing_watch: Option<iris_games::game_watch::ListingWatcher>,
     pub view: ViewKind,
     pub title: String,
     pub query: String,
@@ -220,6 +223,7 @@ fn local_preview(folder: &Path, link: String) -> Result<Item> {
         detail: spec.objective,
         publisher: String::new(),
         version: String::new(),
+        updated_at: 0,
         updated_label: None,
         can_host: spec.multiplayer,
         net_mode: spec.net_mode,
@@ -445,6 +449,8 @@ impl Library {
             lobby: None,
             draft: String::new(),
             root,
+            isolated,
+            listing_watch: None,
             view: ViewKind::Library,
             title: String::new(),
             query: String::new(),
@@ -474,6 +480,210 @@ impl Library {
         };
         this.home()?;
         Ok(this)
+    }
+
+    pub fn library_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn open_resolved_update(&self, data: Value, mode: String) -> Result<Launch> {
+        let id = data["id"].as_str().context("Missing updated game id")?;
+        let link = data["link"].as_str().unwrap_or_default().to_owned();
+        ensure!(shareable(&link), "Expected a canonical game link");
+        self.remember(id, &link)?;
+        let package = open_installed(&self.root, id)?;
+        Ok(Launch {
+            package,
+            mode,
+            link,
+        })
+    }
+
+    pub fn has_listing_watch(&self) -> bool {
+        self.listing_watch.is_some()
+    }
+
+    pub fn pause_listing_watch(&mut self) {
+        self.listing_watch = None;
+    }
+
+    pub fn resume_listing_watch(&mut self) {
+        self.sync_listing_watch();
+    }
+
+    fn sync_listing_watch(&mut self) {
+        let ViewKind::Listing(path) = &self.view else {
+            self.listing_watch = None;
+            return;
+        };
+        if self
+            .listing_watch
+            .as_ref()
+            .is_some_and(|w| w.path() == path.as_str())
+        {
+            return;
+        }
+        let current = self.games.iter().find(|g| g.path == *path);
+        let initial_updated_at = current.map_or(0, |g| g.updated_at);
+        let initial_version = current.map_or("", |g| g.version.as_str());
+        self.listing_watch = iris_games::game_watch::ListingWatcher::start(
+            path,
+            initial_updated_at,
+            initial_version,
+            self.isolated,
+        );
+    }
+
+    fn format_item_detail(
+        publisher: &str,
+        version: &str,
+        updated_label: Option<&str>,
+        objective: &str,
+        single_listing: bool,
+    ) -> String {
+        let mut parts: Vec<String> = vec![publisher.to_string()];
+        if single_listing {
+            if !version.is_empty() {
+                parts.push(format!("v{version}"));
+            }
+            if let Some(updated) = updated_label {
+                parts.push(updated.to_string());
+            }
+        }
+        if !objective.is_empty() {
+            parts.push(objective.to_string());
+        }
+        parts.join("  ·  ")
+    }
+
+    fn apply_update_to_items(
+        items: &mut Vec<Item>,
+        update: &iris_games::game_watch::ListingUpdate,
+        single_listing: bool,
+        now_sec: u64,
+    ) -> bool {
+        if update.removed {
+            let before = items.len();
+            items.retain(|item| item.path != update.path);
+            return items.len() != before;
+        }
+        let mut changed = false;
+        let updated_label = format_updated_date(update.updated_at, now_sec);
+        for item in items.iter_mut() {
+            if item.path != update.path {
+                continue;
+            }
+            let next_title = if update.title.is_empty() {
+                item.title.clone()
+            } else {
+                update.title.clone()
+            };
+            let next_version = if update.version.is_empty() {
+                item.version.clone()
+            } else {
+                update.version.clone()
+            };
+            let next_updated_at = if update.updated_at > 0 {
+                update.updated_at
+            } else {
+                item.updated_at
+            };
+            let next_updated_label = if update.updated_at > 0 {
+                updated_label.clone()
+            } else {
+                item.updated_label.clone()
+            };
+            let next_detail = Self::format_item_detail(
+                &item.publisher,
+                &next_version,
+                next_updated_label.as_deref(),
+                &update.objective,
+                single_listing,
+            );
+            if item.title != next_title
+                || item.objective != update.objective
+                || item.version != next_version
+                || item.updated_at != next_updated_at
+                || item.updated_label != next_updated_label
+                || item.detail != next_detail
+            {
+                item.title = next_title;
+                item.objective = update.objective.clone();
+                item.version = next_version;
+                item.updated_at = next_updated_at;
+                item.updated_label = next_updated_label;
+                item.detail = next_detail;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn apply_listing_update(&mut self, update: &iris_games::game_watch::ListingUpdate) -> bool {
+        let now_sec = now_unix_sec();
+        let mut changed = false;
+        if let Some((_, games, featured)) = self.cached_explore.as_mut() {
+            let explore_changed = Self::apply_update_to_items(games, update, false, now_sec);
+            if explore_changed && update.removed {
+                featured.clear();
+            }
+            changed |= explore_changed;
+        }
+        if update.removed {
+            changed |= self.cached_pages.remove(&update.path).is_some();
+        }
+        for (view, title, games) in self.cached_pages.values_mut() {
+            let single = matches!(view, ViewKind::Listing(_));
+            if Self::apply_update_to_items(games, update, single, now_sec) {
+                if matches!(view, ViewKind::Listing(p) if p == &update.path)
+                    && !update.removed
+                    && !update.title.is_empty()
+                {
+                    *title = update.title.clone();
+                }
+                changed = true;
+            }
+        }
+        for entry in self.history.iter_mut() {
+            let single = matches!(entry.view, ViewKind::Listing(_));
+            if Self::apply_update_to_items(&mut entry.games, update, single, now_sec) {
+                if matches!(&entry.view, ViewKind::Listing(p) if p == &update.path)
+                    && !update.removed
+                    && !update.title.is_empty()
+                {
+                    entry.title = update.title.clone();
+                }
+                if update.removed {
+                    entry.featured.clear();
+                }
+                changed = true;
+            }
+        }
+        let single_current = matches!(self.view, ViewKind::Listing(_));
+        if Self::apply_update_to_items(&mut self.games, update, single_current, now_sec) {
+            if matches!(&self.view, ViewKind::Listing(p) if p == &update.path)
+                && !update.removed
+                && !update.title.is_empty()
+            {
+                self.title = update.title.clone();
+            }
+            if update.removed {
+                self.featured.clear();
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn poll_listing_watch(&mut self) -> bool {
+        let Some(update) = self
+            .listing_watch
+            .as_ref()
+            .and_then(iris_games::game_watch::ListingWatcher::poll)
+        else {
+            return false;
+        };
+        self.apply_listing_update(&update)
     }
 
     pub fn cover_generation(&self) -> u64 {
@@ -675,6 +885,7 @@ impl Library {
             }
             self.cover_gen = self.cover_gen.wrapping_add(1);
             self.save_current_entry();
+            self.sync_listing_watch();
             return;
         }
         if !self.history.is_empty() && self.history_index + 1 < self.history.len() {
@@ -707,6 +918,7 @@ impl Library {
         self.selected = 0;
         self.scroll_y = 0.0;
         self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.sync_listing_watch();
     }
 
     fn apply_history_index(&mut self, next: usize) -> bool {
@@ -740,6 +952,7 @@ impl Library {
         } else {
             self.clear_listing_sessions();
         }
+        self.sync_listing_watch();
         true
     }
 
@@ -811,18 +1024,31 @@ impl Library {
     }
 
     pub fn open_listing(&mut self, index: usize) {
-        let Some(game) = self.games.get(index).cloned() else {
+        let Some(mut game) = self.games.get(index).cloned() else {
             return;
         };
         if !game.remote || game.path.is_empty() {
             return;
         }
+        let path = game.path.clone();
+        if let Some((_, _, cached_games)) = self.cached_pages.get(&path)
+            && let Some(fresh) = cached_games.iter().find(|g| g.path == path)
+            && fresh.updated_at >= game.updated_at
+        {
+            game = fresh.clone();
+        }
+        game.detail = Self::format_item_detail(
+            &game.publisher,
+            &game.version,
+            game.updated_label.as_deref(),
+            &game.objective,
+            true,
+        );
         self.cancel_load();
         self.invitation = None;
         self.issue = None;
         self.invite_prompt = None;
         self.notice.clear();
-        let path = game.path.clone();
         let title = game.title.clone();
         self.push_entry(
             ViewKind::Listing(path.clone()),
@@ -927,6 +1153,8 @@ impl Library {
             ViewKind::Activity(sec) => self.open_activity(&sec, true),
             ViewKind::Listing(path) => {
                 self.cached_listing_sessions.remove(&path);
+                self.listing_watch = None;
+                self.sync_listing_watch();
                 if let Some(title) = self.games.first().map(|g| g.title.clone()) {
                     self.start_listing_sessions(&path, &title);
                 }
@@ -1334,6 +1562,7 @@ impl Library {
             detail: demo.manifest.objective,
             publisher: String::new(),
             version: String::new(),
+            updated_at: 0,
             updated_label: None,
             path: String::new(),
             net_mode: demo.manifest.net_mode,
@@ -1693,27 +1922,24 @@ impl Library {
             let author = row["publisher"].as_str().unwrap_or("Publisher");
             let objective = row["objective"].as_str().unwrap_or_default();
             let version = row["version"].as_str().unwrap_or_default().to_owned();
-            let updated_label = row["updatedAt"]
-                .as_u64()
-                .and_then(|ts| format_updated_date(ts, now_sec));
-            let mut parts: Vec<String> = vec![author.to_string()];
-            if single_listing {
-                if !version.is_empty() {
-                    parts.push(format!("v{version}"));
-                }
-                if let Some(updated) = updated_label.as_ref() {
-                    parts.push(updated.clone());
-                }
-            }
-            if !objective.is_empty() {
-                parts.push(objective.to_string());
-            }
+            let updated_at = row["updatedAt"].as_u64().unwrap_or(0);
+            let updated_label = (updated_at > 0)
+                .then(|| format_updated_date(updated_at, now_sec))
+                .flatten();
+            let detail = Self::format_item_detail(
+                author,
+                &version,
+                updated_label.as_deref(),
+                objective,
+                single_listing,
+            );
             games.push(Item {
                 title: item_title.into(),
                 objective: objective.to_owned(),
-                detail: parts.join("  ·  "),
+                detail,
                 publisher: author.to_owned(),
                 version,
+                updated_at,
                 updated_label,
                 path: path.to_owned(),
                 net_mode: String::new(),
@@ -2014,6 +2240,33 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert!(lib.go_forward());
     assert_eq!(lib.title, "Pub");
     assert!(!lib.can_go_forward());
+
+    // Live listing updates refresh visited item pages, cached store, and history.
+    assert!(lib.go_back());
+    assert_eq!(lib.view, ViewKind::Store);
+    lib.open_listing(0);
+    assert_eq!(lib.view, ViewKind::Listing("npub1a/alpha".into()));
+    assert_eq!(lib.games[0].version, "1.0.0");
+    let fresh = iris_games::game_watch::ListingUpdate {
+        path: "npub1a/alpha".into(),
+        removed: false,
+        title: "Alpha Fresh".into(),
+        objective: "Updated A".into(),
+        version: "1.2.0".into(),
+        updated_at: now_unix_sec(),
+        head_id: "aa".repeat(32),
+        release_id: "bb".repeat(32),
+        payload: "htree://nhash1fresh".into(),
+    };
+    assert!(lib.apply_listing_update(&fresh));
+    assert_eq!(lib.title, "Alpha Fresh");
+    assert_eq!(lib.games[0].version, "1.2.0");
+    assert!(lib.games[0].detail.contains("v1.2.0"));
+    assert!(lib.go_back());
+    assert_eq!(lib.games[0].version, "1.2.0");
+    assert_eq!(lib.games[0].title, "Alpha Fresh");
+    lib.open_listing(0);
+    assert_eq!(lib.games[0].version, "1.2.0");
     Ok(())
 }
 

@@ -59,6 +59,12 @@ public final class Library extends Activity {
     private int generation;
     private boolean store;
     private boolean checkAutostart;
+    private int listingRefreshGen;
+    private String lastListingRefreshPath = "";
+    private long lastListingRefreshMs;
+    private TextView singleListingTitle;
+    private TextView singleListingMeta;
+    private TextView singleListingDesc;
     private static final int PICK_FOLDER = 1;
 
     @Override public void onCreate(Bundle state) {
@@ -81,6 +87,160 @@ public final class Library extends Activity {
         checkAutostart = state == null && !hasLink;
         loadLibrary();
         if (state == null) handleLink(getIntent());
+    }
+    @Override protected void onResume() {
+        super.onResume();
+        if (historyIndex >= 0 && historyIndex < history.size()) {
+            NavEntry cur = history.get(historyIndex);
+            refreshVisibleListing(cur.browse, cur.data);
+        }
+    }
+    private void stopListingWatch() {
+        listingRefreshGen++;
+    }
+    private void syncListingWatch(boolean browse, JSONObject data) {
+        refreshVisibleListing(browse, data);
+    }
+    private void refreshVisibleListing(boolean browse, JSONObject data) {
+        String path = (browse && data != null) ? data.optString("path", "") : "";
+        if (!path.contains("/")) {
+            listingRefreshGen++;
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        if (path.equals(lastListingRefreshPath) && now - lastListingRefreshMs < 1500L) {
+            return;
+        }
+        lastListingRefreshPath = path;
+        lastListingRefreshMs = now;
+        listingRefreshGen++;
+        final int gen = listingRefreshGen;
+        new Thread(() -> {
+            try {
+                JSONObject fresh = Imports.request(this, "resolve", path);
+                runOnUiThread(() -> {
+                    if (gen != listingRefreshGen || isDestroyed() || isFinishing()) return;
+                    JSONArray games = fresh.optJSONArray("games");
+                    if (games != null && games.length() > 0) {
+                        JSONObject item = games.optJSONObject(0);
+                        if (item != null && path.equals(item.optString("path", ""))) {
+                            JSONObject update = new JSONObject();
+                            try {
+                                update.put("path", path);
+                                update.put("removed", false);
+                                update.put("title", item.optString("title", ""));
+                                update.put("objective", item.optString("objective", ""));
+                                update.put("version", item.optString("version", ""));
+                                update.put("updatedAt", item.optLong("updatedAt", 0L));
+                                applyListingUpdate(update);
+                            } catch (JSONException ignored) {}
+                        }
+                    } else if (games != null && games.length() == 0) {
+                        JSONObject update = new JSONObject();
+                        try {
+                            update.put("path", path);
+                            update.put("removed", true);
+                            applyListingUpdate(update);
+                        } catch (JSONException ignored) {}
+                    }
+                });
+            } catch (Exception ignored) {}
+        }, "Iris Listing Refresh").start();
+    }
+    private static boolean updateGamesArray(JSONObject container, JSONObject update) {
+        if (container == null) return false;
+        JSONArray games = container.optJSONArray("games");
+        if (games == null) return false;
+        String path = update.optString("path", "");
+        boolean removed = update.optBoolean("removed", false);
+        boolean changed = false;
+        if (removed) {
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < games.length(); i++) {
+                JSONObject item = games.optJSONObject(i);
+                if (item != null && path.equals(item.optString("path", ""))) {
+                    changed = true;
+                } else if (item != null) {
+                    next.put(item);
+                }
+            }
+            if (changed) {
+                try {
+                    container.put("games", next);
+                    container.remove("featured");
+                } catch (JSONException ignored) {}
+            }
+            return changed;
+        }
+        String nextTitle = update.optString("title", "");
+        String nextObjective = update.optString("objective", "");
+        String nextVersion = update.optString("version", "");
+        long nextUpdatedAt = update.optLong("updatedAt", 0L);
+        for (int i = 0; i < games.length(); i++) {
+            JSONObject item = games.optJSONObject(i);
+            if (item == null || !path.equals(item.optString("path", ""))) continue;
+            long prevUpdatedAt = item.optLong("updatedAt", 0L);
+            if (prevUpdatedAt > 0L && nextUpdatedAt > 0L && nextUpdatedAt < prevUpdatedAt) {
+                continue;
+            }
+            try {
+                if (!nextTitle.isEmpty() && !nextTitle.equals(item.optString("title", ""))) {
+                    item.put("title", nextTitle);
+                    changed = true;
+                }
+                if (!nextObjective.equals(item.optString("objective", ""))) {
+                    item.put("objective", nextObjective);
+                    changed = true;
+                }
+                if (!nextVersion.isEmpty() && !nextVersion.equals(item.optString("version", ""))) {
+                    item.put("version", nextVersion);
+                    changed = true;
+                }
+                if (nextUpdatedAt > 0L && nextUpdatedAt != item.optLong("updatedAt", 0L)) {
+                    item.put("updatedAt", nextUpdatedAt);
+                    changed = true;
+                }
+            } catch (JSONException ignored) {}
+        }
+        return changed;
+    }
+    private void applyListingUpdate(JSONObject update) {
+        String path = update.optString("path", "");
+        if (path.isEmpty()) return;
+        boolean removed = update.optBoolean("removed", false);
+        updateGamesArray(cachedStore, update);
+        if (removed) {
+            cachedPages.remove(path);
+        }
+        for (JSONObject page : cachedPages.values()) {
+            updateGamesArray(page, update);
+        }
+        for (NavEntry entry : history) {
+            updateGamesArray(entry.data, update);
+        }
+        if (historyIndex >= 0 && historyIndex < history.size()) {
+            NavEntry cur = history.get(historyIndex);
+            if (cur.browse && path.equals(cur.data.optString("path", ""))) {
+                if (removed) {
+                    renderEntry(cur);
+                    return;
+                }
+                String nextTitle = update.optString("title", "");
+                if (singleListingTitle != null && !nextTitle.isEmpty()) {
+                    singleListingTitle.setText(Ui.visible(nextTitle, "Iris Game"));
+                }
+                if (singleListingMeta != null) {
+                    String meta = formatReleaseMeta(update.optString("version", ""), update.optLong("updatedAt", 0L));
+                    singleListingMeta.setText(meta);
+                    singleListingMeta.setVisibility(meta.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+                if (singleListingDesc != null) {
+                    String desc = Ui.visible(update.optString("objective", ""), "");
+                    singleListingDesc.setText(desc);
+                    singleListingDesc.setVisibility(desc.isEmpty() ? View.GONE : View.VISIBLE);
+                }
+            }
+        }
     }
     private boolean canGoBack() { return historyIndex > 0; }
     private boolean canGoForward() { return historyIndex >= 0 && historyIndex + 1 < history.size(); }
@@ -260,11 +420,13 @@ public final class Library extends Activity {
         if (noMatch != null) noMatch.setVisibility(matches == 0 ? View.VISIBLE : View.GONE);
     }
     private void loading(boolean browse) {
+        stopListingWatch();
         header(browse);
         ProgressBar spinner = new ProgressBar(this);
         list.addView(spinner, MATCH, ui.dp(36));
     }
     private void error(boolean browse, String message) {
+        stopListingWatch();
         header(browse);
         list.addView(ui.label(message == null ? "Couldn’t open this game." : message, 17, WHITE, false));
         ui.gap(list, 14);
@@ -410,6 +572,10 @@ public final class Library extends Activity {
     private void renderList(boolean browse, JSONObject data) throws Exception {
         header(browse);
         featuredView = null;
+        singleListingTitle = null;
+        singleListingMeta = null;
+        singleListingDesc = null;
+        syncListingWatch(browse, data);
         JSONArray games = data.getJSONArray("games");
         if (games.length() == 0) {
             list.addView(ui.label("No games found. Check your connection or try a game link.", 16, DIM, false));
@@ -626,6 +792,7 @@ public final class Library extends Activity {
         TextView name = ui.label(title, 22, WHITE, true);
         name.setMaxLines(2);
         name.setEllipsize(TextUtils.TruncateAt.END);
+        if (singleListing && !local) singleListingTitle = name;
         heading.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1));
         ui.gap(heading, 10);
         Button action = ui.button(local ? "Play" : "Get", true, () -> {
@@ -646,10 +813,11 @@ public final class Library extends Activity {
             card.addView(pub);
             if (singleListing) {
                 String releaseMeta = formatReleaseMeta(item.optString("version", ""), item.optLong("updatedAt", 0));
-                if (!releaseMeta.isEmpty()) {
-                    ui.gap(card, 4);
-                    card.addView(ui.label(releaseMeta, 13, DIM, false));
-                }
+                ui.gap(card, 4);
+                TextView metaView = ui.label(releaseMeta, 13, DIM, false);
+                metaView.setVisibility(releaseMeta.isEmpty() ? View.GONE : View.VISIBLE);
+                singleListingMeta = metaView;
+                card.addView(metaView);
             }
         }
         card.setOnClickListener(v -> {
@@ -663,12 +831,14 @@ public final class Library extends Activity {
             }
         });
         String description = Ui.visible((local ? info : item).optString("objective"), "");
-        if (!description.isEmpty()) {
+        if (!description.isEmpty() || (singleListing && !local)) {
             ui.gap(card, 8);
             TextView desc = ui.label(description, 15, DIM, false);
             desc.setMaxLines(4);
             desc.setEllipsize(TextUtils.TruncateAt.END);
             desc.setLineSpacing(0, 1.15f);
+            desc.setVisibility(description.isEmpty() ? View.GONE : View.VISIBLE);
+            if (singleListing && !local) singleListingDesc = desc;
             card.addView(desc);
         }
         card.setTag(title.toLowerCase(Locale.ROOT));
