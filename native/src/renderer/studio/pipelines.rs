@@ -48,11 +48,15 @@ pub(super) struct StudioPipelines {
     pub prepass: Option<gpu::RenderPipeline>,
     pub cutout_prepass: Option<gpu::RenderPipeline>,
     pub solid: gpu::RenderPipeline,
+    pub solid_lean: Option<gpu::RenderPipeline>,
     pub alt_solid: Option<gpu::RenderPipeline>,
+    pub alt_solid_lean: Option<gpu::RenderPipeline>,
     pub solid_cutout: Option<gpu::RenderPipeline>,
+    pub solid_cutout_lean: Option<gpu::RenderPipeline>,
     pub field: Option<gpu::RenderPipeline>,
     pub mirror_solid: Option<gpu::RenderPipeline>,
     pub sky_pipe: gpu::RenderPipeline,
+    pub sky_lean: Option<gpu::RenderPipeline>,
     pub mirror_sky_pipe: Option<gpu::RenderPipeline>,
     pub mist: gpu::RenderPipeline,
     pub skin_depth: Option<gpu::RenderPipeline>,
@@ -513,13 +517,14 @@ impl StudioPipelines {
             (None, None)
         };
 
-        let make_world = |label: &'static str,
-                          layout: &gpu::PipelineLayout,
-                          vs: &'static str,
-                          buffers: &'static [gpu::VertexBufferLayout<'static>],
-                          fs: Option<&'static str>,
-                          targets: &[Option<gpu::ColorTargetState>],
-                          ds: gpu::DepthStencilState| {
+        let make_world_const = |label: &'static str,
+                                layout: &gpu::PipelineLayout,
+                                vs: &'static str,
+                                buffers: &'static [gpu::VertexBufferLayout<'static>],
+                                fs: Option<&'static str>,
+                                fs_constants: &'static [(&'static str, f64)],
+                                targets: &[Option<gpu::ColorTargetState>],
+                                ds: gpu::DepthStencilState| {
             device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -532,7 +537,10 @@ impl StudioPipelines {
                 fragment: fs.map(|entry| gpu::FragmentState {
                     module: &module,
                     entry_point: Some(entry),
-                    compilation_options: Default::default(),
+                    compilation_options: gpu::PipelineCompilationOptions {
+                        constants: fs_constants,
+                        ..Default::default()
+                    },
                     targets,
                 }),
                 primitive: Default::default(),
@@ -541,6 +549,15 @@ impl StudioPipelines {
                 multiview: None,
                 cache: pipeline_cache,
             })
+        };
+        let make_world = |label: &'static str,
+                          layout: &gpu::PipelineLayout,
+                          vs: &'static str,
+                          buffers: &'static [gpu::VertexBufferLayout<'static>],
+                          fs: Option<&'static str>,
+                          targets: &[Option<gpu::ColorTargetState>],
+                          ds: gpu::DepthStencilState| {
+            make_world_const(label, layout, vs, buffers, fs, &[], targets, ds)
         };
         let make_post =
             |entry: &'static str, fmt: gpu::TextureFormat, layout: Option<&gpu::PipelineLayout>| {
@@ -596,10 +613,77 @@ impl StudioPipelines {
             "skinLampShadow2",
             "skinLampShadow3",
         ];
-        const N_SLOTS: usize = 37;
+        const N_SLOTS: usize = 41;
+        const LEAN_CONST: [(&str, f64); 1] = [("LEAN", 1.0)];
         type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
         // Heavy world fragment shaders first (LPT scheduling).
+        if shaders.lean_variants {
+            jobs.push((
+                37,
+                Box::new(|| {
+                    make_world_const(
+                        "solidLean",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some(solid_entry),
+                        &LEAN_CONST,
+                        solid_targets,
+                        solid_depth(),
+                    )
+                }),
+            ));
+            if shaders.split_solid {
+                jobs.push((
+                    38,
+                    Box::new(|| {
+                        make_world_const(
+                            "altSolidLean",
+                            &world_layout,
+                            "vertex",
+                            &STATIC_VBUF,
+                            Some("altSolidFragment"),
+                            &LEAN_CONST,
+                            solid_targets,
+                            solid_depth(),
+                        )
+                    }),
+                ));
+            }
+            if shaders.cutout_solid {
+                jobs.push((
+                    40,
+                    Box::new(|| {
+                        make_world_const(
+                            "solidCutoutLean",
+                            &world_layout,
+                            "vertex",
+                            &STATIC_VBUF,
+                            Some("cutoutSolidFragment"),
+                            &LEAN_CONST,
+                            solid_targets,
+                            cutout_depth(),
+                        )
+                    }),
+                ));
+            }
+            jobs.push((
+                39,
+                Box::new(|| {
+                    make_world_const(
+                        "skyLean",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("skyFragment"),
+                        &LEAN_CONST,
+                        solid_targets,
+                        depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+        }
         if shaders.split_solid {
             jobs.push((
                 33,
@@ -1073,11 +1157,15 @@ impl StudioPipelines {
             prepass: take(31),
             cutout_prepass: take(35),
             solid,
+            solid_lean: take(37),
             alt_solid: take(33),
+            alt_solid_lean: take(38),
             solid_cutout: take(5),
+            solid_cutout_lean: take(40),
             field: take(6),
             mirror_solid: take(7),
             sky_pipe: take(8)?,
+            sky_lean: take(39),
             mirror_sky_pipe: take(9),
             mist: take(10)?,
             skin_depth: take(11),

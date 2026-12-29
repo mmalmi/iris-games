@@ -4,6 +4,7 @@ import {
   DEFAULT_GPU_UNIFORMS,
   DRAW_ALPHA_CUTOUT,
   DRAW_ALT_SOLID,
+  DRAW_LEAN,
   MAX_DRAWS,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
@@ -93,6 +94,7 @@ const makeItem = () => ({
   spot: false,
   lamp: false,
   skinned: false,
+  lean: false,
 })
 
 export class Studio {
@@ -234,6 +236,7 @@ export class Studio {
     this.solid = null
     this.altSolid = null
     this.solidCutout = null
+    this.solidCutoutLean = null
     this.field = null
     this.mirrorSolid = null
     this.skyPipe = null
@@ -469,6 +472,9 @@ export class Studio {
     const cutoutDepthStencil = useCutoutPrepass ? solidDepthStencil : depthStencil
     this.cutoutPrepass = null
     this.skinCutoutPrepass = null
+    this.solidLean = null
+    this.altSolidLean = null
+    this.skyLean = null
     const solidEntry = this.shaders.splitSolid ? 'solidFragment' : 'fragment'
     const blend = {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' },
@@ -517,6 +523,56 @@ export class Studio {
         4 + 3 * worldScale,
         (p) => {
           this.altSolid = p
+        },
+      )
+    }
+    if (this.shaders.leanVariants) {
+      queueBg(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: solidEntry, constants: { LEAN: 1 }, targets: solidTargets },
+          depthStencil: solidDepthStencil,
+        },
+        (p) => {
+          this.solidLean = p
+        },
+      )
+      if (this.shaders.splitSolid) {
+        queueBg(
+          {
+            layout,
+            vertex,
+            fragment: { module, entryPoint: 'altSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
+            depthStencil: solidDepthStencil,
+          },
+          (p) => {
+            this.altSolidLean = p
+          },
+        )
+      }
+      if (this.shaders.cutoutSolid) {
+        queueBg(
+          {
+            layout,
+            vertex,
+            fragment: { module, entryPoint: 'cutoutSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
+            depthStencil: cutoutDepthStencil,
+          },
+          (p) => {
+            this.solidCutoutLean = p
+          },
+        )
+      }
+      queueBg(
+        {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: 'skyFragment', constants: { LEAN: 1 }, targets: solidTargets },
+          depthStencil,
+        },
+        (p) => {
+          this.skyLean = p
         },
       )
     }
@@ -1255,7 +1311,7 @@ export class Studio {
     this.mirrorClear = false
   }
 
-  batch(pass, pipeline, group, items, textured, fallbackGroup, skinPipeline = null, skinGroup = group, lazySkinKey = null) {
+  batch(pass, pipeline, group, items, textured, fallbackGroup, skinPipeline = null, skinGroup = group, lazySkinKey = null, leanPipeline = null) {
     const n = items.length
     if (!n) return
     const isField = pipeline !== null && pipeline === this.field
@@ -1265,8 +1321,8 @@ export class Studio {
     let lastMesh = null
     for (let i = 0; i < n; ) {
       const first = items[i]
-      const { mesh, material, aux, k, skinned } = first
-      const pipe = skinned ? skinPipeline : pipeline
+      const { mesh, material, aux, k, skinned, lean } = first
+      const pipe = skinned ? skinPipeline : lean && leanPipeline ? leanPipeline : pipeline
       const grp = skinned ? skinGroup : group
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
       let end = i + 1
@@ -1299,6 +1355,7 @@ export class Studio {
         end < n &&
         items[end].mesh === mesh &&
         items[end].skinned === skinned &&
+        (!leanPipeline || items[end].lean === lean) &&
         (!textured || (((items[end].material & 0x3ff) << 10) | (items[end].aux & 0x3ff)) === matKey) &&
         items[end].k === k + (end - i)
       ) {
@@ -1441,8 +1498,9 @@ export class Studio {
       // Keep identical (skinned, material, aux, meshId) draws contiguous, with
       // solid shadow casters first and cutout casters second for instanced shadow passes.
       // Shift by 18 bits (0x40000) so id == MAX_MESHES (32768) * 4 = 0x20000 never collides with aux.
+      const lean = !skinned && (flags & DRAW_LEAN) !== 0
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
-      const key = (skinned ? 0x4000000000 : 0) + matKey * 0x40000 + id * 4 + shadowOrder
+      const key = (skinned ? 0x8000000000 : lean ? 0x4000000000 : 0) + matKey * 0x40000 + id * 4 + shadowOrder
       const item = pool[k]
       item.mesh = mesh
       item.material = material
@@ -1458,6 +1516,7 @@ export class Studio {
       item.spot = (flags & 8192) !== 0
       item.lamp = (flags & 32768) !== 0
       item.skinned = skinned
+      item.lean = lean
       if (overlay) overlays.push(item)
       else if (alpha) mist.push(item)
       else if (mirrored) {
@@ -1701,11 +1760,13 @@ export class Studio {
         fallbackGroup,
         skinCut,
         this.world,
+        null,
+        this.solidCutoutLean,
       )
     }
-    this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world)
+    this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world, null, this.solidLean)
     if (altWorld.length && this.altSolid) {
-      this.batch(pass, this.altSolid, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid')
+      this.batch(pass, this.altSolid, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', this.altSolidLean)
     }
     if (!this.prepass && worldCutout.length) {
       this.batch(
@@ -1717,10 +1778,12 @@ export class Studio {
         fallbackGroup,
         this.skinSolidCutout || this.skinSolid,
         this.world,
+        null,
+        this.solidCutoutLean,
       )
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
-    this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup)
+    this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup, null, this.world, null, this.skyLean)
     this.batch(pass, this.mist, this.world, mist, true, fallbackGroup, this.skinMist, this.world, 'skinMist')
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)

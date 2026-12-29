@@ -283,6 +283,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -502,6 +503,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -722,6 +724,7 @@ struct F { @builtin(position) clip: vec4f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -791,6 +794,7 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -882,6 +886,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -921,6 +926,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: true,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -996,6 +1002,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1130,6 +1137,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_solid: true,
         cutout_prepass: false,
         split_solid: true,
+        lean_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1252,5 +1260,196 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     let px2 = read_pixels(&graphics)?;
     let l2 = at(&px2, 16, 32);
     assert!(l2[0] > 230 && (110..=145).contains(&l2[2]), "frame 2 camera jump (0): {l2:?}");
+    Ok(())
+}
+
+#[test]
+fn native_studio_lean_variants_routes_draw_lean_draws() -> Result<()> {
+    let font = test_font()?;
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let mut graphics = Graphics::new(&adapter, format, &font)?;
+
+    // Four vertical quadrants across x in [-1, 1]:
+    // q0: solid (LEAN == false) -> red
+    // q1: solid + DRAW_LEAN (128) (LEAN == true) -> yellow
+    // q2: alt_solid + DRAW_LEAN (64 | 128) (LEAN == true) -> cyan
+    // q3: sky + DRAW_LEAN (256 | 128) (LEAN == true) -> magenta
+    let world_wgsl = r#"
+override LEAN: bool = false;
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(f: F) -> GOut { return GOut(vec4f(0.0, 0.0, 1.0, 1.0), vec4f(0.5, 0.5, 1.0, 0.0)); }
+@fragment fn solidFragment(f: F) -> GOut {
+    let c = select(vec4f(1.0, 0.0, 0.0, 1.0), vec4f(1.0, 1.0, 0.0, 1.0), LEAN);
+    return GOut(c, vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn altSolidFragment(f: F) -> GOut {
+    let c = select(vec4f(0.0, 1.0, 0.0, 1.0), vec4f(0.0, 1.0, 1.0, 1.0), LEAN);
+    return GOut(c, vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn cutoutSolidFragment(f: F) -> GOut {
+    let c = select(vec4f(0.5, 0.5, 0.0, 1.0), vec4f(1.0, 0.5, 0.0, 1.0), LEAN);
+    return GOut(c, vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn skyFragment(f: F) -> GOut {
+    let c = select(vec4f(0.0, 0.0, 0.5, 1.0), vec4f(1.0, 0.0, 1.0, 1.0), LEAN);
+    return GOut(c, vec4f(0.5, 0.5, 1.0, 0.0));
+}
+@fragment fn mistFragment(f: F) -> GOut { return GOut(vec4f(0.0), vec4f(0.0)); }
+"#;
+    let lens_wgsl = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let x = f32((i & 1u) * 4u) - 1.0;
+    let y = f32((i & 2u) * 2u) - 1.0;
+    return Out(vec4f(x, y, 0.0, 1.0), vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5));
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn lens(o: Out) -> @location(0) vec4f {
+    return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0;
+}
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world_wgsl.into(),
+        lens: lens_wgsl.into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: true,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 1,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: true,
+        cutout_prepass: false,
+        split_solid: true,
+        lean_variants: true,
+    }));
+    assert!(
+        graphics.studio.is_some(),
+        "lean_variants Studio should compile all specialized LEAN=true pipelines"
+    );
+
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: None,
+        size: gpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let make_quad = |x0: f32, x1: f32| -> Vec<u8> {
+        let mut out = Vec::new();
+        for (x, y) in [(x0, -1.0f32), (x1, -1.0), (x1, 1.0), (x0, -1.0), (x1, 1.0), (x0, 1.0)] {
+            out.extend_from_slice(bytemuck::bytes_of(&[
+                x.to_bits(),
+                y.to_bits(),
+                0.5f32.to_bits(),
+                0,
+                0,
+                1f32.to_bits(),
+                0,
+                0,
+                u32::MAX,
+            ]));
+        }
+        out
+    };
+    let mut frame = Frame::default();
+    frame.scene[19] = 256; // SCENE_GPU
+    for i in [0, 5, 10, 15] {
+        frame.scene[i] = 1f32.to_bits();
+    }
+    frame.uniforms = vec![0u8; DEFAULT_GPU_UNIFORMS];
+    for (id, (x0, x1)) in [(-1.0, -0.5), (-0.5, 0.0), (0.0, 0.5), (0.5, 1.0)].into_iter().enumerate() {
+        frame.meshes.push(Mesh::Upload {
+            id: id as u32 + 1,
+            texture: 0,
+            flags: 0,
+            vertices: make_quad(x0, x1),
+            indices: vec![],
+        });
+    }
+    for (id, flags) in [(1, 0u32), (2, 128), (3, 64 | 128), (4, 256 | 128)] {
+        let mut d = [0u32; 20];
+        d[0] = id;
+        d[1] = flags;
+        d[2] = u32::MAX;
+        for i in [0, 5, 10, 15] {
+            d[i + 4] = 1f32.to_bits();
+        }
+        frame.draws.push(d);
+    }
+    graphics.upload(&frame)?;
+    frame.meshes.clear();
+    graphics.draw(&frame, &view, None, [64, 64], [64., 64.], 1.)?;
+
+    let buffer = graphics.device.create_buffer(&gpu::BufferDescriptor {
+        label: None,
+        size: 64 * 256,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = graphics.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        gpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: gpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(256),
+                ..Default::default()
+            },
+        },
+        target.size(),
+    );
+    graphics.queue.submit([encoder.finish()]);
+    buffer.map_async(gpu::MapMode::Read, .., |res| res.unwrap());
+    graphics.device.poll(gpu::PollType::Wait)?;
+    let px = buffer.slice(..).get_mapped_range();
+    let at = |x: usize| [px[32 * 256 + x * 4], px[32 * 256 + x * 4 + 1], px[32 * 256 + x * 4 + 2]];
+    let q0 = at(8);
+    let q1 = at(24);
+    let q2 = at(40);
+    let q3 = at(56);
+    assert!(q0[0] > 230 && q0[1] < 20 && q0[2] < 20, "solid full (red): {q0:?}");
+    assert!(q1[0] > 230 && q1[1] > 230 && q1[2] < 20, "solid lean (yellow): {q1:?}");
+    assert!(q2[0] < 20 && q2[1] > 230 && q2[2] > 230, "alt_solid lean (cyan): {q2:?}");
+    assert!(q3[0] > 230 && q3[1] < 20 && q3[2] > 230, "sky lean (magenta): {q3:?}");
     Ok(())
 }

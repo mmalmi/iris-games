@@ -61,6 +61,7 @@ pub enum Hit {
     ClearSearch,
     Activity,
     AddGame,
+    Fullscreen,
     OpenPageBrowser,
     Messages,
     Chat,
@@ -143,6 +144,7 @@ pub struct MenuState<'a> {
     pub mic_test: MicTestInfo<'a>,
     pub covers: &'a HashMap<String, u32>,
     pub hover: Option<Hit>,
+    pub fullscreen: bool,
 }
 
 pub(crate) struct Line<'a> {
@@ -604,22 +606,23 @@ fn settings_actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static s
             rows.extend([
                 (Hit::LaunchOnStartup, pair(0, false), "Start on startup"),
                 (Hit::StartMinimized, pair(0, true), "Start minimized"),
-                (Hit::AutoCheckUpdates, pair(2, false), "Auto-check updates"),
+                (Hit::Fullscreen, full(1), "Fullscreen  (F11 / Alt+Enter)"),
+                (Hit::AutoCheckUpdates, [0., 294., half, 40.], "Auto-check updates"),
                 (
                     Hit::AutoInstallUpdates,
-                    pair(2, true),
+                    [half + 10., 294., half, 40.],
                     "Auto-install updates",
                 ),
             ]);
             let view = &lib.update_view;
             if view.can_check {
-                rows.push((Hit::UpdateCheck, [0., 352., 128., 40.], "Check now"));
+                rows.push((Hit::UpdateCheck, [0., 374., 128., 36.], "Check now"));
             }
             if !view.busy && view.action_label.is_some() {
-                rows.push((Hit::UpdateAction, [138., 352., 172., 40.], "Install"));
+                rows.push((Hit::UpdateAction, [138., 374., 172., 36.], "Install"));
             }
             if !view.busy && view.secondary_action_label.is_some() {
-                rows.push((Hit::UpdateSecondary, [320., 352., 172., 40.], "Later"));
+                rows.push((Hit::UpdateSecondary, [320., 374., 172., 36.], "Later"));
             }
         }
     }
@@ -653,6 +656,7 @@ struct TopBarRects {
     clear_search: Option<[f32; 4]>,
     activity: [f32; 4],
     add: [f32; 4],
+    fullscreen: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -702,7 +706,7 @@ pub struct Layout {
 impl Layout {
     #[cfg(test)]
     pub fn new(size: (u32, u32), library: &Library) -> Self {
-        Self::with_state(size, library, library.loading_status().is_some(), false)
+        Self::with_state(size, library, library.loading_status().is_some(), false, false)
     }
 
     pub fn with_state(
@@ -710,6 +714,7 @@ impl Layout {
         lib: &Library,
         has_loading: bool,
         has_mini: bool,
+        fullscreen: bool,
     ) -> Self {
         let win_w = w as f32;
         let win_h = h as f32;
@@ -727,25 +732,24 @@ impl Layout {
         let forward = [back[0] + nav_w + 3., 14., nav_w, 28.];
 
         let icon_btn = if compact { 32. } else { 34. };
+        let fs_w = if fullscreen {
+            if compact { 82. } else { 96. }
+        } else {
+            icon_btn
+        };
+        let fullscreen_rect = [
+            win_w - pad - fs_w,
+            28. - icon_btn / 2.,
+            fs_w,
+            icon_btn,
+        ];
         let add = [
-            win_w - pad - icon_btn,
+            fullscreen_rect[0] - 6. - icon_btn,
             28. - icon_btn / 2.,
             icon_btn,
             icon_btn,
         ];
         let activity = [add[0] - 6. - icon_btn, add[1], icon_btn, icon_btn];
-        let search_w = if compact {
-            (win_w * 0.21).clamp(112., 156.)
-        } else {
-            (win_w * 0.20).clamp(176., 230.)
-        };
-        let search = [activity[0] - 8. - search_w, 11., search_w, 34.];
-        let clear_search = (!lib.query.is_empty()).then_some([
-            search[0] + search[2] - 28.,
-            search[1] + 5.,
-            24.,
-            24.,
-        ]);
 
         let (w_store, w_lib, w_sess, w_live) = if compact {
             (66., 76., 90., 58.)
@@ -756,6 +760,20 @@ impl Layout {
         let cap_pad = 4.;
         let cap_w = cap_pad * 2. + w_store + w_lib + w_sess + w_live + tab_gap * 3.;
         let avail_l = forward[0] + forward[2] + 8.;
+        let max_search_w = (activity[0] - 8. - (avail_l + cap_w + 8.)).max(52.);
+        let search_w = if compact {
+            (win_w * 0.16).clamp(80., 148.).min(max_search_w)
+        } else {
+            (win_w * 0.19).clamp(160., 224.).min(max_search_w)
+        };
+        let search = [activity[0] - 8. - search_w, 11., search_w, 34.];
+        let clear_search = (!lib.query.is_empty()).then_some([
+            search[0] + search[2] - 28.,
+            search[1] + 5.,
+            24.,
+            24.,
+        ]);
+
         let avail_r = search[0] - 8.;
         let cap_x = (avail_l + ((avail_r - avail_l) - cap_w) * 0.5)
             .max(avail_l)
@@ -784,6 +802,7 @@ impl Layout {
             clear_search,
             activity,
             add,
+            fullscreen: fullscreen_rect,
         };
 
         // Subheader bar geometry (macOS LibraryView header parity).
@@ -959,6 +978,7 @@ impl Layout {
         // Modal / Full-screen sub-pages.
         if let Some(_room) = lib.lobby.as_ref() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             self.push_hit(Hit::Chat, [right - 110., 68., 110., 38.]);
             let end = self.bottom - 104.;
             self.push_hit(Hit::ChatSubmit, [right - 136., end, 136., 46.]);
@@ -966,6 +986,7 @@ impl Layout {
         }
         if lib.options {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             for (hit, [l, t, bw, bh], _) in settings_actions(lib, w) {
                 self.push_hit(hit, [x + l, t, bw, bh]);
             }
@@ -973,6 +994,7 @@ impl Layout {
         }
         if let Some(issue) = lib.issue.as_ref() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             for i in 0..issue.sessions.len() {
                 let top = 216. + i as f32 * 58.;
                 self.push_hit(Hit::IssueSession(i), [x, top, w, 48.]);
@@ -990,12 +1012,14 @@ impl Layout {
         }
         if lib.invitation().is_some() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             self.push_hit(Hit::Join, [x + 24., 212., 180., 44.]);
             self.push_hit(Hit::Home, [x + 218., 212., 140., 44.]);
             return;
         }
         if lib.invite_prompt.is_some() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             let card_w = w.min(540.);
             let cx = (self.win_w - card_w) * 0.5;
             let cy = 156.;
@@ -1266,6 +1290,7 @@ impl Layout {
         }
         self.push_hit(Hit::Activity, self.top_bar.activity);
         self.push_hit(Hit::AddGame, self.top_bar.add);
+        self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
 
         // Footer sharing pill.
         let share = iris_games::store::bandwidth::sharing_snapshot();
@@ -1340,6 +1365,7 @@ impl Layout {
             lib,
             self.loading.is_some(),
             has_mini,
+            false,
         )
         .hit_at(x, y)
     }
@@ -1362,7 +1388,7 @@ impl Layout {
         p.rect([0., 0., self.win_w, self.win_h], NIGHT);
 
         // Draw top chrome bar on every screen.
-        self.draw_top_bar(&mut p, lib, hover);
+        self.draw_top_bar(&mut p, lib, hover, state.fullscreen);
 
         // Modal / secondary full views.
         if let Some(room) = &lib.lobby {
@@ -1374,7 +1400,7 @@ impl Layout {
             };
         }
         if lib.options {
-            self.draw_settings(&mut p, lib, state.mic_test, hover);
+            self.draw_settings(&mut p, lib, state.mic_test, hover, state.fullscreen);
             return Frame {
                 flags: 1,
                 hud: p.hud,
@@ -1552,8 +1578,7 @@ impl Layout {
         p.rect([0., self.content_bottom, self.win_w, 1.], BORDER_SUBTLE);
         let share = iris_games::store::bandwidth::sharing_snapshot();
         let show_share_pill = share.high_bandwidth || share.paused;
-        let help =
-            "Drop a game folder or click +   ·   F11 fullscreen   ·   Shift+Tab in-game menu";
+        let help = "Drop a game folder or click +   ·   F11 / Alt+Enter fullscreen   ·   Shift+Tab in-game menu";
         let (hint, color) = if lib.notice.is_empty() {
             (help, DIM)
         } else {
@@ -1595,7 +1620,7 @@ impl Layout {
         }
     }
 
-    fn draw_top_bar(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>) {
+    fn draw_top_bar(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>, fullscreen: bool) {
         let tb = self.top_bar;
         p.rect([0., 0., self.win_w, TOP_BAR_H], BAR_BG);
         p.rect([0., TOP_BAR_H - 1., self.win_w, 1.], BORDER_SUBTLE);
@@ -1630,6 +1655,21 @@ impl Layout {
             );
         }
 
+        // Fullscreen / Windowed toggle button — always reachable in the top-right corner,
+        // even inside modals/Settings or on keyboards without an F11 key.
+        let fs_bg = if hover == Some(Hit::Fullscreen) {
+            SURFACE
+        } else {
+            PILL_BG
+        };
+        p.pill(tb.fullscreen, fs_bg);
+        p.round_outline(tb.fullscreen, if fullscreen { LIME } else { BORDER_SUBTLE }, 17);
+        if fullscreen {
+            p.text_centered(tb.fullscreen, 13., WHITE, "Windowed", true);
+        } else {
+            p.center_icon(tb.fullscreen, 17., Icon::Expand, TEXT_SUB);
+        }
+
         if lib.options {
             p.text(
                 tb.brand[0] + tb.brand[2] + 16.,
@@ -1637,7 +1677,7 @@ impl Layout {
                 13.,
                 TEXT_SUB,
                 "Tab to switch sections   ·   Esc to close",
-                320.,
+                (tb.fullscreen[0] - (tb.brand[0] + tb.brand[2] + 24.)).max(120.),
             );
             return;
         }
@@ -2898,6 +2938,7 @@ impl Layout {
         lib: &Library,
         mic: MicTestInfo<'_>,
         hover: Option<Hit>,
+        fullscreen: bool,
     ) {
         use SettingsTab::*;
         let (x, w) = (self.left, self.width);
@@ -2966,7 +3007,7 @@ impl Layout {
             System => {
                 p.strong(
                     x,
-                    225.,
+                    266.,
                     16.,
                     WHITE,
                     &format!("Updates   ·   Iris Games v{}", update.current_version),
@@ -2974,7 +3015,7 @@ impl Layout {
                 );
                 p.text(
                     x,
-                    316.,
+                    344.,
                     14.,
                     if update.step == iris_games::updater::UpdateStep::Failed {
                         WARN
@@ -2985,9 +3026,9 @@ impl Layout {
                     w,
                 );
                 if let Some(fraction) = update.progress {
-                    p.pill([x, 338., w, 5.], SURFACE);
+                    p.pill([x, 364., w, 5.], SURFACE);
                     if fraction > 0. {
-                        p.pill([x, 338., w * fraction.min(1.) as f32, 5.], LIME);
+                        p.pill([x, 364., w * fraction.min(1.) as f32, 5.], LIME);
                     }
                 }
                 update.detail.as_deref().unwrap_or("")
@@ -3041,6 +3082,7 @@ impl Layout {
                 Hit::AutoMuteOvermuted => Some(prefs.auto_mute_overmuted),
                 Hit::LaunchOnStartup => Some(prefs.launch_on_startup),
                 Hit::StartMinimized => Some(prefs.start_minimized),
+                Hit::Fullscreen => Some(fullscreen),
                 Hit::AutoCheckUpdates => Some(prefs.auto_check_updates),
                 Hit::AutoInstallUpdates => Some(prefs.auto_install_updates),
                 _ => None,
@@ -3384,6 +3426,7 @@ mod tests {
                         mic_test: Default::default(),
                         covers: &HashMap::new(),
                         hover: None,
+                        fullscreen: false,
                     },
                 );
                 assert!(
@@ -3416,45 +3459,59 @@ mod tests {
         let lib = Library::new(dir.path().join("library"), true)?;
         let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
         for width in [680, 900, 940, 1024, 1440] {
-            let layout = Layout::with_state((width, 460), &lib, true, false);
-            assert!(
-                layout.top_bar.capsule[0] + layout.top_bar.capsule[2] <= layout.top_bar.search[0]
-            );
-            assert!(layout.hit_rect(Hit::Play(0)).is_none());
-            assert!(layout.hit_rect(Hit::CancelLoad).is_some());
-            let loading = LoadingView {
-                title: "Starting Star Catch…".into(),
-                stage: "Preparing graphics…".into(),
-                fraction: Some(0.625),
-                detail: String::new(),
-                elapsed_secs: 2.,
-            };
-            let frame = layout.frame(
-                &lib,
-                &font,
-                &MenuState {
-                    mini: None,
-                    loading: Some(&loading),
-                    mic_test: Default::default(),
-                    covers: &HashMap::new(),
-                    hover: None,
-                },
-            );
-            for label in [
-                "Preparing graphics…",
-                "Starting Star Catch…",
-                "63%",
-                "Cancel",
-                "Store",
-                "Library",
-            ] {
+            for fullscreen in [false, true] {
+                let layout = Layout::with_state((width, 460), &lib, true, false, fullscreen);
                 assert!(
-                    frame
-                        .hud
-                        .iter()
-                        .any(|cmd| matches!(cmd,Hud::Text{text,..} if text==label)),
-                    "missing {label}"
+                    layout.top_bar.capsule[0] + layout.top_bar.capsule[2] <= layout.top_bar.search[0],
+                    "width={width} fullscreen={fullscreen}"
                 );
+                assert!(layout.hit_rect(Hit::Fullscreen).is_some());
+                assert!(layout.hit_rect(Hit::Play(0)).is_none());
+                assert!(layout.hit_rect(Hit::CancelLoad).is_some());
+                let loading = LoadingView {
+                    title: "Starting Star Catch…".into(),
+                    stage: "Preparing graphics…".into(),
+                    fraction: Some(0.625),
+                    detail: String::new(),
+                    elapsed_secs: 2.,
+                };
+                let frame = layout.frame(
+                    &lib,
+                    &font,
+                    &MenuState {
+                        mini: None,
+                        loading: Some(&loading),
+                        mic_test: Default::default(),
+                        covers: &HashMap::new(),
+                        hover: None,
+                        fullscreen,
+                    },
+                );
+                for label in [
+                    "Preparing graphics…",
+                    "Starting Star Catch…",
+                    "63%",
+                    "Cancel",
+                    "Store",
+                    "Library",
+                ] {
+                    assert!(
+                        frame
+                            .hud
+                            .iter()
+                            .any(|cmd| matches!(cmd,Hud::Text{text,..} if text==label)),
+                        "missing {label}"
+                    );
+                }
+                if fullscreen {
+                    assert!(
+                        frame
+                            .hud
+                            .iter()
+                            .any(|cmd| matches!(cmd,Hud::Text{text,..} if text=="Windowed")),
+                        "missing Windowed button when fullscreen"
+                    );
+                }
             }
         }
         Ok(())
