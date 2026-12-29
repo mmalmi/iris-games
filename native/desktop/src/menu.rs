@@ -257,6 +257,47 @@ impl Line<'_> {
         );
     }
 
+    fn toggle(&mut self, end: f32, t: f32, on: bool) {
+        self.pill(
+            [end - 48., t + 10., 36., 20.],
+            if on { LIME } else { 0xff655651 },
+        );
+        self.pill(
+            [end - if on { 30. } else { 46. }, t + 12., 16., 16.],
+            if on { NIGHT } else { WHITE },
+        );
+    }
+
+    pub fn privacy_row(
+        &mut self,
+        rect: [f32; 4],
+        label: &str,
+        command: &str,
+        lib: &Library,
+        hot: bool,
+    ) {
+        let [left, t, width, height] = rect;
+        let prefs = &lib.settings.prefs;
+        let end = left + width;
+        self.card(rect, if hot { CARD_HOVER } else { CARD_BG }, 10);
+        let on = match command {
+            "presence" => prefs.show_presence,
+            "messages" => !prefs.disable_message_notices,
+            "joins" => !prefs.disable_join_notices,
+            "requests" => {
+                let value = prefs.requests.label();
+                let vw = self.measure(14., value);
+                self.text(left + 14., t + 11., 14., WHITE, label, width - vw - 56.);
+                self.text(end - vw - 36., t + 11., 14., LIME, value, vw + 1.);
+                self.center_icon([end - 32., t, 24., height], 12., Icon::Forward, MUTED);
+                return;
+            }
+            _ => return,
+        };
+        self.text(left + 14., t + 11., 14., WHITE, label, width - 70.);
+        self.toggle(end, t, on);
+    }
+
     pub fn text_centered(
         &mut self,
         [x, y, w, h]: [f32; 4],
@@ -2983,6 +3024,10 @@ impl Layout {
                 );
                 continue;
             }
+            if let Hit::PrivacyOption(command) = hit {
+                p.privacy_row(rect, label, command, lib, hot);
+                continue;
+            }
             let on = match hit {
                 Hit::Sound => Some(!prefs.muted),
                 Hit::Peers => Some(!prefs.disable_peers),
@@ -2998,9 +3043,6 @@ impl Layout {
                 Hit::StartMinimized => Some(prefs.start_minimized),
                 Hit::AutoCheckUpdates => Some(prefs.auto_check_updates),
                 Hit::AutoInstallUpdates => Some(prefs.auto_install_updates),
-                Hit::PrivacyOption("presence") => Some(prefs.show_presence),
-                Hit::PrivacyOption("messages") => Some(!prefs.disable_message_notices),
-                Hit::PrivacyOption("joins") => Some(!prefs.disable_join_notices),
                 _ => None,
             };
             let primary = matches!(hit, Hit::Settings | Hit::UpdateAction)
@@ -3038,14 +3080,7 @@ impl Layout {
                 if paused {
                     p.text(end - 112., t + 11., 14., WARN, "Paused", 60.);
                 }
-                p.pill(
-                    [end - 48., t + 10., 36., 20.],
-                    if on { LIME } else { 0xff655651 },
-                );
-                p.pill(
-                    [end - if on { 30. } else { 46. }, t + 12., 16., 16.],
-                    if on { NIGHT } else { WHITE },
-                );
+                p.toggle(end, t, on);
                 continue;
             }
             match hit {
@@ -3060,13 +3095,12 @@ impl Layout {
                         p.text_centered([end - 98., t, 96., height], 14., LIME, "Sign in", false);
                     }
                 }
-                Hit::PrivacyOption(_) | Hit::MicMode | Hit::CycleMic => {
+                Hit::MicMode | Hit::CycleMic => {
                     let value = match hit {
                         Hit::MicMode if prefs.mic_mode == "open" => "Always on",
                         Hit::MicMode => "Push to talk (hold V)",
                         Hit::CycleMic if prefs.mic_device_id.is_empty() => "System default",
-                        Hit::CycleMic => &prefs.mic_device_id,
-                        _ => prefs.requests.label(),
+                        _ => &prefs.mic_device_id,
                     };
                     let vw = p.measure(14., value).min(width - 194.);
                     p.text(left + 14., t + 11., 14., WHITE, label, width - vw - 56.);

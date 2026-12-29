@@ -1,4 +1,4 @@
-use crate::{library::Library, menu::Line};
+use crate::{icons::Icon, library::Library, menu::Line, privacy};
 use fontdue::Font;
 use iris_games::frame::Frame;
 use sdl3::{
@@ -31,11 +31,23 @@ pub fn format_chat_clock(ms: u64) -> Option<String> {
 #[derive(Default)]
 pub struct Chat {
     opened: bool,
+    privacy: bool,
     selected: Option<String>,
     draft: String,
     offset: usize,
     scroll: usize,
     error: String,
+}
+
+fn privacy_button(width: f32) -> [f32; 4] {
+    [width - 300., 24., 154., 36.]
+}
+fn privacy_rect(width: f32, i: usize) -> [f32; 4] {
+    let w = (width - 64.).min(760.);
+    [(width - w) / 2., 126. + i as f32 * 48., w, 40.]
+}
+fn inside([l, t, w, h]: [f32; 4], x: f32, y: f32) -> bool {
+    x >= l && x < l + w && y >= t && y < t + h
 }
 
 impl Chat {
@@ -82,6 +94,67 @@ impl Chat {
         (width, height): (u32, u32),
         video: &sdl3::VideoSubsystem,
     ) {
+        let click = match *e {
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => Some((x, y)),
+            _ => None,
+        };
+        if click.is_some_and(|(x, y)| inside(privacy_button(width as f32), x, y))
+            || matches!(
+                e,
+                Event::KeyDown {
+                    scancode: Some(Key::F4),
+                    repeat: false,
+                    ..
+                }
+            )
+        {
+            self.privacy = !self.privacy;
+            self.error.clear();
+            return;
+        }
+        if self.privacy {
+            if matches!(
+                e,
+                Event::KeyDown {
+                    scancode: Some(Key::Escape),
+                    ..
+                } | Event::GamepadButtonDown {
+                    button: Button::East,
+                    ..
+                }
+            ) {
+                self.privacy = false;
+                self.error.clear();
+                return;
+            }
+            if let Some((x, y)) = click {
+                for (i, &(_, command)) in privacy::ROWS.iter().enumerate() {
+                    if inside(privacy_rect(width as f32, i), x, y) {
+                        self.error = lib
+                            .settings
+                            .apply(command)
+                            .err()
+                            .map_or_else(String::new, |err| err.to_string());
+                        return;
+                    }
+                }
+            }
+            if !matches!(
+                e,
+                Event::KeyDown {
+                    scancode: Some(Key::F7),
+                    ..
+                }
+            ) && !click.is_some_and(|(x, y)| y < 82. && x > width as f32 - 130.)
+            {
+                return;
+            }
+        }
         let rows = lib.settings.friends.threads.len();
         let pos = lib
             .settings
@@ -249,10 +322,44 @@ impl Chat {
         };
         let friends = &lib.settings.friends;
         p.rect([0., 0., w, h], 0xf21a0c0b);
-        p.text(32., 29., 24., WHITE, "Friends & messages", w - 184.);
+        p.strong(32., 27., 23., WHITE, "Friends & messages", w - 344.);
+        let button = privacy_button(w);
+        p.pill(button, PANEL);
+        p.text_centered(
+            button,
+            14.,
+            LIME,
+            if self.privacy {
+                "Back to messages"
+            } else {
+                "Privacy settings"
+            },
+            true,
+        );
         p.text(w - 118., 35., 15., LIME, "Done   Esc", 110.);
-        p.rect([28., 82., 222., h - 117.], PANEL);
+        if self.privacy {
+            let [x, _, width, _] = privacy_rect(w, 0);
+            p.strong(x, 86., 18., WHITE, "Privacy", width);
+            for (i, &(label, command)) in privacy::ROWS.iter().enumerate() {
+                p.privacy_row(privacy_rect(w, i), label, command, lib, false);
+            }
+            let hint = if lib.settings.prefs.account().is_none() {
+                "Sign in under Settings → Profiles to share your online status."
+            } else {
+                "Online presence is public. The game you’re playing stays private."
+            };
+            p.text(x, 334., 14., DIM, hint, width);
+            p.text(x, 366., 14., LIME, &self.error, width);
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
         let rows = &friends.threads;
+        if !rows.is_empty() {
+            p.card([28., 82., 222., h - 117.], PANEL, 14);
+        }
         let start = self.offset.min(
             rows.len()
                 .saturating_sub((height as usize).saturating_sub(164) / 49),
@@ -266,7 +373,7 @@ impl Chat {
             let y = 100. + 49. * i as f32;
             let chosen = self.selected.as_deref() == Some(&row.key);
             if chosen {
-                p.rect([32., y, 214., 46.], 0xff493332);
+                p.card([32., y, 214., 46.], 0xff493332, 10);
             }
             let detail = if row.request {
                 "Message request"
@@ -368,7 +475,7 @@ impl Chat {
             let (title, detail) = if !friends.enabled() {
                 (
                     "You’re offline",
-                    "Enable online presence in Settings → Privacy.",
+                    "Turn on public online presence in Privacy settings to chat.",
                 )
             } else if !friends.connected {
                 ("Connecting…", "Looking for friends online")
@@ -380,15 +487,17 @@ impl Chat {
             } else {
                 ("Choose a player", "Use ↑ and ↓ to select a conversation.")
             };
-            p.text(280., 118., 20., WHITE, title, w - 315.);
-            p.text(
-                280.,
-                158.,
-                15.,
-                DIM,
-                friends.error.as_deref().unwrap_or(detail),
-                w - 315.,
-            );
+            let left = if rows.is_empty() { 28. } else { 270. };
+            let width = w - left - 28.;
+            let mid = h / 2.;
+            p.center_icon([left, mid - 62., width, 46.], 40., Icon::Chat, LIME);
+            p.text_centered([left, mid, width, 30.], 20., WHITE, title, true);
+            let detail = friends.error.as_deref().unwrap_or(detail);
+            if p.measure(14., detail) < width - 10. {
+                p.text_centered([left, mid + 38., width, 24.], 14., DIM, detail, false);
+            } else {
+                p.wrap_text(left, mid + 38., 14., 19., DIM, detail, width, 3);
+            }
         }
         Frame {
             flags: 1,
