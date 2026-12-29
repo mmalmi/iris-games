@@ -4,10 +4,14 @@ use hashtree_updater::{
     HapsInstallInfo, HapsManagedUpdateResult, UpdateCheck, apply_haps_managed_update_for_install,
     current_haps_install, find_haps_binary, haps_release_event_id, is_haps_managed_install,
 };
+use serde::Deserialize;
+#[cfg(target_os = "macos")]
+use std::process::Output;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     thread,
     time::Duration,
@@ -124,8 +128,7 @@ pub(crate) fn apply_haps_update(
         bail!("update cancelled");
     }
     let release_id = haps_release_event_id(check);
-    let applied =
-        apply_haps_managed_update_for_install(info, release_id).map_err(|err| anyhow!("{err}"))?;
+    let (applied, used_unaudited) = apply_haps_managed_update_with_fallback(info, release_id)?;
     let launch_target = applied
         .app_path
         .clone()
@@ -135,30 +138,290 @@ pub(crate) fn apply_haps_update(
                 .map(Path::to_path_buf)
         })
         .ok_or_else(|| {
-            let _ = rollback_haps(info);
+            let _ = rollback_haps(info, used_unaudited);
             anyhow!("Haps update succeeded but reported no launchable app path")
         })?;
     if !launch_target.exists() {
-        let _ = rollback_haps(info);
+        let _ = rollback_haps(info, used_unaudited);
         bail!("Haps update target missing at {}", launch_target.display());
     }
     if let Err(err) = relaunch_target(relaunch, &launch_target) {
         if applied.updated && applied.release_id != info.current_release_id {
-            let _ = rollback_haps(info);
+            let _ = rollback_haps(info, used_unaudited);
         }
         return Err(err);
     }
     Ok(applied)
 }
 
-fn rollback_haps(info: &HapsInstallInfo) -> Result<()> {
+pub(crate) fn is_haps_audit_requirement_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("warning") || lower.contains("muted") || lower.contains("publisher") {
+        return false;
+    }
+    lower.contains("--allow-unaudited")
+        || (lower.contains("audit")
+            && (lower.contains("require")
+                || lower.contains("found 0")
+                || lower.contains("attestation")))
+}
+
+fn is_64_lower_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_safe_relative_path(path: &str) -> bool {
+    if path.is_empty() || path.len() > 4096 || path.starts_with('/') {
+        return false;
+    }
+    path.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.ends_with(['.', ' '])
+            && !segment
+                .chars()
+                .any(|c| c.is_control() || "\\:<>\"|?*".contains(c))
+    })
+}
+
+fn default_minimum_attestations() -> usize {
+    1
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorEnvelope {
+    error: Option<HapsCliErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliErrorDetail {
+    message: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckEnvelope {
+    #[serde(default)]
+    status: String,
+    current: HapsCliCheckRelease,
+    release: HapsCliCheckRelease,
+    #[serde(default = "default_minimum_attestations")]
+    minimum_attestations: usize,
+}
+
+#[derive(Deserialize)]
+struct HapsCliCheckRelease {
+    #[serde(default)]
+    release_id: String,
+    #[serde(default)]
+    audits: Vec<serde_json::Value>,
+    #[serde(default)]
+    warnings: Vec<serde_json::Value>,
+    #[serde(default)]
+    muted: bool,
+    #[serde(default)]
+    overmuted: bool,
+}
+
+#[derive(Deserialize)]
+struct HapsCliInstallEnvelope {
+    #[serde(default)]
+    status: String,
+    release: HapsCliReleaseJson,
+    #[serde(default)]
+    install_dir: Option<PathBuf>,
+    #[serde(default)]
+    app_path: Option<PathBuf>,
+    #[serde(default)]
+    command_paths: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct HapsCliReleaseJson {
+    release_id: String,
+    package: HapsCliPackageJson,
+}
+
+#[derive(Deserialize)]
+struct HapsCliPackageJson {
+    name: String,
+    version: String,
+    #[serde(default)]
+    app: Option<String>,
+    #[serde(default)]
+    commands: BTreeMap<String, String>,
+}
+
+fn parse_haps_json_error(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let envelope: HapsCliErrorEnvelope = serde_json::from_str(trimmed).ok()?;
+    envelope
+        .error
+        .and_then(|err| err.message)
+        .map(|msg| msg.trim().to_string())
+        .filter(|msg| !msg.is_empty())
+}
+
+fn current_haps_release_is_unaudited(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> bool {
+    let mut cmd = Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--check")
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
+        cmd.arg("--release").arg(release_id);
+    }
+    let Ok(output) = cmd.stdin(Stdio::null()).output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Ok(parsed) = serde_json::from_str::<HapsCliCheckEnvelope>(stdout.trim()) else {
+        return false;
+    };
+    (parsed.status == "available" || parsed.status == "current")
+        && parsed.minimum_attestations <= 1
+        && (parsed.current.release_id.is_empty()
+            || parsed.current.release_id == info.current_release_id)
+        && parsed.current.audits.is_empty()
+        && parsed.release.warnings.is_empty()
+        && !parsed.release.muted
+        && !parsed.release.overmuted
+}
+
+fn run_haps_update_unaudited(
+    haps_bin: &Path,
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> Result<HapsManagedUpdateResult> {
+    let mut cmd = Command::new(haps_bin);
+    cmd.arg("--home")
+        .arg(&info.home)
+        .arg("update")
+        .arg(info.package_identity())
+        .arg("--if-current")
+        .arg(&info.current_release_id)
+        .arg("--json");
+    if let Some(release_id) = release_id.map(str::trim).filter(|id| is_64_lower_hex(id)) {
+        cmd.arg("--release").arg(release_id);
+    }
+    cmd.arg("--allow-unaudited");
+    let output = cmd.stdin(Stdio::null()).output().with_context(|| {
+        format!(
+            "failed to launch {} for Haps-managed update",
+            haps_bin.display()
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let message = parse_haps_json_error(&stdout)
+            .or_else(|| {
+                let err = stderr.trim();
+                (!err.is_empty()).then(|| err.to_string())
+            })
+            .or_else(|| {
+                let out = stdout.trim();
+                (!out.is_empty()).then(|| out.to_string())
+            })
+            .unwrap_or_else(|| format!("exit status {}", output.status));
+        bail!("haps update failed: {message}");
+    }
+    let parsed: HapsCliInstallEnvelope = serde_json::from_str(stdout.trim())
+        .context("failed to parse `haps update --json` output")?;
+    if !parsed.status.is_empty() && parsed.status != "installed" && parsed.status != "current" {
+        bail!("unexpected `haps update --json` status: {}", parsed.status);
+    }
+    let package = parsed.release.package.name;
+    let version = parsed.release.package.version;
+    let release_id = parsed.release.release_id;
+    let tag = if version.starts_with('v') || version.starts_with('V') {
+        version.clone()
+    } else {
+        format!("v{version}")
+    };
+    let install_dir = parsed.install_dir.unwrap_or_else(|| {
+        info.home
+            .join("packages")
+            .join(&info.publisher_hex)
+            .join(&package)
+            .join(&release_id)
+    });
+    let app_path = parsed.app_path.or_else(|| {
+        parsed
+            .release
+            .package
+            .app
+            .as_deref()
+            .filter(|rel| is_safe_relative_path(rel))
+            .map(|rel| install_dir.join(rel))
+    });
+    let mut command_paths = parsed.command_paths;
+    if command_paths.is_empty() {
+        for (cmd_name, rel) in &parsed.release.package.commands {
+            if is_safe_relative_path(rel) {
+                command_paths.insert(cmd_name.clone(), install_dir.join(rel));
+            }
+        }
+    }
+    let updated = release_id != info.current_release_id;
+    Ok(HapsManagedUpdateResult {
+        package,
+        version,
+        tag,
+        release_id,
+        updated,
+        install_dir,
+        app_path,
+        command_paths,
+    })
+}
+
+pub(crate) fn apply_haps_managed_update_with_fallback(
+    info: &HapsInstallInfo,
+    release_id: Option<&str>,
+) -> Result<(HapsManagedUpdateResult, bool)> {
+    match apply_haps_managed_update_for_install(info, release_id) {
+        Ok(applied) => Ok((applied, false)),
+        Err(err) => {
+            let message = err.to_string();
+            let haps_bin = find_haps_binary(&info.home);
+            if is_haps_audit_requirement_error(&message)
+                && current_haps_release_is_unaudited(&haps_bin, info, release_id)
+            {
+                let applied = run_haps_update_unaudited(&haps_bin, info, release_id)?;
+                return Ok((applied, true));
+            }
+            Err(anyhow!("{err}"))
+        }
+    }
+}
+
+fn rollback_haps(info: &HapsInstallInfo, allow_unaudited: bool) -> Result<()> {
     let haps_bin = find_haps_binary(&info.home);
-    let output = Command::new(&haps_bin)
-        .arg("--home")
+    let mut cmd = Command::new(&haps_bin);
+    cmd.arg("--home")
         .arg(&info.home)
         .arg("--non-interactive")
         .arg("rollback")
-        .arg(info.package_identity())
+        .arg(info.package_identity());
+    if allow_unaudited {
+        cmd.arg("--allow-unaudited");
+    }
+    let output = cmd
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("failed to run {} for Haps rollback", haps_bin.display()))?;
@@ -745,4 +1008,90 @@ fn stderr_snippet(output: &Output) -> String {
 #[allow(dead_code)]
 pub(crate) fn brief_pause() {
     thread::sleep(Duration::from_millis(25));
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn haps_update_fallback_allows_unaudited_only_when_current_is_unaudited() {
+        let pubkey = "a".repeat(64);
+        let old_release = "b".repeat(64);
+        let new_release = "c".repeat(64);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".haps");
+        let bin_dir = home.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let haps_bin = bin_dir.join("haps");
+        let new_slot = home
+            .join("packages")
+            .join(&pubkey)
+            .join("iris-games")
+            .join(&new_release);
+        let new_cmd = new_slot.join("iris-games-desktop");
+        let info = HapsInstallInfo {
+            home: home.clone(),
+            publisher_hex: pubkey.clone(),
+            package: "iris-games".to_string(),
+            current_release_id: old_release.clone(),
+        };
+
+        // 1. Current unaudited + default minimum (1) + no warnings -> retries with --allow-unaudited.
+        let ok_script = format!(
+            r#"#!/bin/sh
+has_check=0
+has_allow=0
+for arg in "$@"; do
+  [ "$arg" = "--check" ] && has_check=1
+  [ "$arg" = "--allow-unaudited" ] && has_allow=1
+done
+if [ "$has_check" = 1 ]; then
+  cat <<'EOF'
+{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}
+EOF
+  exit 0
+fi
+if [ "$has_allow" = 1 ]; then
+  cat <<'EOF'
+{{"status":"installed","release":{{"release_id":"{new_release}","package":{{"name":"iris-games","version":"0.1.14","commands":{{"iris-games":"iris-games-desktop"}}}}}},"install_dir":"{}","command_paths":{{"iris-games":"{}"}}}}
+EOF
+  exit 0
+fi
+echo '{{"error":{{"code":"operation_failed","message":"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited"}}}}'
+exit 1
+"#,
+            new_slot.display(),
+            new_cmd.display(),
+        );
+        fs::write(&haps_bin, ok_script).unwrap();
+        fs::set_permissions(&haps_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let (applied, used_unaudited) =
+            apply_haps_managed_update_with_fallback(&info, Some(&new_release)).unwrap();
+        assert!(used_unaudited);
+        assert_eq!(applied.release_id, new_release);
+        assert_eq!(applied.version, "0.1.14");
+
+        // 2. Current audited, hardened threshold (>1), or active warning must stay blocked.
+        for check_json in [
+            format!(
+                r#"{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[{{"id":"a1"}}],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}"#
+            ),
+            format!(
+                r#"{{"status":"available","minimum_attestations":2,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}}}}"#
+            ),
+            format!(
+                r#"{{"status":"available","minimum_attestations":1,"current":{{"release_id":"{old_release}","audits":[],"warnings":[],"muted":false,"overmuted":false}},"release":{{"release_id":"{new_release}","audits":[],"warnings":[{{"id":"w1"}}],"muted":false,"overmuted":false}}}}"#
+            ),
+        ] {
+            let blocked_script = format!(
+                "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--check\" ]; then\n    printf '%s\\n' '{check_json}'\n    exit 0\n  fi\n  if [ \"$arg\" = \"--allow-unaudited\" ]; then\n    echo 'unexpected --allow-unaudited' >&2\n    exit 99\n  fi\ndone\necho '{{\"error\":{{\"code\":\"operation_failed\",\"message\":\"release requires 1 audit(s) from your social graph; found 0. bypass with --allow-unaudited\"}}}}'\nexit 1\n"
+            );
+            fs::write(&haps_bin, blocked_script).unwrap();
+            let err = apply_haps_managed_update_with_fallback(&info, Some(&new_release))
+                .expect_err("must not bypass audits");
+            assert!(is_haps_audit_requirement_error(&err.to_string()), "{err}");
+        }
+    }
 }

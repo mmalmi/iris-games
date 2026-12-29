@@ -62,6 +62,7 @@ enum UpdateFailure {
     CheckFailed,
     NoAppForComputer,
     DownloadFailed,
+    AuditRequired,
     InstallFailed,
     NoPermission,
     DidNotFinish,
@@ -778,13 +779,24 @@ impl AppUpdater {
                         self.set_stage(attempt, Stage::Restarting { version });
                     }
                     Err(err) => {
-                        self.fail(
-                            attempt,
-                            Some(version),
-                            UpdateFailure::InstallFailed,
-                            None,
-                            format!("{err:#}"),
-                        );
+                        let diagnostic = format!("{err:#}");
+                        if install::is_haps_audit_requirement_error(&diagnostic) {
+                            self.fail(
+                                attempt,
+                                Some(version),
+                                UpdateFailure::AuditRequired,
+                                None,
+                                diagnostic,
+                            );
+                        } else {
+                            self.fail(
+                                attempt,
+                                Some(version),
+                                UpdateFailure::InstallFailed,
+                                summarize_install_error(&diagnostic),
+                                diagnostic,
+                            );
+                        }
                     }
                 }
                 return;
@@ -943,12 +955,13 @@ impl AppUpdater {
                 );
             }
             Err(InstallError::Failed(err)) => {
+                let diagnostic = format!("{err:#}");
                 self.fail(
                     attempt,
                     Some(version),
                     UpdateFailure::InstallFailed,
-                    None,
-                    format!("{err:#}"),
+                    summarize_install_error(&diagnostic),
+                    diagnostic,
                 );
             }
         }
@@ -1114,9 +1127,19 @@ fn build_view(state: &State, config: &UpdaterConfig) -> UpdateView {
                     "Couldn’t download the update".into(),
                     Some("Check your connection and try again.".into()),
                 ),
+                UpdateFailure::AuditRequired => (
+                    match version {
+                        Some(v) => format!("Update {v} needs a Haps audit"),
+                        None => "Update needs a Haps audit".into(),
+                    },
+                    Some("Run `haps update --audit` or open App Store.".into()),
+                ),
                 UpdateFailure::InstallFailed => (
                     "Couldn’t install the update".into(),
-                    Some("Iris Games was not changed. Try again.".into()),
+                    Some(match context {
+                        Some(reason) if !reason.is_empty() => reason.clone(),
+                        _ => "Iris Games was not changed. Try again.".into(),
+                    }),
                 ),
                 UpdateFailure::NoPermission => (
                     "Couldn’t replace Iris Games".into(),
@@ -1150,6 +1173,32 @@ fn build_view(state: &State, config: &UpdaterConfig) -> UpdateView {
     }
 
     view
+}
+
+fn summarize_install_error(diagnostic: &str) -> Option<String> {
+    let cleaned: String = diagnostic.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut trimmed = cleaned.as_str();
+    for prefix in ["install failed:", "haps update failed:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            trimmed = rest.trim();
+        }
+    }
+    let trimmed = trimmed.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= 140 {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn version_reached(current: &str, target: &str) -> bool {
@@ -1649,5 +1698,59 @@ mod tests {
         assert_eq!(dismissed.step, UpdateStep::Available);
 
         Ok(())
+    }
+
+    #[test]
+    fn haps_audit_and_install_failures_surface_actionable_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let updater = AppUpdater::with_config(UpdaterConfig {
+            current_version: "0.1.13".into(),
+            root_dir: dir.path().to_path_buf(),
+            state_dir: dir.path().join("Updates"),
+            app_path: None,
+            update_ref_override: None,
+            auto_check_interval: Duration::from_secs(60),
+            manifest_timeout: Duration::from_millis(200),
+            download_timeout: Duration::from_secs(5),
+            notice_duration: Duration::from_secs(10),
+            relaunch: Relaunch::default(),
+            allow_auto_checks: false,
+        });
+        updater.fail(
+            0,
+            Some("v0.1.14".into()),
+            UpdateFailure::AuditRequired,
+            None,
+            "haps update failed: release requires 1 audit(s) from your social graph; found 0."
+                .into(),
+        );
+        let audit_view = updater.view();
+        assert_eq!(audit_view.step, UpdateStep::Failed);
+        assert_eq!(audit_view.status, "Update v0.1.14 needs a Haps audit");
+        assert_eq!(
+            audit_view.detail.as_deref(),
+            Some("Run `haps update --audit` or open App Store.")
+        );
+
+        let summarized = summarize_install_error(
+            "install failed: haps update failed: trusted release warnings:\n  abc: broken build",
+        );
+        assert_eq!(
+            summarized.as_deref(),
+            Some("trusted release warnings: abc: broken build")
+        );
+        updater.fail(
+            0,
+            Some("v0.1.14".into()),
+            UpdateFailure::InstallFailed,
+            summarized,
+            "haps update failed: trusted release warnings: abc: broken build".into(),
+        );
+        let install_view = updater.view();
+        assert_eq!(install_view.status, "Couldn’t install the update");
+        assert_eq!(
+            install_view.detail.as_deref(),
+            Some("trusted release warnings: abc: broken build")
+        );
     }
 }
