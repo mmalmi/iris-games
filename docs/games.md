@@ -30,6 +30,12 @@ Validate with `pnpm games check /path/to/stage`, run a hot-reloading preview wit
 - **Scalable saves and multi-writer merge.** Keep hot state/index in `write_save()` (≤ 4 MiB, or sharded `IHT1`). When `flags & 32768` is set, offload large/spatial data (`models/<id>`, `planets/<p>/cells/...`) to [World Tree I/O](wasm-v1.md#world-tree-io-and-public-worlds) (ops `13`–`16`, up to **1 GiB / 65,536 files**, no permissions): boot loads only `world.save`, tiles/models lazy-stream on demand, and edits rewrite only changed Merkle branches (`O(depth)`). For concurrent merges, follow [Hashtree multi-writer merge](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/hashtree-spec/blob/main/specs/multi-writer-merge.md) (`hashtree-merge` / `@hashtree/merge`); keep live poses and order-dependent edits on `net_out`.
 - **Performance gate.** Profile desktop, touch, idle, and background states (startup, input delay, frame time, CPU, peak memory, net bytes, download/cache size, save writes). Reuse allocations, compress assets, send deltas, and skip unchanged saves. Make a short performance test part of the release gate (warm frame time, audio coverage, package size) and fix regressions before publishing.
 
+### Suggest changes to the original developer
+
+After testing a remix of a game’s source, ask “Would you like me to suggest these changes to the game’s original developer?” Explain which code and account details would be public. Wait for an explicit yes before sharing. Publishing a separate game needs its own approval.
+
+For Iris Git, verify the original game’s source URL from its listing, check the changes and history for private data, and confirm the signing account. Push the tested branch to the user’s fork. Check for an existing request with `htree pr list <original-game-url>`. To open a new pull request, use `htree pr create <original-game-url> --clone-url <fork-url> --branch <branch> --target-branch <upstream-branch> --title "<summary>"`. Share the link so the user can follow the developer’s review.
+
 ## 3. Publish with Haps
 
 Publish only with the creator’s approval using [Publish a browser game with Haps](https://appstore.iris.to/publish/#browser-games) and your tested `stage` folder.

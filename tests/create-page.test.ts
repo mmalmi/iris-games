@@ -120,6 +120,10 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
   assert.ok(robots.includes('Sitemap: https://games.iris.to/sitemap.xml'))
   assert.ok(sitemap.includes('<loc>https://games.iris.to/</loc>'))
   assert.ok(sitemap.includes('<loc>https://games.iris.to/create</loc>'))
+  for (const guide of [md, llms]) {
+    assert.match(guide, /Would you like me to suggest these changes to the game’s original developer\?/)
+    assert.match(guide, /htree pr create/)
+  }
   assert.ok(llms.includes('https://games.iris.to/create'))
   assert.ok(llms.includes('https://games.iris.to/create.md'))
   assert.ok(llms.includes('https://games.iris.to/docs/wasm-v1.md'))

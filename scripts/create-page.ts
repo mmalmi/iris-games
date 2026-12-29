@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { examplePrompt, gameFeatures } from '../src/create-intro.ts'
 import { CREATE_DESCRIPTION } from '../src/seo.ts'
-import { PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK } from '../src/game-source.ts'
+import { PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK, REMIX_OFFER } from '../src/game-source.ts'
 import { HAPS_GUIDE, IRIS_GAMES_HTREE_REPO, IRIS_GAMES_REPO_URL } from '../src/site-links.ts'
 
 export const GAMES_ORIGIN = 'https://games.iris.to'
@@ -441,6 +441,7 @@ export function buildCreateOutputs(
 
 - [Iris Games store](${GAMES_ORIGIN}/): Play community games, join open lobbies, or watch live streams.
 - Inspect or remix a game: append \`.md\` to its listing URL (or send \`Accept: text/markdown\`) for its Haps address, declared source repo, and remix guidance.
+- ${REMIX_OFFER} For Iris Git, use \`htree pr create\` against the original game repository as described in the listing brief.
 
 ## Create and publish a game
 

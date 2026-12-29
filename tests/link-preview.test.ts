@@ -355,6 +355,17 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   assert.ok(htmlMeta.noscriptHtml?.includes('point your AI agent at this page and tell it what to change'))
   assert.match(htmlMeta.markdownBody ?? '', /Ask which changes the user wants[\s\S]*Publish only when asked[\s\S]*`repository` tag/)
   assert.ok(htmlMeta.markdownBody?.includes('# Aurora <Star>'))
+  assert.match(htmlMeta.markdownBody ?? '', /Would you like me to suggest these changes to the game’s original developer\?.*public.*explicit yes/)
+  assert.ok(htmlMeta.markdownBody?.includes(`htree pr create ${repo} `))
+  for (const repository of [undefined, 'https://example.org/team/game']) {
+    const event = makeGameEvent(sk, { name: 'aurora-star', repository })
+    const brief = await resolveLinkPreview(
+      { kind: 'listing-markdown', author: pk, name: 'aurora-star' },
+      { fetch: async () => Response.json({ allowed: true, event }) },
+    )
+    assert.equal(brief.markdownBody?.includes('Would you like me to suggest'), Boolean(repository))
+    assert.doesNotMatch(brief.markdownBody ?? '', /htree pr create/)
+  }
   assert.ok(htmlMeta.markdownBody?.includes(`Source repository: https://git.iris.to/#/${npub}/aurora-star (\`${repo}\`)`))
   assert.equal(htmlMeta.markdownBody?.includes('appstore.iris.to'), false)
   assert.ok(htmlMeta.markdownBody?.includes('https://games.iris.to/create.md'))
@@ -398,6 +409,7 @@ test('resolveLinkPreview produces agent-readable Markdown and noscript metadata 
   )
   assert.ok(resolvedMd.markdownBody?.includes(`https://git.iris.to/#/${npub}/wolf-remix`))
   assert.ok(resolvedMd.markdownBody?.includes(`Source commit: \`${rev}\` (https://git.iris.to/#/${npub}/wolf-remix?commit=${rev})`))
+  assert.ok(resolvedMd.markdownBody?.includes(`htree pr create htree://${npub}/wolf-remix `))
   assert.equal(resolvedMd.markdownBody?.includes('appstore.iris.to'), false)
 
   // Disallowed author on .md route must never include unverified third-party text or appstore links.

@@ -1,7 +1,7 @@
 import { toHex } from '@hashtree/core'
 import { npubEncode } from 'nostr-tools/nip19'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
-import { parseHapsSource, PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK, sourceLinks, type HapsSourceInfo } from './game-source.ts'
+import { parseHapsSource, PUBLISH_SOURCE_GUIDANCE, PUBLISHED_GAME_CHECK, REMIX_OFFER, sourceLinks, type HapsSourceInfo } from './game-source.ts'
 import {
   gameTarget,
   listingPath,
@@ -356,6 +356,19 @@ function buildGameMarkdownBrief(input: {
     `- ${PUBLISHED_GAME_CHECK}`,
     '',
   )
+  if (resolvedLinks.repo) {
+    lines.push(`- ${REMIX_OFFER}`)
+    const upstream = input.source?.git
+    if (upstream?.startsWith('htree://')) {
+      lines.push(
+        '- If approved, check the diff and history for private data, verify the signer and push the tested branch to the user’s fork. ' +
+          `Check for an existing request with \`htree pr list ${upstream}\`. To open a new pull request, use \`htree pr create ${upstream} --clone-url "<fork-url>" --branch "<branch>" --target-branch "<upstream-branch>" --title "<summary>"\`. Share the request link.`,
+      )
+    } else {
+      lines.push('- If approved, follow the original source repository’s contribution instructions.')
+    }
+    lines.push('')
+  }
   return lines.join('\n')
 }
 

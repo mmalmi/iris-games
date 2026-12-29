@@ -139,6 +139,10 @@ export const PINNED_BUILD_GUIDANCE =
   'Share a `#/nhash` link when requested or when an exact build matters (e.g. debugging), labeled as a pinned build. ' +
   'Never use it as a fallback or as proof of publication.'
 
+export const REMIX_OFFER =
+  'After testing a remix of a game’s source, ask once in plain language “Would you like me to suggest these changes to the game’s original developer?” ' +
+  'Explain what code and account details would be public. Wait for an explicit yes before sharing. Publishing a remix is a separate choice.'
+
 export const PUBLISH_SOURCE_GUIDANCE =
   'When you publish a game, also push its source to a public Iris Git repo and add the `repository` tag to its listing, unless the creator wants the source private. ' +
   'Check the files and Git history for secrets and personal data first.'
