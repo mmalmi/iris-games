@@ -76,3 +76,27 @@ test('pcm-worklet expands jitter buffer cushion on underrun and rides through 10
     }
   }
 })
+
+test('pcm-worklet crossfades backlog trims instead of introducing a step click', () => {
+  const rate = 44100
+  const proc = createWorklet(rate)
+  // Prime with a steady positive level (+0.5) and pull two blocks so fade reaches 1.0.
+  proc.port.onmessage({ data: { buf: makeChunk(Math.round(rate * 0.12), 16384), rate } })
+  pullBlock(proc)
+  const before = pullBlock(proc)
+  const prevSample = before.outL[127]
+  assert.ok(Math.abs(prevSample - 0.5) < 0.01)
+
+  // Push >300 ms of inverted level (-0.5) to force a backlog trim from +0.5 into -0.5.
+  proc.port.onmessage({ data: { buf: makeChunk(Math.round(rate * 0.32), -16384), rate } })
+  const after = pullBlock(proc)
+  let maxDelta = Math.abs(after.outL[0] - prevSample)
+  for (let i = 1; i < after.outL.length; i++) {
+    maxDelta = Math.max(maxDelta, Math.abs(after.outL[i] - after.outL[i - 1]))
+  }
+  assert.ok(
+    maxDelta < 0.05,
+    `backlog trim must crossfade smoothly without a hard step (max sample delta=${maxDelta.toFixed(4)})`,
+  )
+  assert.ok(after.outL[127] < -0.45, 'output should settle on the trimmed audio after the crossfade')
+})

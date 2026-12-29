@@ -4906,7 +4906,7 @@
           // synthesis never starves while visuals catch up.
           const skipVisual = audioOnly || hidden || gpuBusy
           const cadenceOk = skipVisual
-            ? hidden || now - lastTime >= 24
+            ? hidden || now - lastTime >= (audioOnly ? (preview ? 56 : 16) : 24)
             : !preview || now - lastTime >= 49
           if (!runtime.busy && !quitting && cadenceOk) {
             // Match the worker's 160 ms ceiling (inside Planet B's 185 ms PCM buffer) so even
@@ -5036,12 +5036,14 @@
                   return
                 }
                 // Foreground audio stall guard: if rAF is delayed by compositor/GPU load,
-                // step audio-only so the AudioWorklet ring buffer stays fed.
+                // step audio-only well inside the 64 ms worklet cushion so audio never underruns.
+                // Respect the ~20 fps docked mini-player preview cadence unless rAF actually stalls.
+                const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
                 const now = performance.now()
-                if (!muted && now - lastTime >= 44) {
+                if (!muted && now - lastTime >= (preview ? 56 : 26)) {
                   stepOnce(now, true)
                 }
-              }, 33)
+              }, 16)
             }
           } else if (bgTimer !== undefined) {
             clearInterval(bgTimer)

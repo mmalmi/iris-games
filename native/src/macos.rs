@@ -492,11 +492,7 @@ unsafe extern "C" fn iris_audio(window: *const Window) -> *mut Audio {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_mix(audio: *const Audio, pcm: *mut f32, frames: u32) {
     let out = unsafe { std::slice::from_raw_parts_mut(pcm, frames as usize * 2) };
-    if let Ok(mut mixer) = unsafe { &*audio }.try_lock() {
-        mixer.fill(out)
-    } else {
-        out.fill(0.)
-    }
+    crate::audio::try_fill(unsafe { &*audio }, out);
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_audio_free(audio: *mut Audio) {

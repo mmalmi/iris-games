@@ -265,10 +265,16 @@ impl Image {
 
     pub fn write(&mut self, queue: &Queue, rgba: &[u8]) {
         let mut scratch = MipScratch::default();
-        self.write_with_scratch(queue, rgba, &mut scratch);
+        self.write_with_scratch(queue, rgba, &[], &mut scratch);
     }
 
-    pub fn write_with_scratch(&mut self, queue: &Queue, data: &[u8], scratch: &mut MipScratch) {
+    pub fn write_with_scratch(
+        &mut self,
+        queue: &Queue,
+        data: &[u8],
+        mips: &[Vec<u8>],
+        scratch: &mut MipScratch,
+    ) {
         if self.is_indexed() {
             let pal = &data[..1024];
             let indices = &data[1024..];
@@ -328,6 +334,15 @@ impl Image {
         if levels <= 1 {
             return;
         }
+        if mips.len() + 1 == levels as usize {
+            for (idx, mip) in mips.iter().enumerate() {
+                let (dw, dh) = ((size.width / 2).max(1), (size.height / 2).max(1));
+                size.width = dw;
+                size.height = dh;
+                upload((idx + 1) as u32, mip, size);
+            }
+            return;
+        }
         for level in 1..levels {
             let (sw, sh) = (size.width as usize, size.height as usize);
             let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
@@ -349,6 +364,35 @@ impl Image {
             * self.texture.height() as u64
             * if self.flags & 4 != 0 { 8 } else { 4 }
     }
+}
+
+/// Precompute mip levels `1..N` off-thread so the frame thread never blocks on CPU box-filtering.
+pub(crate) fn build_mip_chain(rgba: &[u8], width: u32, height: u32) -> Vec<Vec<u8>> {
+    let size = Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let levels = size.max_mips(TextureDimension::D2) as usize;
+    if levels <= 1 {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<u8>> = Vec::with_capacity(levels - 1);
+    let (mut sw, mut sh) = (width as usize, height as usize);
+    for level in 1..levels {
+        let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+        let mut dst = Vec::new();
+        let src: &[u8] = if level == 1 {
+            rgba
+        } else {
+            &out[level - 2]
+        };
+        downsample_rgba(src, sw, sh, &mut dst, dw, dh);
+        out.push(dst);
+        sw = dw;
+        sh = dh;
+    }
+    out
 }
 
 /// Fast integer 2x2 box filter for mipmap generation without pulling in generic image resize code.

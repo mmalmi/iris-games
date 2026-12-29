@@ -22,11 +22,7 @@ impl AudioCallback<f32> for Sink {
         while remaining > 0 {
             let count = remaining.min(block.len());
             let chunk = &mut block[..count];
-            if let Ok(mut mixer) = self.0.try_lock() {
-                mixer.fill(chunk)
-            } else {
-                chunk.fill(0.)
-            }
+            iris_games::audio::try_fill(&self.0, chunk);
             if stream.put_data_f32(chunk).is_err() {
                 break;
             }

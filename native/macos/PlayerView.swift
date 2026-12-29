@@ -650,7 +650,7 @@ final class PlayerView: NSView {
     }
     iris_set_paused(player, false)
     lastStepWall = CACurrentMediaTime()
-    let dt = min(100, max(1, (now - (last ?? now - 1 / 60)) * 1000))
+    let dt = min(160, max(1, (now - (last ?? now - 1 / 60)) * 1000))
     last = now
     elapsed += dt
     if online && elapsed >= nextStatus {

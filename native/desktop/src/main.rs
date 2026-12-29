@@ -433,7 +433,7 @@ impl Game {
         skip_render: bool,
     ) -> Result<()> {
         let now = Instant::now();
-        let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 100.);
+        let dt = (now.duration_since(self.last).as_secs_f32() * 1000.).clamp(1., 160.);
         self.last = now;
         self.elapsed += f64::from(dt);
         let scale = if self.capture { mouse_sensitivity } else { 1.0 };

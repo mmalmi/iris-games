@@ -1238,6 +1238,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
   let submitCount = 0
   let glUploads = 0
   let throwOnCopyExternal = false
+  let copyExternalCount = 0
 
   const fakeDevice = {
     features: new Set(['rg11b10ufloat-renderable']),
@@ -1286,6 +1287,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       writeBuffer() {},
       writeTexture() {},
       copyExternalImageToTexture() {
+        copyExternalCount++
         if (throwOnCopyExternal) throw new Error('GPU texture upload failed')
       },
       submit() {
@@ -1483,6 +1485,35 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     ])
     assert.equal(encoderCount, 1, 'batched asset bitmaps share one mipmap command encoder')
     assert.equal(submitCount, 1, 'batched asset bitmaps submit once')
+
+    // Lazy single-asset uploadAssetBitmap defers WebGPU upload & mipmap generation until drawn in 3D,
+    // so 2D-only HUD backdrops never trigger 4K GPU texture uploads or mipmap render passes.
+    copyExternalCount = 0
+    encoderCount = 0
+    submitCount = 0
+    renderer.uploadAssetBitmap(40, mkBitmap(3840, 2160))
+    assert.equal(copyExternalCount, 0, 'lazy asset bitmap stages without immediate WebGPU copy')
+    assert.equal(encoderCount, 0, 'lazy asset bitmap creates no mipmap command encoder before 3D use')
+    assert.equal(submitCount, 0, 'lazy asset bitmap submits no GPU work before 3D use')
+
+    // First 3D draw referencing slot 40 materializes the staged bitmap into WebGPU.
+    const drawWithSlot40 = new ArrayBuffer(80)
+    const d40 = new Uint32Array(drawWithSlot40)
+    d40[0] = 7
+    d40[1] = 0
+    d40[2] = 0xffffffff
+    d40[3] = 40
+    assert.equal(
+      solidBeforeWarmup.render(
+        { viewProj: new Float32Array(16), cameraPos: new Float32Array(3), uniforms: new Uint8Array(64) },
+        drawWithSlot40,
+        1,
+        640,
+        360,
+      ),
+      true,
+    )
+    assert.equal(copyExternalCount, 1, 'staged asset bitmap uploads to WebGPU on first 3D draw referencing its slot')
 
     // If WebGPU upload throws, all bitmaps fall back cleanly to WebGL2 without re-decoding.
     throwOnCopyExternal = true
