@@ -1,7 +1,7 @@
 //! Shared player lifecycle. Platform shells own windows, inputs and audio devices.
 use crate::{
     address::Address,
-    audio::Mixer,
+    audio::{Mixer, PcmResampler},
     catalog,
     frame::{Frame, Texture},
     net::{
@@ -369,6 +369,7 @@ pub struct Player {
     saves_dir: PathBuf,
     lazy_assets: LazyAssets,
     loader: lazy::Loader,
+    image_decoder: lazy::ImageDecoder,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
     retained: roots::Bucket,
@@ -397,6 +398,8 @@ pub struct Player {
     last_save: Instant,
     dirty: bool,
     _activity_guard: crate::store::bandwidth::ActiveGameGuard,
+    resampler: PcmResampler,
+    resampled_pcm: Vec<[f32; 2]>,
     pub mixer: std::sync::Arc<std::sync::Mutex<Mixer>>,
 }
 
@@ -581,6 +584,7 @@ impl Player {
             saves_dir: saves.to_path_buf(),
             lazy_assets: LazyAssets::default(),
             loader: lazy::Loader::default(),
+            image_decoder: lazy::ImageDecoder::default(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
             retained: roots::Bucket::default(),
@@ -609,6 +613,8 @@ impl Player {
             last_save: Instant::now(),
             dirty: false,
             _activity_guard: crate::store::bandwidth::ActiveGameGuard::enter(),
+            resampler: PcmResampler::default(),
+            resampled_pcm: Vec::new(),
             mixer: Default::default(),
         };
         if player.network.is_none() {
@@ -910,19 +916,60 @@ impl Player {
         };
         let cap = engine.io_in_cap();
         let mut responses = Vec::new();
-        if let Some((request, bytes)) = self.loader.poll() {
-            let is_image = self.lazy_assets.images.contains(&request.slot);
-            package_reply(
-                engine,
-                &mut self.pending,
-                is_image,
-                &mut responses,
-                cap,
-                request.id,
-                request.op,
-                request.slot,
-                bytes.as_deref(),
-            )?;
+        if let Some((request, reply)) = self.loader.poll() {
+            match reply {
+                Some(lazy::ReplyData::Image { raw_len, texture }) => {
+                    self.pending.push(texture);
+                    push_io_response(
+                        &mut responses,
+                        cap,
+                        request.id,
+                        IO_STATUS_OK,
+                        request.op,
+                        &(raw_len as u32).to_le_bytes(),
+                    );
+                }
+                Some(lazy::ReplyData::Raw(bytes)) => {
+                    let is_image = self.lazy_assets.images.contains(&request.slot);
+                    package_reply(
+                        engine,
+                        &mut self.pending,
+                        is_image,
+                        &mut responses,
+                        cap,
+                        request.id,
+                        request.op,
+                        request.slot,
+                        Some(&bytes),
+                    )?;
+                }
+                None => push_io_response(
+                    &mut responses,
+                    cap,
+                    request.id,
+                    IO_STATUS_ERROR,
+                    request.op,
+                    &[],
+                ),
+            }
+        }
+        while let Some(done) = self.image_decoder.poll() {
+            match done.texture {
+                Ok(tex) => {
+                    self.pending.push(tex);
+                    push_io_response(
+                        &mut responses,
+                        cap,
+                        done.id,
+                        IO_STATUS_OK,
+                        done.op,
+                        &(done.raw_len as u32).to_le_bytes(),
+                    );
+                }
+                Err(_) => {
+                    push_io_response(&mut responses, cap, done.id, IO_STATUS_ERROR, done.op, &[])
+                }
+            }
         }
         let mut pending_local_images: Vec<(u32, u16, u32, std::ops::Range<usize>)> = Vec::new();
         let mut off = 0;
@@ -1114,6 +1161,7 @@ impl Player {
                                 id: req_id,
                                 op,
                                 slot,
+                                is_image,
                                 cid: cid.clone(),
                                 size,
                                 external: *external,
@@ -1243,84 +1291,14 @@ impl Player {
                 }
             }
         }
-        if pending_local_images.len() == 1 {
-            let (req_id, op, slot, range) = pending_local_images.pop().unwrap();
+        for (req_id, op, slot, range) in pending_local_images {
             let bytes = match self.lazy_assets.slots.get(&slot) {
-                Some(LazyAsset::Local(data)) => Some(&data[range]),
+                Some(LazyAsset::Local(data)) => Some(data[range].to_vec()),
                 _ => None,
             };
-            package_reply(
-                engine,
-                &mut self.pending,
-                true,
-                &mut responses,
-                cap,
-                req_id,
-                op,
-                slot,
-                bytes,
-            )?;
-        } else if pending_local_images.len() > 1 {
-            let jobs: Vec<(u32, u16, u32, &[u8])> = pending_local_images
-                .iter()
-                .filter_map(
-                    |(req_id, op, slot, range)| match self.lazy_assets.slots.get(slot) {
-                        Some(LazyAsset::Local(data)) => {
-                            Some((*req_id, *op, *slot, &data[range.clone()]))
-                        }
-                        _ => None,
-                    },
-                )
-                .collect();
-            let workers = std::thread::available_parallelism()
-                .map_or(2, usize::from)
-                .clamp(2, 8)
-                .min(jobs.len());
-            let chunk_size = jobs.len().div_ceil(workers);
-            let decoded: Vec<(u32, u16, usize, Result<Texture>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = jobs
-                    .chunks(chunk_size)
-                    .map(|chunk| {
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .map(|&(req_id, op, slot, data)| {
-                                    (
-                                        req_id,
-                                        op,
-                                        data.len(),
-                                        crate::package::decode_image(slot, data),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                let mut out = Vec::with_capacity(jobs.len());
-                for handle in handles {
-                    if let Ok(part) = handle.join() {
-                        out.extend(part);
-                    }
-                }
-                out
-            });
-            for (req_id, op, raw_len, res) in decoded {
-                match res {
-                    Ok(tex) => {
-                        self.pending.push(tex);
-                        push_io_response(
-                            &mut responses,
-                            cap,
-                            req_id,
-                            IO_STATUS_OK,
-                            op,
-                            &(raw_len as u32).to_le_bytes(),
-                        );
-                    }
-                    Err(_) => {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[])
-                    }
-                }
+            let queued = bytes.is_some_and(|data| self.image_decoder.request(req_id, op, slot, data));
+            if !queued {
+                push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
             }
         }
         if !responses.is_empty() {
@@ -1436,7 +1414,7 @@ impl Player {
             }
         }
         let dt = if dt.is_finite() {
-            dt.clamp(0., 100.)
+            dt.clamp(0., 160.)
         } else {
             16.
         };
@@ -1453,6 +1431,16 @@ impl Player {
                 },
                 frame,
             )?;
+        // Dispatch audio BEFORE save/net/IO work and resample outside the audio mutex so
+        // real-time callbacks never stall or contend with frame-thread work.
+        if !frame.cues.is_empty() || !frame.pcm.is_empty() {
+            self.resampler
+                .resample_into(&frame.pcm, frame.rate, &mut self.resampled_pcm);
+            self.mixer
+                .lock()
+                .unwrap()
+                .push_ready(&frame.cues, &self.resampled_pcm);
+        }
         if let Some(save_res) = self
             .engine
             .as_mut()
@@ -1466,16 +1454,15 @@ impl Player {
         } else {
             crate::net::roster::strip_hud_peer_tokens(&mut frame.hud);
         }
-        if !self.is_stepping() && (!frame.io_out.is_empty() || self.loader.busy()) {
+        if !self.is_stepping()
+            && (!frame.io_out.is_empty() || self.loader.busy() || self.image_decoder.busy())
+        {
             let io_out = std::mem::take(&mut frame.io_out);
             self.handle_io_out(&io_out)?;
         }
         if !self.pending.is_empty() {
             self.pending.append(&mut frame.textures);
             frame.textures = std::mem::take(&mut self.pending);
-        }
-        if !frame.cues.is_empty() || !frame.pcm.is_empty() {
-            self.mixer.lock().unwrap().push(frame);
         }
         self.dirty |= frame.flags & 4 != 0;
         if self.dirty
@@ -1883,12 +1870,20 @@ mod tests {
         let mut player = Player::new(pkg, saves.path(), "")?;
         let input = [0u8; 128];
 
-        let f1 = player.step(&input, 16.0)?;
+        let mut f1 = player.step(&input, 16.0)?;
+        for _ in 0..200 {
+            if !f1.textures.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            f1 = player.step(&input, 16.0)?;
+        }
         assert_eq!(f1.textures.len(), 1);
         assert_eq!(f1.textures[0].id, 1);
         assert_eq!((f1.textures[0].width, f1.textures[0].height), (2, 2));
         assert_eq!(f1.textures[0].flags, 7);
         assert_eq!(&f1.textures[0].rgba[0..4], &[0x12, 0x34, 0x56, 0xff]);
+        assert_eq!(f1.textures[0].mips.len(), 1);
 
         let f2 = player.step(&input, 16.0)?;
         assert_eq!(f2.scene[0], 5);

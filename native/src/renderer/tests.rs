@@ -93,6 +93,7 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
         height: 2,
         flags: 7,
         rgba: [0, 0, 255, 255].repeat(4),
+        mips: Vec::new(),
     });
     let mut indexed_data = vec![0u8; 1024 + 4];
     indexed_data[7 * 4..7 * 4 + 4].copy_from_slice(&[255, 0, 255, 255]); // palette[7] = magenta
@@ -103,6 +104,7 @@ fn renders_indexed_geometry_and_hud_on_metal() -> Result<()> {
         height: 2,
         flags: 9, // TEX_NEAREST | TEX_INDEXED
         rgba: indexed_data,
+        mips: Vec::new(),
     });
     frame.hud.push(Hud::Rect {
         xywh: [0., 0., 6., 6.],

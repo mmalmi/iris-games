@@ -109,7 +109,8 @@ class GameRenderer extends Original {
     }
     if (this.studio && this.enabled) {
       try {
-        this.studio.image(slot, bitmap)
+        // Stage for lazy 3D WebGPU upload so 2D-only HUD backdrops never allocate 4K WebGPU textures/mipmaps.
+        this.studio.stageBitmap(slot, bitmap)
         this.hudLayer.setImage(slot, bitmap)
         return
       } catch (e) {
@@ -179,6 +180,7 @@ class GameRenderer extends Original {
           this.studio.images(frame.texOps)
           for (let i = 0; i < frame.texOps.length; i++) {
             const op = frame.texOps[i]
+            this.studio.unstageBitmap(op.texId)
             updatedTexIds?.add(op.texId)
             const needed = Boolean(hudSpriteIds?.has(op.texId))
             if (this.hudLayer.setRaw(op.texId, op.width, op.height, op.flags, new Uint8Array(op.rgba), needed)) {

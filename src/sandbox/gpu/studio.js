@@ -261,12 +261,22 @@ export class Studio {
     this.lens = null
     this.disposed = false
     this.lazyPipes = new Map()
+    this.stagedBitmaps = new Map()
     this.warmup = Promise.resolve()
     this.onBgError = null
   }
 
   dispose() {
     this.disposed = true
+    this.stagedBitmaps.clear()
+  }
+
+  stageBitmap(slot, bitmap) {
+    this.stagedBitmaps.set(slot, bitmap)
+  }
+
+  unstageBitmap(slot) {
+    this.stagedBitmaps.delete(slot)
   }
 
   ensureLazy(key) {
@@ -1047,7 +1057,19 @@ export class Studio {
   }
 
   image(slot, source, batchEncoder) {
+    this.stagedBitmaps.delete(slot)
     const { width: w, height: h } = source
+    // Evicting an unused 2D-only slot with a 1x1 transparent placeholder needs no 3D GPU texture.
+    if (
+      source.rgba &&
+      w === 1 &&
+      h === 1 &&
+      !this.assets.has(slot) &&
+      source.rgba.byteLength >= 4 &&
+      new Uint8Array(source.rgba.buffer ?? source.rgba, source.rgba.byteOffset ?? 0, 4).every((b) => b === 0)
+    ) {
+      return
+    }
     const wantsMip = !source.rgba || Boolean(source.flags & 4)
     const mips = wantsMip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
     let asset = this.assets.get(slot)
@@ -1453,6 +1475,7 @@ export class Studio {
       lampShadows.length =
         0
     const pool = this.pool
+    let stagedSlots = null
     let elements = 0
     let worldUnsorted = false
     let altWorldUnsorted = false
@@ -1477,6 +1500,10 @@ export class Studio {
       const rawTex = u[index + 3]
       const material = (rawTex & 0xffff) || mesh.material
       const aux = this.shaders.auxTexture ? (rawTex >>> 16) & 0xffff : 0
+      if (this.stagedBitmaps.size > 0) {
+        if (this.stagedBitmaps.has(material)) (stagedSlots ??= new Set()).add(material)
+        if (aux && this.stagedBitmaps.has(aux)) (stagedSlots ??= new Set()).add(aux)
+      }
       const meshCutout = (mesh.flags & MESH_ALPHA_CUTOUT) !== 0
       const drawCutout = (flags & DRAW_ALPHA_CUTOUT) !== 0
       let shadowKind = 0
@@ -1547,6 +1574,14 @@ export class Studio {
         if (world.length && world[world.length - 1].key > key) worldUnsorted = true
         world.push(item)
       }
+    }
+    if (stagedSlots) {
+      const stagedBatch = { enc: null }
+      for (const id of stagedSlots) {
+        const bm = this.stagedBitmaps.get(id)
+        if (bm) this.image(id, bm, stagedBatch)
+      }
+      if (stagedBatch.enc) this.device.queue.submit([stagedBatch.enc.finish()])
     }
     if (worldUnsorted) world.sort(byKey)
     if (altWorldUnsorted) altWorld.sort(byKey)

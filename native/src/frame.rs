@@ -127,6 +127,8 @@ pub struct Texture {
     /// Raw RGBA8 bytes (`width * height * 4`), or when `flags & 8 != 0`
     /// (`TEX_INDEXED`), 1024-byte RGBA8 palette followed by `width * height` 8-bit indices.
     pub rgba: Vec<u8>,
+    /// Optional precomputed mip levels `1..N` built off-thread for decoded image assets.
+    pub mips: Vec<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]

@@ -184,12 +184,16 @@ pub(crate) fn decode_image(id: u32, data: &[u8]) -> Result<Texture> {
     limits.max_alloc = Some(256 * MB as u64);
     reader.limits(limits);
     let image = reader.decode()?.into_rgba8();
+    let (width, height) = (image.width(), image.height());
+    let rgba = image.into_raw();
+    let mips = crate::renderer::image::build_mip_chain(&rgba, width, height);
     Ok(Texture {
         id,
-        width: image.width(),
-        height: image.height(),
+        width,
+        height,
         flags: 7,
-        rgba: image.into_raw(),
+        rgba,
+        mips,
     })
 }
 

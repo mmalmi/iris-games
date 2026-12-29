@@ -1,7 +1,7 @@
 //! Native wasm-v1 renderer. The host owns the GPU, shader source and upload limits.
 //! Game packages provide only the same data commands as the browser sandbox.
 mod hud;
-mod image;
+pub(crate) mod image;
 mod pipelines;
 mod studio;
 
@@ -291,7 +291,7 @@ impl Renderer {
             height,
             4, // mipmaps for small toolbar sizes
         );
-        image.write_with_scratch(&gpu.queue, rgba, &mut gpu.mip_scratch);
+        image.write_with_scratch(&gpu.queue, rgba, &[], &mut gpu.mip_scratch);
         gpu.host_textures[(HOST_BRAND_TEXTURE - id) as usize] = Some(image);
         gpu.hud_cache_valid = false;
     }
@@ -321,7 +321,7 @@ impl Renderer {
             height,
             0,
         );
-        image.write_with_scratch(&gpu.queue, rgba, &mut gpu.mip_scratch);
+        image.write_with_scratch(&gpu.queue, rgba, &[], &mut gpu.mip_scratch);
         gpu.ui_textures[index] = Some(image);
         gpu.hud_cache_valid = false;
     }
@@ -751,7 +751,7 @@ impl Graphics {
                     && old.texture.width() == t.width
                     && old.texture.height() == t.height
                 {
-                    old.write_with_scratch(&self.queue, &t.rgba, &mut self.mip_scratch);
+                    old.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
                     continue;
                 }
                 self.resident -= old.bytes();
@@ -775,7 +775,7 @@ impl Graphics {
                 t.height,
                 t.flags,
             );
-            image.write_with_scratch(&self.queue, &t.rgba, &mut self.mip_scratch);
+            image.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
             self.resident += image.bytes();
             self.textures[slot] = Some(image);
             if let Some(studio) = &mut self.studio {

@@ -144,6 +144,7 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             height,
             flags: out_flags,
             rgba,
+            mips: Vec::new(),
         });
     }
 

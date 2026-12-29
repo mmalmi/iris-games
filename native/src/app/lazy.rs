@@ -1,9 +1,9 @@
 // The game can request only an installed slot. Reader owns all network
-// policy and cache access. No network or disk read runs on the frame thread.
-use crate::{haps::Catalog, package::LazyAssets, settings::Preferences, store::Reader};
+// policy and cache access. No network, disk read, or image decode runs on the frame thread.
+use crate::{frame::Texture, haps::Catalog, package::LazyAssets, settings::Preferences, store::Reader};
 use anyhow::{Context, Result};
 use nostr::PublicKey;
-use std::{ops::Range, path::PathBuf, time::Duration};
+use std::{ops::Range, path::PathBuf, sync::mpsc as std_mpsc, time::Duration};
 use tokio::{sync::mpsc, time::timeout};
 
 const LIMIT: usize = 4;
@@ -12,13 +12,19 @@ pub(super) struct Request {
     pub id: u32,
     pub op: u16,
     pub slot: u32,
+    pub is_image: bool,
     pub cid: String,
     pub size: usize,
     pub external: bool,
     pub range: Range<usize>,
 }
 
-type Reply = (Request, Option<Vec<u8>>);
+pub(super) enum ReplyData {
+    Raw(Vec<u8>),
+    Image { raw_len: usize, texture: Texture },
+}
+
+type Reply = (Request, Option<ReplyData>);
 
 struct Worker {
     tx: mpsc::Sender<Request>,
@@ -83,6 +89,93 @@ impl Loader {
     }
 }
 
+pub(super) struct DecodedLocal {
+    pub id: u32,
+    pub op: u16,
+    pub raw_len: usize,
+    pub texture: Result<Texture>,
+}
+
+struct LocalDecodeJob {
+    id: u32,
+    op: u16,
+    slot: u32,
+    bytes: Vec<u8>,
+}
+
+struct DecodeWorker {
+    tx: std_mpsc::SyncSender<LocalDecodeJob>,
+    rx: std_mpsc::Receiver<DecodedLocal>,
+    pending: usize,
+}
+
+/// Off-thread image decoder + mipmap builder for local package lazy image slots so
+/// large WebP/PNG decodes never stall the frame thread or starve real-time audio.
+#[derive(Default)]
+pub(super) struct ImageDecoder(Option<DecodeWorker>);
+
+impl ImageDecoder {
+    pub fn request(&mut self, id: u32, op: u16, slot: u32, bytes: Vec<u8>) -> bool {
+        if self.0.is_none() {
+            let (tx, rx_jobs) = std_mpsc::sync_channel::<LocalDecodeJob>(8);
+            let (tx_done, rx) = std_mpsc::channel::<DecodedLocal>();
+            let spawn = std::thread::Builder::new()
+                .name("iris-img-decode".into())
+                .spawn(move || {
+                    while let Ok(job) = rx_jobs.recv() {
+                        let raw_len = job.bytes.len();
+                        let texture = crate::package::decode_image(job.slot, &job.bytes);
+                        if tx_done
+                            .send(DecodedLocal {
+                                id: job.id,
+                                op: job.op,
+                                raw_len,
+                                texture,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            if spawn.is_err() {
+                return false;
+            }
+            self.0 = Some(DecodeWorker {
+                tx,
+                rx,
+                pending: 0,
+            });
+        }
+        let worker = self.0.as_mut().unwrap();
+        if worker
+            .tx
+            .try_send(LocalDecodeJob {
+                id,
+                op,
+                slot,
+                bytes,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        worker.pending += 1;
+        true
+    }
+
+    pub fn busy(&self) -> bool {
+        self.0.as_ref().is_some_and(|worker| worker.pending != 0)
+    }
+
+    pub fn poll(&mut self) -> Option<DecodedLocal> {
+        let worker = self.0.as_mut()?;
+        let reply = worker.rx.try_recv().ok()?;
+        worker.pending -= 1;
+        Some(reply)
+    }
+}
+
 pub(super) async fn open(root: PathBuf, author: Option<PublicKey>) -> Result<Reader> {
     let prefs = Preferences::load(&root)?;
     let reader = Reader::open(&root.join("Discovery"), !prefs.disable_peers).await?;
@@ -117,7 +210,17 @@ async fn run(
                 }
             })
             .await;
-            ticket.send((req, result.ok().and_then(Result::ok)));
+            let data = match result.ok().and_then(Result::ok) {
+                Some(bytes) if req.is_image && req.op == 1 => {
+                    let raw_len = bytes.len();
+                    crate::package::decode_image(req.slot, &bytes)
+                        .ok()
+                        .map(|texture| ReplyData::Image { raw_len, texture })
+                }
+                Some(bytes) => Some(ReplyData::Raw(bytes)),
+                None => None,
+            };
+            ticket.send((req, data));
         }
     };
     tokio::select! {

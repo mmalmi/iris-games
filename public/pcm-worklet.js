@@ -14,6 +14,8 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
     super()
     this.ringL = new Float32Array(RING_SIZE)
     this.ringR = new Float32Array(RING_SIZE)
+    this.xfL = new Float32Array(64)
+    this.xfR = new Float32Array(64)
     this.readPos = 0
     this.writePos = 0
     this.frac = 0
@@ -59,21 +61,43 @@ class SandboxPcmProcessor extends AudioWorkletProcessor {
         const trimToSec = Math.max(0.085, this.targetSec + 0.025)
         const maxQueued = Math.min(RING_SIZE - 256, Math.max(2048, Math.round(this.inRate * maxSec)))
         const queued = this.writePos - this.readPos
+        let dropFromNew = 0
+        let xfCount = 0
         if (queued + frames > maxQueued) {
           const drop = queued + frames - Math.round(this.inRate * trimToSec)
-          if (drop > 0) this.readPos = Math.min(this.writePos, this.readPos + drop)
+          if (drop > 0) {
+            const oldR = this.readPos
+            xfCount = Math.min(64, queued)
+            for (let i = 0; i < xfCount; i++) {
+              const a = (oldR + i) & RING_MASK
+              this.xfL[i] = this.ringL[a]
+              this.xfR[i] = this.ringR[a]
+            }
+            const dropFromRing = Math.min(queued, drop)
+            this.readPos = oldR + dropFromRing
+            dropFromNew = Math.min(frames, drop - dropFromRing)
+          }
         }
 
         const ringL = this.ringL
         const ringR = this.ringR
         let w = this.writePos
-        for (let i = 0; i < frames; i++) {
+        for (let i = dropFromNew; i < frames; i++) {
           const idx = w & RING_MASK
           ringL[idx] = pcm[i * 2] * SCALE
           ringR[idx] = pcm[i * 2 + 1] * SCALE
           w++
         }
         this.writePos = w
+        if (xfCount > 0) {
+          const n = Math.min(xfCount, this.writePos - this.readPos)
+          for (let i = 0; i < n; i++) {
+            const t = (i + 1) / (n + 1)
+            const b = (this.readPos + i) & RING_MASK
+            ringL[b] = this.xfL[i] * (1 - t) + ringL[b] * t
+            ringR[b] = this.xfR[i] * (1 - t) + ringR[b] * t
+          }
+        }
       }
       if (buf instanceof ArrayBuffer && buf.byteLength > 0) {
         this.port.postMessage({ recycle: buf }, [buf])
