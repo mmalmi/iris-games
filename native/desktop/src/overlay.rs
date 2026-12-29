@@ -713,7 +713,7 @@ impl Painter<'_, '_> {
             bottom + 15.,
             13.,
             MUTED,
-            "Shift+Tab Menu  ·  T Chat  ·  V PTT  ·  F11 Fullscreen",
+            "Shift+Tab Menu  ·  T Chat  ·  V PTT  ·  F11 / Alt+Enter Fullscreen",
             w - if end > 0 { 86. } else { 0. },
         );
         if end > 0 {

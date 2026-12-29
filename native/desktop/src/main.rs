@@ -599,6 +599,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         }
         Hit::Messages
         | Hit::AddGame
+        | Hit::Fullscreen
         | Hit::OpenPageBrowser
         | Hit::OpenItemBrowser(_)
         | Hit::MiniExpand
@@ -736,6 +737,47 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         _ => {}
     }
     Ok(None)
+}
+
+fn is_fullscreen_shortcut(e: &Event) -> bool {
+    match e {
+        Event::KeyDown {
+            scancode: Some(Key::F11),
+            repeat: false,
+            ..
+        } => true,
+        Event::KeyDown {
+            scancode: Some(Key::Return | Key::KpEnter),
+            keymod,
+            repeat: false,
+            ..
+        } => keymod.intersects(Mod::LALTMOD | Mod::RALTMOD),
+        _ => false,
+    }
+}
+
+fn escape_exits_fullscreen(
+    e: &Event,
+    lib: &Library,
+    has_loading: bool,
+    is_fullscreen: bool,
+) -> bool {
+    matches!(
+        e,
+        Event::KeyDown {
+            scancode: Some(Key::Escape),
+            repeat: false,
+            ..
+        }
+    ) && is_fullscreen
+        && !has_loading
+        && lib.query.is_empty()
+        && !lib.can_go_back()
+        && !lib.options
+        && lib.lobby.is_none()
+        && lib.issue.is_none()
+        && lib.invitation().is_none()
+        && lib.invite_prompt.is_none()
 }
 
 fn menu_event(
@@ -1609,11 +1651,7 @@ fn main() -> Result<()> {
                 }
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pad = first_pad(),
                 Event::Window { .. } => redraw = true,
-                Event::KeyDown {
-                    scancode: Some(Key::F11),
-                    repeat: false,
-                    ..
-                } => {
+                _ if is_fullscreen_shortcut(&e) => {
                     window.set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?;
                     redraw = true;
                 }
@@ -1950,11 +1988,13 @@ fn main() -> Result<()> {
                 {
                     hover_pos = Some((x, y));
                     let has_loading = lib.busy() || pending_start.is_some();
+                    let is_fullscreen = window.fullscreen_state() != FullscreenType::Off;
                     let layout = Layout::with_state(
                         window.size(),
                         &lib,
                         has_loading,
                         docked && game.is_some(),
+                        is_fullscreen,
                     );
                     let next_hover = layout.hit_at(x, y);
                     if next_hover != hover_hit {
@@ -1978,7 +2018,13 @@ fn main() -> Result<()> {
                     redraw = true;
                     let has_loading = lib.busy() || pending_start.is_some();
                     let has_mini = docked && game.is_some();
-                    let layout = Layout::with_state(window.size(), &lib, has_loading, has_mini);
+                    let is_fullscreen = window.fullscreen_state() != FullscreenType::Off;
+                    let layout =
+                        Layout::with_state(window.size(), &lib, has_loading, has_mini, is_fullscreen);
+                    if escape_exits_fullscreen(&e, &lib, has_loading, is_fullscreen) {
+                        window.set_fullscreen(false)?;
+                        continue;
+                    }
                     if let Event::KeyDown {
                         scancode: Some(Key::Return | Key::KpEnter),
                         repeat: false,
@@ -2005,6 +2051,12 @@ fn main() -> Result<()> {
                         match layout.hit_at(x, y) {
                             Some(Hit::Messages) => {
                                 chat.open();
+                                continue;
+                            }
+                            Some(Hit::Fullscreen) => {
+                                window.set_fullscreen(
+                                    window.fullscreen_state() == FullscreenType::Off,
+                                )?;
                                 continue;
                             }
                             Some(Hit::AddGame) => {
@@ -2826,8 +2878,14 @@ fn main() -> Result<()> {
                         .as_ref()
                         .map(PendingStart::loading_view)
                         .or_else(|| lib.loading_status());
-                    let layout =
-                        Layout::with_state(size, &lib, loading_status.is_some(), mini.is_some());
+                    let is_fullscreen = window.fullscreen_state() != FullscreenType::Off;
+                    let layout = Layout::with_state(
+                        size,
+                        &lib,
+                        loading_status.is_some(),
+                        mini.is_some(),
+                        is_fullscreen,
+                    );
                     if let Some((hx, hy)) = hover_pos {
                         hover_hit = layout.hit_at(hx, hy);
                     }
@@ -2845,6 +2903,7 @@ fn main() -> Result<()> {
                             },
                             covers: &cover_cache.slots,
                             hover: hover_hit,
+                            fullscreen: is_fullscreen,
                         },
                     )
                 };
@@ -3182,6 +3241,7 @@ mod tests {
             Hit::Live,
             Hit::Activity,
             Hit::AddGame,
+            Hit::Fullscreen,
             Hit::Messages,
             Hit::Chat,
             Hit::Settings,
@@ -3462,7 +3522,7 @@ mod tests {
         lib.update_view.show_banner = false;
         lib.view = library::ViewKind::Store;
         lib.featured = vec![0];
-        let featured_layout = Layout::with_state((1024, 680), &lib, true, false);
+        let featured_layout = Layout::with_state((1024, 680), &lib, true, false, false);
         assert!(featured_layout.hit_rect(Hit::CancelLoad).is_some());
         assert!(featured_layout.hit_rect(Hit::Play(0)).is_none());
         let featured_layout = Layout::new((1024, 680), &lib);
@@ -3478,6 +3538,54 @@ mod tests {
                 Some(expected)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fullscreen_shortcuts_and_home_escape_behave_cleanly() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        let key_event = |scancode: Key, keymod: Mod, repeat: bool| Event::KeyDown {
+            timestamp: 0,
+            window_id: 0,
+            keycode: None,
+            scancode: Some(scancode),
+            keymod,
+            repeat,
+            which: 0,
+            raw: 0,
+        };
+        assert!(is_fullscreen_shortcut(&key_event(Key::F11, Mod::NOMOD, false)));
+        assert!(!is_fullscreen_shortcut(&key_event(Key::F11, Mod::NOMOD, true)));
+        assert!(is_fullscreen_shortcut(&key_event(
+            Key::Return,
+            Mod::LALTMOD,
+            false
+        )));
+        assert!(is_fullscreen_shortcut(&key_event(
+            Key::KpEnter,
+            Mod::RALTMOD,
+            false
+        )));
+        assert!(!is_fullscreen_shortcut(&key_event(
+            Key::Return,
+            Mod::NOMOD,
+            false
+        )));
+
+        let esc = key_event(Key::Escape, Mod::NOMOD, false);
+        assert!(!escape_exits_fullscreen(&esc, &lib, false, false));
+        assert!(escape_exits_fullscreen(&esc, &lib, false, true));
+        assert!(!escape_exits_fullscreen(&esc, &lib, true, true));
+
+        // Escape still clears search or closes Settings before exiting fullscreen.
+        lib.query = "planet".into();
+        assert!(!escape_exits_fullscreen(&esc, &lib, false, true));
+        lib.query.clear();
+        lib.options = true;
+        assert!(!escape_exits_fullscreen(&esc, &lib, false, true));
+        lib.options = false;
+        assert!(escape_exits_fullscreen(&esc, &lib, false, true));
         Ok(())
     }
 }

@@ -35,6 +35,7 @@ pub struct GameShaders {
     pub cutout_solid: bool,
     pub cutout_prepass: bool,
     pub split_solid: bool,
+    pub lean_variants: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +81,8 @@ struct RawShaders {
     cutout_prepass: bool,
     #[serde(default)]
     split_solid: bool,
+    #[serde(default)]
+    lean_variants: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -224,6 +227,7 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         cutout_solid: raw.cutout_solid,
         cutout_prepass: raw.cutout_prepass && raw.cutout_solid,
         split_solid: raw.split_solid,
+        lean_variants: raw.lean_variants,
     })
 }
 
@@ -277,8 +281,11 @@ mod tests {
         assert_eq!(parsed_next.lamps, 1);
         assert!(!parsed_next.cutout_prepass);
         assert!(!parsed_next.split_solid);
+        assert!(!parsed_next.lean_variants);
         assert_eq!(parsed_next.uniform_bytes, DEFAULT_GPU_UNIFORMS);
         assert_eq!(parsed_next.lights_bytes, DEFAULT_GPU_LIGHTS);
+        let lean = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","leanVariants":true}"#);
+        assert!(game_shaders(&lean).expect("valid leanVariants").lean_variants);
         // cutoutPrepass requires cutoutSolid to be active.
         let cp_only = pack(r#"{"world":"fn f(){}","lens":"fn g(){}","cutoutPrepass":true}"#);
         assert!(!game_shaders(&cp_only).unwrap().cutout_prepass);

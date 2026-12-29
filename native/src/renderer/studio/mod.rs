@@ -25,6 +25,7 @@ const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FIELDS: usize = 32;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const DRAW_ALT_SOLID: u32 = 1 << 6;
+const DRAW_LEAN: u32 = 1 << 7;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const INV255: f32 = 1.0 / 255.0;
@@ -113,6 +114,7 @@ struct Item {
     spot: bool,
     lamp: bool,
     skinned: bool,
+    lean: bool,
 }
 
 /// Fast-path O(1) material bind-group table for single-texture draws (slots 0..1024),
@@ -272,11 +274,38 @@ impl<'a> PassContext<'a> {
         textured: bool,
         is_field: bool,
     ) {
+        self.batch_lean(
+            pass,
+            pipeline,
+            None,
+            group,
+            skin_pipeline,
+            skin_group,
+            items,
+            textured,
+            is_field,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_lean(
+        &self,
+        pass: &mut gpu::RenderPass<'a>,
+        pipeline: &'a gpu::RenderPipeline,
+        lean_pipeline: Option<&'a gpu::RenderPipeline>,
+        group: &'a gpu::BindGroup,
+        skin_pipeline: Option<&'a gpu::RenderPipeline>,
+        skin_group: Option<&'a gpu::BindGroup>,
+        items: &[Item],
+        textured: bool,
+        is_field: bool,
+    ) {
         let n = items.len();
         if n == 0 {
             return;
         }
-        let mut active_skinned: Option<bool> = None;
+        // 0 = none, 1 = base, 2 = skin, 3 = lean
+        let mut active_mode: u8 = 0;
         let mut last_mat: Option<(u32, u32)> = None;
         let mut last_mesh = u32::MAX;
         let mut i = 0;
@@ -295,10 +324,10 @@ impl<'a> PassContext<'a> {
                 {
                     end += 1;
                 }
-                if active_skinned != Some(false) {
+                if active_mode != 1 {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, group, &[]);
-                    active_skinned = Some(false);
+                    active_mode = 1;
                 }
                 if textured && last_mat != Some(mat_key) {
                     pass.set_bind_group(
@@ -317,9 +346,19 @@ impl<'a> PassContext<'a> {
                 i = end;
                 continue;
             }
+            let use_skin = first.skinned && skin_pipeline.is_some();
+            let use_lean = !use_skin && first.lean && lean_pipeline.is_some();
+            let mode: u8 = if use_skin {
+                2
+            } else if use_lean {
+                3
+            } else {
+                1
+            };
             while end < n
                 && items[end].id == first.id
                 && items[end].skinned == first.skinned
+                && (lean_pipeline.is_none() || items[end].lean == first.lean)
                 && (!textured
                     || (
                         items[end].material,
@@ -329,16 +368,22 @@ impl<'a> PassContext<'a> {
             {
                 end += 1;
             }
-            let use_skin = first.skinned && skin_pipeline.is_some();
-            if active_skinned != Some(use_skin) {
-                if use_skin {
-                    pass.set_pipeline(skin_pipeline.unwrap());
-                    pass.set_bind_group(0, skin_group.unwrap_or(group), &[]);
-                } else {
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, group, &[]);
+            if active_mode != mode {
+                match mode {
+                    2 => {
+                        pass.set_pipeline(skin_pipeline.unwrap());
+                        pass.set_bind_group(0, skin_group.unwrap_or(group), &[]);
+                    }
+                    3 => {
+                        pass.set_pipeline(lean_pipeline.unwrap());
+                        pass.set_bind_group(0, group, &[]);
+                    }
+                    _ => {
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, group, &[]);
+                    }
                 }
-                active_skinned = Some(use_skin);
+                active_mode = mode;
             }
             if textured && last_mat != Some(mat_key) {
                 pass.set_bind_group(
@@ -1292,8 +1337,10 @@ impl Studio {
                 _ => 2,
             };
             // Shift material/aux by 18 bits so id == MAX_MESHES (32768) << 2 = 0x20000 never collides with aux.
+            let lean = !skinned && (flags & DRAW_LEAN != 0);
             let mat_key = ((material & 0x3ff) << 10) | (aux & 0x3ff);
-            let key = (u64::from(skinned) << 38)
+            let key = (u64::from(skinned) << 39)
+                | (u64::from(lean) << 38)
                 | (u64::from(mat_key) << 18)
                 | (u64::from(id) << 2)
                 | shadow_order;
@@ -1311,6 +1358,7 @@ impl Studio {
                 spot: flags & 8192 != 0,
                 lamp: flags & 32768 != 0,
                 skinned,
+                lean,
             };
             if overlay {
                 self.overlay_list.push(item);
@@ -1829,9 +1877,10 @@ impl Studio {
                 && let Some(solid_cutout) = &self.pipes.solid_cutout
                 && !self.world_cutout_list.is_empty()
             {
-                ctx.batch(
+                ctx.batch_lean(
                     &mut pass,
                     solid_cutout,
+                    self.pipes.solid_cutout_lean.as_ref(),
                     &targets.world,
                     self.pipes.skin_solid_cutout.as_ref(),
                     Some(&targets.world),
@@ -1840,9 +1889,10 @@ impl Studio {
                     false,
                 );
             }
-            ctx.batch(
+            ctx.batch_lean(
                 &mut pass,
                 &self.pipes.solid,
+                self.pipes.solid_lean.as_ref(),
                 &targets.world,
                 self.pipes.skin_solid.as_ref(),
                 Some(&targets.world),
@@ -1853,9 +1903,10 @@ impl Studio {
             if let Some(alt_solid) = &self.pipes.alt_solid
                 && !self.alt_world_list.is_empty()
             {
-                ctx.batch(
+                ctx.batch_lean(
                     &mut pass,
                     alt_solid,
+                    self.pipes.alt_solid_lean.as_ref(),
                     &targets.world,
                     self.pipes.skin_alt_solid.as_ref(),
                     Some(&targets.world),
@@ -1868,9 +1919,10 @@ impl Studio {
                 && let Some(solid_cutout) = &self.pipes.solid_cutout
                 && !self.world_cutout_list.is_empty()
             {
-                ctx.batch(
+                ctx.batch_lean(
                     &mut pass,
                     solid_cutout,
+                    self.pipes.solid_cutout_lean.as_ref(),
                     &targets.world,
                     self.pipes.skin_solid_cutout.as_ref(),
                     Some(&targets.world),
@@ -1891,9 +1943,10 @@ impl Studio {
                     true,
                 );
             }
-            ctx.batch(
+            ctx.batch_lean(
                 &mut pass,
                 &self.pipes.sky_pipe,
+                self.pipes.sky_lean.as_ref(),
                 &targets.world,
                 None,
                 None,

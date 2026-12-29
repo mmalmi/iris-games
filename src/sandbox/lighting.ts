@@ -27,6 +27,7 @@ export interface GameShaders {
   cutoutSolid: boolean
   cutoutPrepass?: boolean
   splitSolid?: boolean
+  leanVariants?: boolean
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -92,6 +93,7 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       cutoutSolid: config.cutoutSolid === true,
       cutoutPrepass: config.cutoutPrepass === true && config.cutoutSolid === true,
       splitSolid: config.splitSolid === true,
+      leanVariants: config.leanVariants === true,
     }
   } catch {
     // A bad optional renderer must never prevent standard play.
