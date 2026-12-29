@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { bytesToHex, hexToBytes, randomBytes, utf8ToBytes } from '@noble/hashes/utils.js'
 import type { FipsIdentity } from '@fips/core'
+import type { FipsDatagramEndpoint } from '@fips/tcp'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { isHexPubkey, type SessionAccess, type SessionAdmission } from '../publisher-trust.ts'
 import { decodeJoinToken, encodeJoinToken, extractHashParam } from '../haps-address.ts'
@@ -42,6 +43,7 @@ import {
   type SessionVoiceMeshMetrics,
   type VoiceCongestionLevel,
 } from './voice-mesh.ts'
+import { attachSessionFiles, type SessionFiles } from './session-files.ts'
 
 export {
   SESSION_VOICE_PORT,
@@ -579,9 +581,18 @@ export type RawLink = {
   registerPort?(port: number, handler: (fromAddr: string, data: Uint8Array) => void): () => void
   sendPort?(dstAddr: string, port: number, data: Uint8Array): Promise<void>
   setVoiceCongestionListener?(listener: ((level: VoiceCongestionLevel) => void) | undefined): void
+  /** Lowest priority: file packets leave only between game and voice packets. */
+  files?: {
+    endpoint: FipsDatagramEndpoint
+    fullAddr(addr: string): string
+    /** 0 = the line is free, 2 = game packets are held up. */
+    pressure(): VoiceCongestionLevel
+  }
   send(dstAddr: string, data: Uint8Array): void
   close(): void
 }
+
+const MAX_FILE_PACKETS_IN_FLIGHT = 4
 
 interface QueuedVoiceSend {
   dst: string
@@ -591,7 +602,7 @@ interface QueuedVoiceSend {
 }
 
 /**
- * Strict Gameplay > Voice outbound scheduler.
+ * Strict Gameplay > Voice > Files outbound scheduler.
  * - Game packets (`sendGame`) bypass immediately with zero queueing.
  * - Voice packets (`sendVoice`) yield whenever game traffic is in-flight (`gameInFlight > 0`)
  *   or voice concurrency reaches its cap (`maxVoiceInFlight = 4`).
@@ -604,11 +615,13 @@ export class VoicePriorityScheduler {
   private readonly maxControlQueue = 32
   private readonly mediaQueue: QueuedVoiceSend[] = []
   private readonly controlQueue: QueuedVoiceSend[] = []
+  private readonly fileQueue: QueuedVoiceSend[] = []
   private readonly dispatch: (dst: string, port: number, data: Uint8Array) => Promise<void>
   private onCongestion?: (level: VoiceCongestionLevel) => void
 
   private gameInFlight = 0
   private voiceInFlight = 0
+  private fileInFlight = 0
   private congestion: VoiceCongestionLevel = 0
   private pressureUntil = 0
   private heavyUntil = 0
@@ -636,6 +649,12 @@ export class VoicePriorityScheduler {
   }
 
   get congestionLevel(): VoiceCongestionLevel {
+    return this.congestion
+  }
+
+  /** The level as of now, also when nothing was sent for a while. */
+  pressure(): VoiceCongestionLevel {
+    this.updateCongestion(performance.now())
     return this.congestion
   }
 
@@ -715,6 +734,15 @@ export class VoicePriorityScheduler {
     })
   }
 
+  /** Each stream waits for its packet to leave, so this queue holds at most one packet per player. */
+  sendFile(dst: string, port: number, data: Uint8Array): Promise<void> {
+    if (this.closed) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      this.fileQueue.push({ dst, port, data, resolve })
+      this.scheduleFlush()
+    })
+  }
+
   private launchVoice(dst: string, port: number, data: Uint8Array): Promise<void> {
     this.voiceInFlight++
     return this.dispatch(dst, port, data)
@@ -727,7 +755,7 @@ export class VoicePriorityScheduler {
 
   private scheduleFlush() {
     if (this.flushScheduled || this.closed) return
-    if (this.controlQueue.length === 0 && this.mediaQueue.length === 0) return
+    if (this.controlQueue.length === 0 && this.mediaQueue.length === 0 && this.fileQueue.length === 0) return
     this.flushScheduled = true
     queueMicrotask(() => {
       this.flushScheduled = false
@@ -742,12 +770,25 @@ export class VoicePriorityScheduler {
       if (!item) break
       void this.launchVoice(item.dst, item.port, item.data).finally(item.resolve)
     }
+    while (this.gameInFlight === 0 && this.voiceInFlight === 0 && this.fileInFlight < MAX_FILE_PACKETS_IN_FLIGHT) {
+      const item = this.fileQueue.shift()
+      if (!item) break
+      this.fileInFlight++
+      void this.dispatch(item.dst, item.port, item.data)
+        .catch(() => {})
+        .finally(() => {
+          this.fileInFlight--
+          item.resolve()
+          this.scheduleFlush()
+        })
+    }
   }
 
   close() {
     this.closed = true
     while (this.controlQueue.length) this.controlQueue.shift()!.resolve()
     while (this.mediaQueue.length) this.mediaQueue.shift()!.resolve()
+    while (this.fileQueue.length) this.fileQueue.shift()!.resolve()
   }
 }
 
@@ -985,6 +1026,22 @@ export async function createFipsLink(
     setVoiceCongestionListener(listener: ((level: VoiceCongestionLevel) => void) | undefined) {
       scheduler.setCongestionListener(listener)
     },
+    files: {
+      endpoint: {
+        registerService(port, handler) {
+          const unreg = node.registerService(port, handler)
+          extraUnregisters.add(unreg)
+          return () => {
+            extraUnregisters.delete(unreg)
+            unreg()
+          }
+        },
+        sendDatagram: ({ dst, dstPort, payload }) =>
+          closing ? Promise.resolve() : scheduler.sendFile(resolveDst(dst), dstPort, payload),
+      },
+      fullAddr: resolveDst,
+      pressure: () => scheduler.pressure(),
+    },
     send(dstAddr: string, data: Uint8Array) {
       if (closing) return
       const dst = resolveDst(dstAddr)
@@ -1041,6 +1098,7 @@ export class SandboxNet implements NetSession {
   private codec = new ReliableCodec()
   private chatQueue = new SessionChatQueue()
   private voiceMesh?: SessionVoiceMesh
+  private files?: SessionFiles
   private detachVoiceDirect?: () => void
   private voiceListen = true
   private voiceSpeakArmed = false
@@ -1475,6 +1533,7 @@ export class SandboxNet implements NetSession {
         : undefined
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     this.initVoiceMesh(true, 0)
+    this.files = attachSessionFiles(this.link, { members: () => this.addrToPeer.keys() })
     if (this.hostSigner) {
       this.hostProof = (await this.signIdentityProof(this.hostSigner, 'host')) ?? undefined
     }
@@ -1514,6 +1573,10 @@ export class SandboxNet implements NetSession {
         )
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     this.initVoiceMesh(false, 0)
+    this.files = attachSessionFiles(this.link, {
+      members: () => (this.connected ? this.voicePeerAddrs : []),
+      hub: () => this.hostAddr,
+    })
 
     const joinNow = performance.now()
     this.lastHostSeen = joinNow
@@ -2402,6 +2465,8 @@ export class SandboxNet implements NetSession {
     this.detachVoiceDirect = undefined
     this.voiceMesh?.close()
     this.voiceMesh = undefined
+    this.files?.close()
+    this.files = undefined
     this.voicePeerIdToAddr.clear()
     this.voicePeerAddrs.clear()
     this.link?.setDirectListener?.(undefined)

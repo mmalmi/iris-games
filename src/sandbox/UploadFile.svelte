@@ -11,6 +11,8 @@
 
   export let game = ''
   export let request: UploadFileRequest
+  /** Players in the same game can get the file straight from this device. */
+  export let sharesWithPlayers = false
   export let resolveSigner: () => Promise<BlossomEventSigner | undefined>
   export let finish: (payload?: Uint8Array) => void
 
@@ -98,7 +100,9 @@
         finish(outcome.payload)
       } else {
         pendingLocal = outcome
-        errorText = 'Could not reach upload servers. Retry or use on this device only.'
+        errorText = sharesWithPlayers
+          ? 'Could not reach upload servers. Players can still get this file from you while you are in the game.'
+          : 'Could not reach upload servers. Retry or use on this device only.'
       }
     } catch (err) {
       if (ctrl.signal.aborted) return
@@ -197,7 +201,7 @@
       <button type="button" class="btn-secondary" onclick={cancel}>Cancel</button>
       {#if pendingLocal && !busy}
         <button type="button" class="btn-secondary" onclick={() => finish(pendingLocal?.payload)}>
-          Use on this device only
+          {sharesWithPlayers ? 'Share with this game' : 'Use on this device only'}
         </button>
         {#if selectedFile}
           <button type="button" class="btn-primary" onclick={() => selectedFile && processFile(selectedFile)}>

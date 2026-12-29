@@ -1411,7 +1411,7 @@
           <span class="row-copy">
             <strong>Direct peer sharing</strong>
             <span class="sub">
-              Share cached game files directly with nearby devices and friends. Unlimited on local networks and for friends when idle; throttled while playing solo and paused during online matches.
+              Share cached game files directly with nearby devices and friends. Unlimited on local networks and for friends when idle, slower while you play. Players in the same game share files with each other.
             </span>
           </span>
           <span class="switch">
@@ -1432,7 +1432,7 @@
             {:else if $p2pBandwidth.paused}
               Paused · Background sharing is paused until you resume.
             {:else if $p2pBandwidth.mode === 'multiplayer'}
-              Paused for online play · Uploads resume when returning to the store.
+              Slower during online play · Players in your game come first{#if $p2pBandwidth.totalBps > 0} · ↑ {formatUploadRate($p2pBandwidth.totalBps)}{/if}.
             {:else if $p2pBandwidth.mode === 'solo'}
               Throttled for active game · Reduced speeds while playing{#if $p2pBandwidth.totalBps > 0} · ↑ {formatUploadRate($p2pBandwidth.totalBps)}{/if}.
             {:else if p2pStatus?.state === 'active'}

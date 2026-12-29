@@ -26,6 +26,7 @@ export type P2PBlockFetcher = (
 ) => Promise<Uint8Array | null>
 
 let p2pBlockFetcher: P2PBlockFetcher | null = null
+let sessionBlockFetcher: P2PBlockFetcher | null = null
 
 export const DEFAULT_BLOSSOM_SERVERS = ['https://cdn.iris.to', 'https://blossom.primal.net'] as const
 
@@ -90,6 +91,7 @@ const remoteRouter = new BlobRouter([], {
 let routerConfigured = false
 let configuredServerKey = ''
 let configuredFetcher: P2PBlockFetcher | null = null
+let configuredSessionFetcher: P2PBlockFetcher | null = null
 let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
 const MAX_SCOPED_ROUTERS = 8
 const scopedRouters = new Map<string, BlobRouter>()
@@ -170,6 +172,10 @@ function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
       makeP2PRoute('p2p-fallback', fetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 1),
     )
   }
+  // Players of the session hold what no server has. For everything else, leave their lines to the game.
+  if (sessionBlockFetcher) {
+    routes.push(makeP2PRoute('session', sessionBlockFetcher, 1, REMOTE_ROUTER_TIMEOUT_MS, 1))
+  }
 
   return routes
 }
@@ -183,7 +189,7 @@ function makeP2PRoute(
 ): BlobRoute {
   return {
     id,
-    groupId: tier === 0 ? 'p2p' : 'p2p-fallback',
+    groupId: tier === 0 ? 'p2p' : id,
     tier,
     async read(request, context) {
       const limit = context?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
@@ -200,7 +206,13 @@ function makeP2PRoute(
 function syncRemoteRouter(resetLearned = false): void {
   const servers = getBlossomServers()
   const serverKey = servers.join('\0')
-  if (!resetLearned && routerConfigured && serverKey === configuredServerKey && p2pBlockFetcher === configuredFetcher) {
+  if (
+    !resetLearned &&
+    routerConfigured &&
+    serverKey === configuredServerKey &&
+    p2pBlockFetcher === configuredFetcher &&
+    sessionBlockFetcher === configuredSessionFetcher
+  ) {
     return
   }
   if (resetLearned) {
@@ -221,6 +233,7 @@ function syncRemoteRouter(resetLearned = false): void {
   routerConfigured = true
   configuredServerKey = serverKey
   configuredFetcher = p2pBlockFetcher
+  configuredSessionFetcher = sessionBlockFetcher
 }
 
 function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
@@ -261,6 +274,14 @@ function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
 export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
   p2pBlockFetcher = fetcher
   syncRemoteRouter(true)
+}
+
+/** Blocks from the players of the current session. Returns how to take the source away again. */
+export function registerSessionBlockFetcher(fetcher: P2PBlockFetcher): () => void {
+  sessionBlockFetcher = fetcher
+  return () => {
+    if (sessionBlockFetcher === fetcher) sessionBlockFetcher = null
+  }
 }
 
 /** Explicitly override Blossom mirror URLs (pass `[]` for Blossom-free mode, `undefined` to restore defaults/env). */
@@ -305,7 +326,8 @@ export async function checkedBlock(
  * 1. Local bounded verified cache (RAM + IndexedDB LRU)
  * 2. Adaptive `@hashtree/mesh` `BlobRouter` over tier-0 sources (1-hop P2P + Blossom mirrors via
  *    `@hashtree/core` `BlossomBlobRoute`) with ETB-v3 source ranking and adaptive hedging
- * 3. Tier-1 bounded P2P fallback (`htl=2`) strictly after all tier-0 sources finish without data
+ * 3. Tier-1 bounded P2P fallback (`htl=2`) and the players of the current session, strictly after all
+ *    tier-0 sources finish without data
  */
 export interface RemoteBlockOptions {
   /** Scoped read-only author BUD-03 Blossom servers for this fetch only (never persisted globally). */

@@ -71,8 +71,18 @@ export const METERED_IDLE_FRIEND_BYTES_PER_SEC = 4 * 1024 * 1024
 export const SOLO_LAN_UPLOAD_BYTES_PER_SEC = 16 * 1024 * 1024
 /** Soft friend WAN upload cap while a solo game is active (1 MiB/s). */
 export const SOLO_FRIEND_UPLOAD_BYTES_PER_SEC = 1024 * 1024
+/** All strangers together while a solo game is active (192 KiB/s). */
+export const SOLO_OTHER_UPLOAD_BYTES_PER_SEC = 192 * 1024
 /** Soft LAN upload cap while multiplayer/voice/stream is active (4 MiB/s). */
 export const MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC = 4 * 1024 * 1024
+/** All friends outside the session together while multiplayer is active (256 KiB/s). */
+export const MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC = 256 * 1024
+/** All strangers together while multiplayer is active (128 KiB/s). */
+export const MULTIPLAYER_OTHER_UPLOAD_BYTES_PER_SEC = 128 * 1024
+/** All players of the same session together (1 MiB/s): they wait for these files to play on. */
+export const SESSION_UPLOAD_BYTES_PER_SEC = 1024 * 1024
+/** One player of the session who is only reached through a relay, or anyone on a metered line (256 KiB/s). */
+export const SESSION_SLOW_UPLOAD_BYTES_PER_SEC = 256 * 1024
 /**
  * Tiny positive clamp for already-in-flight streams when paused/denied.
  * Note: UploadRateLimiter treats 0/null as unlimited, so we use a small positive trickle
@@ -87,14 +97,30 @@ export const HIGH_BANDWIDTH_HOLDOFF_MS = 1500
 export const MAX_INBOUND_BLOB_CONCURRENCY = 2
 export const MAX_TRUSTED_INBOUND_BLOB_CONCURRENCY = 12
 export const DEFAULT_P2P_DIRECT_TIMEOUT_MS = 1200
-export const DEFAULT_P2P_FALLBACK_TIMEOUT_MS = 3500
+let measureBackgroundShare: (() => number) | undefined
+
+/** During a match: how much of their limits friends and strangers may use, 0–1, going by the players' delay. */
+export function setBackgroundShare(measure: () => number): () => void {
+  measureBackgroundShare = measure
+  return () => {
+    if (measureBackgroundShare === measure) measureBackgroundShare = undefined
+  }
+}
+
+export function backgroundShare(): number {
+  return measureBackgroundShare?.() ?? 1
+}
+
+/** The last resort after every server failed. A peer who is playing sends a 2 MiB block slowly. */
+export const DEFAULT_P2P_FALLBACK_TIMEOUT_MS = 12_000
 export const DEFAULT_P2P_FALLBACK_HTL = 2
 
-export type PeerClass = 'lan' | 'friend' | 'other'
+export type PeerClass = 'lan' | 'session' | 'friend' | 'other'
 export type P2PActivityMode = 'idle' | 'solo' | 'multiplayer' | 'paused'
 
 export function peerClassLabel(peerClass: PeerClass): string {
   if (peerClass === 'lan') return 'LAN'
+  if (peerClass === 'session') return 'Players'
   if (peerClass === 'friend') return 'Friends'
   return 'Peers'
 }
@@ -273,7 +299,7 @@ export interface P2PBudget {
   manuallyPaused: boolean
   /** Baseline stranger upload cap (384 KiB/s idle, 16 KiB/s paused clamp). */
   uploadLimitBytesPerSecond: number
-  /** Per-peer-class limits in bytes/sec: null = unlimited, 0 = denied/paused, >0 = rate cap. */
+  /** Limits in bytes/sec: null = unlimited, 0 = denied/paused, >0 = rate cap. In a game all but LAN share theirs. */
   limits: Record<PeerClass, number | null>
   canServePeer: (peerClass: PeerClass) => boolean
   uploadLimitForPeer: (peerClass: PeerClass) => number | null
@@ -296,26 +322,35 @@ export function computeP2PBudget(state: P2PActivityState): P2PBudget {
     mode = 'idle'
   }
 
+  // Players of one session keep sharing in a hidden tab: their game goes on there too.
+  const session =
+    !state.enabled || manuallyPaused ? 0 : metered ? SESSION_SLOW_UPLOAD_BYTES_PER_SEC : SESSION_UPLOAD_BYTES_PER_SEC
+
   let limits: Record<PeerClass, number | null>
   if (mode === 'paused') {
-    limits = { lan: 0, friend: 0, other: 0 }
+    limits = { session, lan: 0, friend: 0, other: 0 }
   } else if (mode === 'idle') {
     limits = {
+      session,
       lan: null,
       friend: metered ? METERED_IDLE_FRIEND_BYTES_PER_SEC : null,
       other: IDLE_UPLOAD_BYTES_PER_SEC,
     }
   } else if (mode === 'solo') {
     limits = {
+      session,
       lan: SOLO_LAN_UPLOAD_BYTES_PER_SEC,
       friend: SOLO_FRIEND_UPLOAD_BYTES_PER_SEC,
-      other: 0,
+      other: metered ? 0 : SOLO_OTHER_UPLOAD_BYTES_PER_SEC,
     }
   } else {
+    // A live broadcast needs the line itself.
+    const spare = !state.streamActive && !metered
     limits = {
+      session,
       lan: MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC,
-      friend: 0,
-      other: 0,
+      friend: spare ? MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC : 0,
+      other: spare ? MULTIPLAYER_OTHER_UPLOAD_BYTES_PER_SEC : 0,
     }
   }
 
@@ -327,7 +362,7 @@ export function computeP2PBudget(state: P2PActivityState): P2PBudget {
     enabled: state.enabled,
     mode,
     canServeBlobs: idle,
-    canServeAnyBlobs: mode !== 'paused',
+    canServeAnyBlobs: Object.values(limits).some((limit) => limit !== 0),
     allowBackgroundWork: idle,
     pausedForGame,
     throttledForGame: mode === 'solo' || mode === 'multiplayer',
@@ -478,6 +513,7 @@ const METER_BUCKETS = 8 // 2.0 s rolling window
 
 interface MeterBucket {
   slot: number
+  session: number
   lan: number
   friend: number
   other: number
@@ -485,6 +521,7 @@ interface MeterBucket {
 
 export interface P2PBandwidthSnapshot {
   totalBps: number
+  sessionBps: number
   lanBps: number
   friendBps: number
   otherBps: number
@@ -498,6 +535,7 @@ export class UploadBandwidthMeter {
   private readonly now: () => number
   private readonly buckets: MeterBucket[] = Array.from({ length: METER_BUCKETS }, () => ({
     slot: -1,
+    session: 0,
     lan: 0,
     friend: 0,
     other: 0,
@@ -518,6 +556,7 @@ export class UploadBandwidthMeter {
     const bucket = this.buckets[((slot % METER_BUCKETS) + METER_BUCKETS) % METER_BUCKETS]
     if (bucket.slot !== slot) {
       bucket.slot = slot
+      bucket.session = 0
       bucket.lan = 0
       bucket.friend = 0
       bucket.other = 0
@@ -541,6 +580,7 @@ export class UploadBandwidthMeter {
   reset(): void {
     for (const bucket of this.buckets) {
       bucket.slot = -1
+      bucket.session = 0
       bucket.lan = 0
       bucket.friend = 0
       bucket.other = 0
@@ -548,28 +588,31 @@ export class UploadBandwidthMeter {
     this.highUntilMs = 0
   }
 
-  private computeRates(nowMs: number): { lanBps: number; friendBps: number; otherBps: number; totalBps: number } {
+  private computeRates(nowMs: number): Record<`${PeerClass | 'total'}Bps`, number> {
     const current = this.slotFor(nowMs)
     const minSlot = current - (METER_BUCKETS - 1)
+    let session = 0
     let lan = 0
     let friend = 0
     let other = 0
     for (const bucket of this.buckets) {
       if (bucket.slot >= minSlot && bucket.slot <= current) {
+        session += bucket.session
         lan += bucket.lan
         friend += bucket.friend
         other += bucket.other
       }
     }
     const windowSec = (METER_BUCKETS * METER_BUCKET_MS) / 1000
+    const sessionBps = Math.round(session / windowSec)
     const lanBps = Math.round(lan / windowSec)
     const friendBps = Math.round(friend / windowSec)
     const otherBps = Math.round(other / windowSec)
-    return { lanBps, friendBps, otherBps, totalBps: lanBps + friendBps + otherBps }
+    return { sessionBps, lanBps, friendBps, otherBps, totalBps: sessionBps + lanBps + friendBps + otherBps }
   }
 
   snapshot(paused: boolean, mode: P2PActivityMode, nowMs = this.now()): P2PBandwidthSnapshot {
-    const { lanBps, friendBps, otherBps, totalBps } = this.computeRates(nowMs)
+    const { sessionBps, lanBps, friendBps, otherBps, totalBps } = this.computeRates(nowMs)
     let high = false
     if (!paused) {
       if (totalBps >= HIGH_BANDWIDTH_BYTES_PER_SEC) {
@@ -584,13 +627,16 @@ export class UploadBandwidthMeter {
       this.highUntilMs = 0
     }
     const dominantClass: PeerClass =
-      lanBps >= friendBps && lanBps >= otherBps && lanBps > 0
-        ? 'lan'
-        : friendBps >= otherBps && friendBps > 0
-          ? 'friend'
-          : 'other'
+      sessionBps > 0 && sessionBps >= Math.max(lanBps, friendBps, otherBps)
+        ? 'session'
+        : lanBps >= friendBps && lanBps >= otherBps && lanBps > 0
+          ? 'lan'
+          : friendBps >= otherBps && friendBps > 0
+            ? 'friend'
+            : 'other'
     return {
       totalBps,
+      sessionBps,
       lanBps,
       friendBps,
       otherBps,

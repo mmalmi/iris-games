@@ -22,7 +22,11 @@ import {
   PAUSED_UPLOAD_BYTES_PER_SEC,
   PUBLIC_P2P_NOSTR_KINDS,
   PeerRequestRateLimiter,
+  MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC,
+  MULTIPLAYER_OTHER_UPLOAD_BYTES_PER_SEC,
+  SESSION_UPLOAD_BYTES_PER_SEC,
   SOLO_FRIEND_UPLOAD_BYTES_PER_SEC,
+  SOLO_OTHER_UPLOAD_BYTES_PER_SEC,
   SOLO_LAN_UPLOAD_BYTES_PER_SEC,
   UploadBandwidthMeter,
   classifyP2PPeer,
@@ -128,7 +132,7 @@ test('gameplay throttling, anti-spam rate limiter, concurrency gate, and privacy
   assert.equal(idle.pausedForGame, false)
   assert.equal(idle.uploadLimitBytesPerSecond, IDLE_UPLOAD_BYTES_PER_SEC)
 
-  // Foreground game, multiplayer, live stream, and hidden tab each pause serving and use a positive clamp (never 0/unlimited).
+  // Foreground game, multiplayer, live stream, and hidden tab each end full-speed sharing and use a positive clamp (never 0/unlimited).
   for (const patch of [
     { foregroundGame: true },
     { multiplayerActive: true },
@@ -231,7 +235,7 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   assert.equal(metered.uploadLimitForPeer('lan'), null)
   assert.equal(metered.uploadLimitForPeer('friend'), METERED_IDLE_FRIEND_BYTES_PER_SEC)
 
-  // Active solo game: soft-throttles LAN & friend, pauses strangers.
+  // Active solo game: throttles everyone, stops nobody.
   const solo = computeP2PBudget({
     enabled: true,
     foregroundGame: true,
@@ -243,12 +247,12 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   assert.equal(solo.throttledForGame, true)
   assert.equal(solo.uploadLimitForPeer('lan'), SOLO_LAN_UPLOAD_BYTES_PER_SEC)
   assert.equal(solo.uploadLimitForPeer('friend'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC)
-  assert.equal(solo.uploadLimitForPeer('other'), 0)
+  assert.equal(solo.uploadLimitForPeer('other'), SOLO_OTHER_UPLOAD_BYTES_PER_SEC)
   assert.equal(solo.canServePeer('lan'), true)
   assert.equal(solo.canServePeer('friend'), true)
-  assert.equal(solo.canServePeer('other'), false)
+  assert.equal(solo.canServePeer('other'), true)
 
-  // Active multiplayer: tighter LAN cap, WAN friends & strangers paused.
+  // Active multiplayer: players of the match come first, others get a trickle.
   const mp = computeP2PBudget({
     enabled: true,
     foregroundGame: true,
@@ -258,8 +262,39 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   })
   assert.equal(mp.mode, 'multiplayer')
   assert.equal(mp.uploadLimitForPeer('lan'), MULTIPLAYER_LAN_UPLOAD_BYTES_PER_SEC)
-  assert.equal(mp.uploadLimitForPeer('friend'), 0)
-  assert.equal(mp.uploadLimitForPeer('other'), 0)
+  assert.equal(mp.uploadLimitForPeer('session'), SESSION_UPLOAD_BYTES_PER_SEC)
+  assert.equal(mp.uploadLimitForPeer('friend'), MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC)
+  assert.equal(mp.uploadLimitForPeer('other'), MULTIPLAYER_OTHER_UPLOAD_BYTES_PER_SEC)
+  assert.ok(SESSION_UPLOAD_BYTES_PER_SEC > MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC)
+  assert.ok(MULTIPLAYER_FRIEND_UPLOAD_BYTES_PER_SEC > MULTIPLAYER_OTHER_UPLOAD_BYTES_PER_SEC)
+
+  // A metered line and a live broadcast have nothing to spare for people outside the match.
+  for (const patch of [{ meteredConnection: true }, { streamActive: true }]) {
+    const tight = computeP2PBudget({
+      enabled: true,
+      foregroundGame: true,
+      multiplayerActive: true,
+      streamActive: false,
+      pageHidden: false,
+      ...patch,
+    })
+    assert.equal(tight.canServePeer('friend'), false)
+    assert.equal(tight.canServePeer('other'), false)
+    assert.equal(tight.canServePeer('session'), true)
+  }
+
+  // The match goes on in a hidden tab, and so does sharing with its players. The setting still decides.
+  const hiddenMatch = {
+    enabled: true,
+    foregroundGame: true,
+    multiplayerActive: true,
+    streamActive: false,
+    pageHidden: true,
+  }
+  assert.equal(computeP2PBudget(hiddenMatch).canServePeer('session'), true)
+  assert.equal(computeP2PBudget(hiddenMatch).canServePeer('friend'), false)
+  assert.equal(computeP2PBudget({ ...hiddenMatch, enabled: false }).canServePeer('session'), false)
+  assert.equal(computeP2PBudget({ ...hiddenMatch, manuallyPaused: true }).canServePeer('session'), false)
 
   // Manual pause blocks every peer class immediately.
   const paused = computeP2PBudget({
@@ -330,7 +365,30 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   ctrl.setForegroundGame(true)
   assert.equal(budget.maxChunkBytesFor('lan-peer'), SOLO_LAN_UPLOAD_BYTES_PER_SEC)
   assert.equal(budget.maxChunkBytesFor('friend-peer'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC)
-  assert.equal(budget.maxChunkBytesFor('stranger-peer'), PAUSED_UPLOAD_BYTES_PER_SEC)
+  assert.equal(budget.maxChunkBytesFor('stranger-peer'), SOLO_OTHER_UPLOAD_BYTES_PER_SEC)
+
+  // Several friends together get no more than one alone while a game runs.
+  const many = new TieredPeerResourceBudget({
+    getBudget: () => ctrl.getBudget(),
+    classifyPeer: () => 'friend',
+    now: () => nowMs,
+  })
+  const some = 768 * 1024
+  assert.equal(many.reserveUpload('friend-a', some).allowed, true)
+  assert.equal(many.reserveUpload('friend-b', some).allowed, true)
+  assert.equal(many.reserveUpload('friend-c', some).allowed, false)
+
+  // When the match gets slow, people outside it give way.
+  let share = 1
+  const giving = new TieredPeerResourceBudget({
+    getBudget: () => ctrl.getBudget(),
+    classifyPeer: () => 'friend',
+    share: () => share,
+    now: () => nowMs,
+  })
+  assert.equal(giving.maxChunkBytesFor('friend'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC)
+  share = 1 / 4
+  assert.equal(giving.maxChunkBytesFor('friend'), SOLO_FRIEND_UPLOAD_BYTES_PER_SEC / 4)
 
   // After rolling window expires, highBandwidth clears cleanly.
   nowMs += 4000

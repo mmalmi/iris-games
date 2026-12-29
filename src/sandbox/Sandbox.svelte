@@ -7056,6 +7056,7 @@
     <UploadFile
       game={bundle.spec.title}
       request={uploadRequest}
+      sharesWithPlayers={inMultiplayer && p2pActivity.getBudget().canServePeer('session')}
       resolveSigner={resolveUploadSigner}
       finish={finishUpload}
     />

@@ -200,6 +200,8 @@ export async function buildPublishedWasmGame(options?: {
   maxPlayers?: number
   touchControls?: 'none' | 'dpad' | 'fps'
   memoryMiB?: number
+  /** Another program than the plain test game. */
+  wasm?: Uint8Array
   icon?: string
   images?: string[]
   repository?: string
@@ -225,6 +227,7 @@ export async function buildPublishedWasmGame(options?: {
     touchControls: options?.touchControls,
     memoryMiB: options?.memoryMiB,
   })
+  if (options?.wasm) files['game.wasm'] = options.wasm
   const { blocks, release, put } = await catalog(files, {
     name,
     version,

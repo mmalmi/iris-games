@@ -40,7 +40,7 @@ async function bridgeFips(socket: WebSocketRoute, seedUrl: string) {
   await once(local, 'open')
 }
 
-test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, and gameplay upload pause work with all relays and CDNs blocked', async ({
+test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, and slower sharing during a game work with all relays and CDNs blocked', async ({
   page,
   baseURL,
 }) => {
@@ -179,9 +179,10 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     // 4. Delete the sample block from the seed's store so any subsequent fetch MUST come from the browser!
     await blobStore.delete(fromHex(sampleHashHex))
 
-    // Gameplay throttling proof: while Mesh Orbit is in foreground, browser MUST NOT serve cached blocks.
-    const duringGame = await seedBlobTransport.get(fromHex(sampleHashHex), [browserPeerId], 0, AbortSignal.timeout(3000))
-    expect(duringGame).toBeNull()
+    // While Mesh Orbit is in foreground, the browser still serves cached blocks, only slower.
+    const duringGame = await seedBlobTransport.get(fromHex(sampleHashHex), [browserPeerId], 0, AbortSignal.timeout(5000))
+    expect(duringGame && toHex(await sha256(duringGame))).toBe(sampleHashHex)
+    await blobStore.delete(fromHex(sampleHashHex))
 
     // 5. Return to Store via SPA navigation (same live FIPS peer connection!) and close mini-player ->
     // browser is idle browsing -> serves the exact cached block by hash!
@@ -203,7 +204,7 @@ test('P2P nostr-pubsub discovery & live subscribe, direct hash block sharing, an
     const p2pSwitch = page.getByRole('switch', { name: 'P2P discovery and block sharing' })
     await expect(p2pSwitch).toBeChecked()
     await expect(page.locator('main')).toContainText(/1 peer connected/i)
-    await expect(page.locator('main')).toContainText(/1 block shared/i)
+    await expect(page.locator('main')).toContainText(/2 blocks shared/i)
 
     await expect(page.locator('main')).toContainText('of 1 GiB used')
     const sourceLink = page.getByTestId('settings-source-link')

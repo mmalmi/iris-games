@@ -48,7 +48,7 @@ export interface GamesSettings {
   messagePolicy: MessagePolicy
   /** On by default: browser notifications for incoming messages when not in foreground. */
   desktopNotifications: boolean
-  /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (paused during games). */
+  /** On by default: P2P Nostr pubsub & local-only Hashtree block sharing while browsing (slower during games). */
   p2pSharing: boolean
   /** On by default: hear other players' voice chat in multiplayer sessions. */
   voiceListen: boolean

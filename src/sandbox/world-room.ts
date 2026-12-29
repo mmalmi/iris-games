@@ -68,6 +68,7 @@ import {
   type PeerDirectoryEntry,
   type SessionVoicePacket,
 } from './session-voice.ts'
+import { attachSessionFiles, type SessionFiles } from './session-files.ts'
 import type { SessionVoiceMesh } from './voice-mesh.ts'
 import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type LoadedSaveRoot, type SaveSigner } from './storage.ts'
 import { pushTreeDiff } from './world-tree.ts'
@@ -815,6 +816,7 @@ export class SandboxMeshNet implements NetSession {
   private blockSync: PeerBlockSync
   private chatQueue = new SessionChatQueue()
   private voiceMesh?: SessionVoiceMesh
+  private files?: SessionFiles
   private detachVoiceDirect?: () => void
   private voiceListen = true
   private voiceSpeakArmed = false
@@ -902,6 +904,7 @@ export class SandboxMeshNet implements NetSession {
       background: this.voiceBackground,
       onVoice: (pkt) => this.callbacks.onVoice?.(pkt),
     })
+    this.files = attachSessionFiles(fips, { members: () => this.addrToPeer.keys() })
     if (attached) {
       this.voiceMesh = attached.mesh
       this.detachVoiceDirect = attached.detachDirect
@@ -1286,6 +1289,8 @@ export class SandboxMeshNet implements NetSession {
     this.detachVoiceDirect = undefined
     this.voiceMesh?.close()
     this.voiceMesh = undefined
+    this.files?.close()
+    this.files = undefined
     if (this.link) {
       const bye = wrapPacket(this.channel.fipsTag, TYPE_LEAVE)
       for (const addr of this.addrToPeer.keys()) this.link.send(addr, bye)
@@ -1333,6 +1338,7 @@ export class SandboxElectedNet implements NetSession {
   private latestSyncHead?: SyncHeadMessage
   private chatQueue = new SessionChatQueue()
   private voiceMesh?: SessionVoiceMesh
+  private files?: SessionFiles
   private detachVoiceDirect?: () => void
   private voiceListen = true
   private voiceSpeakArmed = false
@@ -1469,6 +1475,10 @@ export class SandboxElectedNet implements NetSession {
       listenEnabled: this.voiceListen,
       background: this.voiceBackground,
       onVoice: (pkt) => this.callbacks.onVoice?.(pkt),
+    })
+    this.files = attachSessionFiles(fips, {
+      members: () => (this.phase === 'client' && this.connected ? this.voicePeerAddrs : this.addrToPeer.keys()),
+      hub: () => (this.phase === 'client' && this.connected ? this.hostAddr : undefined),
     })
     if (attached) {
       this.voiceMesh = attached.mesh
@@ -2285,6 +2295,8 @@ export class SandboxElectedNet implements NetSession {
     this.detachVoiceDirect = undefined
     this.voiceMesh?.close()
     this.voiceMesh = undefined
+    this.files?.close()
+    this.files = undefined
     this.voicePeerAddrs.clear()
     if (this.link) {
       const bye = wrapPacket(this.channel.fipsTag, TYPE_LEAVE)
