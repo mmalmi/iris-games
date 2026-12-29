@@ -2416,6 +2416,20 @@ fn main() -> Result<()> {
             let step = if paused {
                 Ok(())
             } else {
+                if focused && visible && !smoke && !active.ui.open() && !chat.opened() {
+                    let kb = events.keyboard_state();
+                    // SAFETY: `SDL_GetModState` is safe to call on the SDL event thread.
+                    let mod_state = Mod::from_bits_truncate(unsafe {
+                        sdl3::sys::keyboard::SDL_GetModState().0
+                    });
+                    active.input.sync_live_modifiers(
+                        kb.is_scancode_pressed(Key::LShift),
+                        kb.is_scancode_pressed(Key::RShift),
+                        kb.is_scancode_pressed(Key::LCtrl),
+                        kb.is_scancode_pressed(Key::RCtrl),
+                        mod_state,
+                    );
+                }
                 active.step(
                     step_size,
                     step_dpr,

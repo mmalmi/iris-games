@@ -114,10 +114,36 @@ fn button(b: MouseButton) -> u32 {
     }
 }
 
+const MOD_LSHIFT: u8 = 1 << 0;
+const MOD_RSHIFT: u8 = 1 << 1;
+const MOD_LCTRL: u8 = 1 << 2;
+const MOD_RCTRL: u8 = 1 << 3;
+
+fn mod_key_bit(key: Key) -> u8 {
+    match key {
+        Key::LShift => MOD_LSHIFT,
+        Key::RShift => MOD_RSHIFT,
+        Key::LCtrl => MOD_LCTRL,
+        Key::RCtrl => MOD_RCTRL,
+        _ => 0,
+    }
+}
+
+fn mod_pair_mask(bit: u8) -> u8 {
+    if bit & (MOD_LSHIFT | MOD_RSHIFT) != 0 {
+        MOD_LSHIFT | MOD_RSHIFT
+    } else if bit & (MOD_LCTRL | MOD_RCTRL) != 0 {
+        MOD_LCTRL | MOD_RCTRL
+    } else {
+        0
+    }
+}
+
 #[derive(Default)]
 pub struct Input {
     held: u64,
     pressed: u64,
+    mod_keys: u8,
     buttons: u32,
     pad_keys: u64,
     pad_buttons: u32,
@@ -152,13 +178,58 @@ impl Input {
     }
 
     fn sync_modifiers(&mut self, keymod: Mod, down: bool) {
-        for (mods, key) in [
-            (Mod::LSHIFTMOD | Mod::RSHIFTMOD, Key::LShift),
-            (Mod::LCTRLMOD | Mod::RCTRLMOD, Key::LCtrl),
+        for (mods, scancodes, key) in [
+            (
+                Mod::LSHIFTMOD | Mod::RSHIFTMOD,
+                MOD_LSHIFT | MOD_RSHIFT,
+                Key::LShift,
+            ),
+            (
+                Mod::LCTRLMOD | Mod::RCTRLMOD,
+                MOD_LCTRL | MOD_RCTRL,
+                Key::LCtrl,
+            ),
         ] {
             let mask = bit(key);
             if keymod.intersects(mods) {
                 if down && (self.held & mask) == 0 {
+                    self.pressed |= mask;
+                }
+                self.held |= mask;
+            } else if (self.mod_keys & scancodes) == 0 {
+                self.held &= !mask;
+            }
+        }
+    }
+
+    /// Reconcile held Shift/Ctrl with SDL's live scancode and modifier state so
+    /// focus, overlay, pointer-capture, or Wayland modifier-order quirks cannot
+    /// drop a physically held modifier or leave a released one stuck.
+    pub fn sync_live_modifiers(
+        &mut self,
+        lshift: bool,
+        rshift: bool,
+        lctrl: bool,
+        rctrl: bool,
+        mod_state: Mod,
+    ) {
+        self.mod_keys = (u8::from(lshift) * MOD_LSHIFT)
+            | (u8::from(rshift) * MOD_RSHIFT)
+            | (u8::from(lctrl) * MOD_LCTRL)
+            | (u8::from(rctrl) * MOD_RCTRL);
+        for (active, key) in [
+            (
+                lshift || rshift || mod_state.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+                Key::LShift,
+            ),
+            (
+                lctrl || rctrl || mod_state.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD),
+                Key::LCtrl,
+            ),
+        ] {
+            let mask = bit(key);
+            if active {
+                if (self.held & mask) == 0 {
                     self.pressed |= mask;
                 }
                 self.held |= mask;
@@ -190,6 +261,7 @@ impl Input {
                         _ => {}
                     }
                 }
+                self.mod_keys |= mod_key_bit(*k);
                 self.sync_modifiers(*keymod, true);
                 if !repeat {
                     self.pressed |= bit(*k);
@@ -201,7 +273,11 @@ impl Input {
                 keymod,
                 ..
             } => {
-                self.held &= !bit(*k);
+                let mod_bit = mod_key_bit(*k);
+                self.mod_keys &= !mod_bit;
+                if mod_bit == 0 || (self.mod_keys & mod_pair_mask(mod_bit)) == 0 {
+                    self.held &= !bit(*k);
+                }
                 self.sync_modifiers(*keymod, false);
             }
             Event::MouseMotion {
@@ -467,6 +543,59 @@ fn releasing_one_shift_keeps_shift_held_while_the_other_stays_down() {
     input.event(&down(Key::W, Mod::LSHIFTMOD), false, false);
     assert_ne!(input.held & bit(Key::LShift), 0);
     assert_ne!(input.pressed & bit(Key::LShift), 0);
+}
+
+#[test]
+fn held_shift_survives_stale_event_keymod_and_recovers_from_live_sdl_state() {
+    let mut input = Input::default();
+    let down = |scancode, keymod| Event::KeyDown {
+        timestamp: 0,
+        window_id: 0,
+        keycode: None,
+        scancode: Some(scancode),
+        keymod,
+        repeat: false,
+        which: 0,
+        raw: 0,
+    };
+    let up = |scancode, keymod| Event::KeyUp {
+        timestamp: 0,
+        window_id: 0,
+        keycode: None,
+        scancode: Some(scancode),
+        keymod,
+        repeat: false,
+        which: 0,
+        raw: 0,
+    };
+
+    // Wayland/XKB modifier lag: LShift went down, then W arrives with NOMOD.
+    input.event(&down(Key::LShift, Mod::NOMOD), false, false);
+    input.event(&down(Key::W, Mod::NOMOD), false, false);
+    assert_ne!(input.held & bit(Key::LShift), 0);
+    input.event(&up(Key::W, Mod::NOMOD), false, false);
+    assert_ne!(input.held & bit(Key::LShift), 0);
+
+    // After FocusLost / overlay reset, live SDL scancode state restores held Shift immediately.
+    input = Input::default();
+    input.sync_live_modifiers(true, false, false, false, Mod::NOMOD);
+    assert_ne!(input.held & bit(Key::LShift), 0);
+    assert_ne!(input.pressed & bit(Key::LShift), 0);
+
+    // If a release event was dropped, live SDL state clears held Shift so it never sticks.
+    input.sync_live_modifiers(false, false, false, false, Mod::NOMOD);
+    assert_eq!(input.held & bit(Key::LShift), 0);
+
+    // A same-frame tap keeps `pressed` alive for one packet even after live state sees it up.
+    input = Input::default();
+    input.event(&down(Key::LShift, Mod::LSHIFTMOD), false, false);
+    input.event(&up(Key::LShift, Mod::NOMOD), false, false);
+    input.sync_live_modifiers(false, false, false, false, Mod::NOMOD);
+    let pkt = input.packet((320, 240), 1., (0., 16.), true, false, 1.0, None);
+    let held = u64::from_le_bytes(pkt[16..24].try_into().unwrap());
+    let pressed = u64::from_le_bytes(pkt[24..32].try_into().unwrap());
+    assert_eq!(held & bit(Key::LShift), 0);
+    assert_ne!(pressed & bit(Key::LShift), 0);
 }
 
 #[test]
