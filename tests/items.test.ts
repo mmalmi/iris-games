@@ -162,3 +162,42 @@ test('render previews limit decoded dimensions', () => {
   assert.equal(renderSize(png), undefined)
   assert.equal(renderSize(model), undefined)
 })
+
+test('publish an original GLB as a verified free catalog listing only after remote upload', async () => {
+  const { publishItem } = await import('../src/items/publish.ts')
+  const { uploadFileToHashtree, createEphemeralBlossomSigner } = await import('../src/sandbox/file-upload.ts')
+  const signer = createEphemeralBlossomSigner()
+  const controller = new AbortController()
+  const remote = new MemoryStore()
+  let uploads = 0
+  let published = 0
+  const send = (title: string, options = {}) => publishItem(model, title, 'CC0-1.0', signer, {
+    async upload(bytes) {
+      uploads++
+      assert.equal(bytes, model)
+      return uploadFileToHashtree(bytes, { name: 'item.glb' }, { remote, cache: null })
+    },
+    async publish(event) {
+      published++
+      const [item] = latestItems([event])
+      assert.equal(item.author, signer.pubkey)
+      assert.equal(item.title, title)
+      assert.equal(item.license, 'CC0-1.0')
+      assert.equal(item.files[0].digest, toHex(await sha256(model)))
+      assert.equal(item.files[0].size, model.length)
+      assert.equal(item.slug, item.files[0].digest)
+      return { relayAccepted: true }
+    },
+    ...options,
+  }, controller.signal)
+  await assert.rejects(send(' '), /title/)
+  assert.equal(uploads, 0)
+  await assert.rejects(send('Pine', { upload: async () => ({ uploadedRemote: false }) }), /Upload failed/)
+  assert.equal(published, 0)
+  await send('Pine')
+  await assert.rejects(send('Pine', { publish: async () => ({ relayAccepted: false }) }), /No relay/)
+  controller.abort()
+  await assert.rejects(send('Pine'), /abort/i)
+  assert.equal(uploads, 2)
+  assert.equal(published, 1)
+})

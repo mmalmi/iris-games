@@ -1007,6 +1007,7 @@
       {#if createComponent}
         <svelte:component
           this={createComponent}
+          {account}
           {opening}
           error={message}
           onOpenFolder={() => picker.click()}

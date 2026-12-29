@@ -11,6 +11,8 @@
   import Icon from './Icon.svelte'
   import StableLabel from './StableLabel.svelte'
 
+  import type { Account } from './accounts'
+  export let account: Account | undefined = undefined
   export let opening = false
   export let error = ''
   export let onOpenFolder: () => void
@@ -152,7 +154,7 @@
 
 {#if itemsOpen}
   {#await import('./items/Items.svelte') then { default: Items }}
-    <Items finish={() => itemsOpen = false}/>
+    <Items {account} finish={() => itemsOpen = false}/>
   {:catch}
     <p role="alert">Couldn’t open the catalog. Refresh to try again.</p>
   {/await}

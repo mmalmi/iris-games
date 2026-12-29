@@ -7046,7 +7046,7 @@
 
 {#if pickResolve}
   {#await import('../items/Items.svelte') then { default: Items }}
-    <Items game={bundle.spec.title} finish={finishPick}/>
+    <Items {account} game={bundle.spec.title} finish={finishPick}/>
   {:catch}
     <dialog open><button onclick={() => finishPick()}>Item catalog unavailable · Return to game</button></dialog>
   {/await}

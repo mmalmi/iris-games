@@ -579,3 +579,63 @@ test('Shift+Tab overlay highlights Sign in when signed out and supports quick in
   await expect(signInBtn).toContainText('Quake Legend')
   expect(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)).toBe(false)
 })
+
+test('opening a local item stays private until the signed-in publisher confirms', async ({ context, page, baseURL }) => {
+  const sk = generateSecretKey()
+  const pk = getPublicKey(sk)
+  const listings: Event[] = []
+  let uploads = 0
+  await setupSignedInContext(context, baseURL!, async route => {
+    const req = route.request()
+    if (req.url() !== 'https://upload.iris.to/upload' || req.method() !== 'PUT') return false
+    uploads++
+    const sha256 = createHash('sha256').update(req.postDataBuffer()!).digest('hex')
+    await route.fulfill({
+      status: 201,
+      headers: { 'access-control-allow-origin': '*' },
+      json: { url: 'https://upload.iris.to/' + sha256, sha256, size: req.postDataBuffer()!.length },
+    })
+    return true
+  })
+  await page.exposeFunction('__signItem', (draft: Parameters<typeof finalizeEvent>[0]) => finalizeEvent(draft, sk))
+  await page.addInitScript(pubkey => {
+    if (location.hostname === 'games.iris.to') Object.assign(window, {
+      nostr: {
+        getPublicKey: async () => pubkey,
+        signEvent: (window as unknown as { __signItem: (draft: unknown) => Promise<unknown> }).__signItem,
+      },
+    })
+  }, pk)
+  await page.routeWebSocket('**/*', ws => {
+    if (ws.url().includes('/fips')) return ws.close()
+    ws.onMessage(raw => {
+      if (typeof raw !== 'string') return
+      const [type, arg] = JSON.parse(raw)
+      if (type === 'REQ') ws.send(JSON.stringify(['EOSE', arg]))
+      if (type === 'EVENT' && verifyEvent(arg)) {
+        if (arg.kind === 30402) listings.push(arg)
+        ws.send(JSON.stringify(['OK', arg.id, true, '']))
+      }
+    })
+  })
+  await page.goto(gamesOrigin + '/create')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('Sign in').click()
+  await button('Sign in with extension').click()
+  await expect(button('Your profile')).toBeVisible()
+  await button('Browse 3D items').click()
+  const dialog = page.getByRole('dialog', { name: 'Item catalog' })
+  await dialog.locator('input[type=file]').setInputFiles('src/items/grove.glb')
+  await dialog.getByText('Share in the public catalog').click()
+  await dialog.getByLabel('Public title').fill('Pine tree')
+  await dialog.getByLabel('License', { exact: true }).fill('CC0-1.0')
+  await expect(button('Publish publicly')).toBeDisabled()
+  await dialog.getByLabel(/I can share/).check()
+  expect(uploads).toBe(0)
+  expect(listings).toHaveLength(0)
+  await button('Publish publicly').click()
+  await expect(dialog.getByText(/^Published\./)).toBeVisible({ timeout: 15000 })
+  expect(uploads).toBeGreaterThan(0)
+  expect(listings[0].pubkey).toBe(pk)
+  expect(listings[0].tags).toContainEqual(['title', 'Pine tree'])
+})

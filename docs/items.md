@@ -17,7 +17,9 @@ For a zero-dependency Python 3 GLB writer, grab [mesh.py](https://games.iris.to/
 
 ## Publish an item listing or collection
 
-Put `item.json` beside your files (≤ 1 file per format; publish only content you may redistribute). `material`, `mass-kg`, `density-kg-m3`, `mood`, and HTTPS `source` credit are optional (`source` displays as plain text).
+For one GLB, sign in, choose **Open GLB**, and expand **Share in the public catalog**. Enter a public title and license, confirm you have permission, then choose **Publish publicly**. This uploads the original file with its embedded metadata and publishes a signed Nostr listing. Preview scale changes only affect game imports. Publishing the same file again from the same account updates its listing. Catalog discovery depends on the viewer’s social graph. Opening a file or adding it to a game never publishes a listing.
+
+For command-line publishing, put `item.json` beside your files (≤ 1 file per format; publish only content you may redistribute). `material`, `mass-kg`, `density-kg-m3`, `mood`, and HTTPS `source` credit are optional (`source` displays as plain text).
 
 ```json
 {

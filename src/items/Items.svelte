@@ -17,6 +17,9 @@
   import doorway from './timber-doorway.glb?url'
   import mirror from './silver-mirror.glb?url'
 
+  import type { Account } from '../accounts'
+  import PublishItem from './PublishItem.svelte'
+  export let account: Account | undefined = undefined
   export let game = ''
   export let finish: (model?: Uint8Array) => void
 
@@ -452,6 +455,11 @@
       {/if}
       {#if mesh}
         <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · Static colors</p>
+      {/if}
+      {#if selected === local && original && mesh && !pending}
+        {#key account?.pubkey}
+          <PublishItem {account} bytes={original}/>
+        {/key}
       {/if}
       {#if selected.author}
         {#if selected.mood || selected.topics.length}
