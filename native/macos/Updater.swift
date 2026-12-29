@@ -160,7 +160,7 @@ struct UpdateBannerView: View {
             .font(.system(size: 13, weight: .semibold))
             .foregroundStyle(.white)
             .lineLimit(1)
-            .help(view.detail ?? view.diagnostic ?? "")
+            .help(view.detail ?? view.status)
           if let detail = view.detail, !detail.isEmpty {
             Text(detail)
               .font(.caption)

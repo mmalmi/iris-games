@@ -126,27 +126,24 @@ pub(crate) fn apply_haps_update(
     let release_id = haps_release_event_id(check);
     let applied =
         apply_haps_managed_update_for_install(info, release_id).map_err(|err| anyhow!("{err}"))?;
-    let launch_target = applied
-        .app_path
-        .clone()
-        .or_else(|| {
-            applied
-                .command_path(Some("iris-games"))
-                .map(Path::to_path_buf)
-        })
-        .ok_or_else(|| {
-            let _ = rollback_haps(info);
-            anyhow!("Haps update succeeded but reported no launchable app path")
-        })?;
-    if !launch_target.exists() {
-        let _ = rollback_haps(info);
-        bail!("Haps update target missing at {}", launch_target.display());
-    }
-    if let Err(err) = relaunch_target(relaunch, &launch_target) {
-        if applied.updated && applied.release_id != info.current_release_id {
-            let _ = rollback_haps(info);
+    let launch = || -> Result<()> {
+        let target = applied
+            .app_path
+            .as_deref()
+            .or_else(|| applied.command_path(Some("iris-games")))
+            .context("Haps reported no launchable app path")?;
+        if !target.exists() {
+            bail!("Haps update target missing");
         }
-        return Err(err);
+        relaunch_target(relaunch, target)
+    };
+    if let Err(error) = launch() {
+        if applied.updated && applied.release_id != info.current_release_id {
+            // Let Haps recheck the complete rollback plan. A blanket legacy
+            // bypass could also activate unaudited dependencies.
+            rollback_haps(info).context("Failed to restore the previous version")?;
+        }
+        return Err(error);
     }
     Ok(applied)
 }

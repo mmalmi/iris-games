@@ -62,6 +62,7 @@ enum UpdateFailure {
     CheckFailed,
     NoAppForComputer,
     DownloadFailed,
+    AuditRequired,
     InstallFailed,
     NoPermission,
     DidNotFinish,
@@ -778,13 +779,24 @@ impl AppUpdater {
                         self.set_stage(attempt, Stage::Restarting { version });
                     }
                     Err(err) => {
-                        self.fail(
-                            attempt,
-                            Some(version),
-                            UpdateFailure::InstallFailed,
-                            None,
-                            format!("{err:#}"),
-                        );
+                        let diagnostic = format!("{err:#}");
+                        if is_haps_audit_requirement_error(&diagnostic) {
+                            self.fail(
+                                attempt,
+                                Some(version),
+                                UpdateFailure::AuditRequired,
+                                None,
+                                diagnostic,
+                            );
+                        } else {
+                            self.fail(
+                                attempt,
+                                Some(version),
+                                UpdateFailure::InstallFailed,
+                                summarize_install_error(&diagnostic),
+                                diagnostic,
+                            );
+                        }
                     }
                 }
                 return;
@@ -943,12 +955,13 @@ impl AppUpdater {
                 );
             }
             Err(InstallError::Failed(err)) => {
+                let diagnostic = format!("{err:#}");
                 self.fail(
                     attempt,
                     Some(version),
                     UpdateFailure::InstallFailed,
-                    None,
-                    format!("{err:#}"),
+                    summarize_install_error(&diagnostic),
+                    diagnostic,
                 );
             }
         }
@@ -1114,9 +1127,19 @@ fn build_view(state: &State, config: &UpdaterConfig) -> UpdateView {
                     "Couldn’t download the update".into(),
                     Some("Check your connection and try again.".into()),
                 ),
+                UpdateFailure::AuditRequired => (
+                    match version {
+                        Some(v) => format!("Update {v} needs a Haps audit"),
+                        None => "Update needs a Haps audit".into(),
+                    },
+                    Some("Review this version in the App Store.".into()),
+                ),
                 UpdateFailure::InstallFailed => (
                     "Couldn’t install the update".into(),
-                    Some("Iris Games was not changed. Try again.".into()),
+                    Some(match context {
+                        Some(reason) if !reason.is_empty() => reason.clone(),
+                        _ => "Check the App Store or try again.".into(),
+                    }),
                 ),
                 UpdateFailure::NoPermission => (
                     "Couldn’t replace Iris Games".into(),
@@ -1150,6 +1173,34 @@ fn build_view(state: &State, config: &UpdaterConfig) -> UpdateView {
     }
 
     view
+}
+
+fn is_haps_audit_requirement_error(message: &str) -> bool {
+    message.contains("release requires ") && message.contains(" audit(s) from your social graph")
+}
+
+// Diagnostics may contain untrusted warning text, command lines or local paths.
+// Only show known reasons in the desktop banner and tooltip.
+fn summarize_install_error(diagnostic: &str) -> Option<String> {
+    let lower = diagnostic.to_ascii_lowercase();
+    let reason = if lower.contains("trusted release warnings") {
+        "A trusted reviewer warned against this version. Check the App Store for details."
+    } else if lower.contains("publisher is muted") {
+        "You muted this publisher."
+    } else if lower.contains("release changed") {
+        "The release changed. Check for updates again."
+    } else if lower.contains("failed to restore the previous version") {
+        "Couldn’t restore the previous version. Check your installation in the App Store."
+    } else if lower.contains("no space left") || lower.contains("disk is full") {
+        "Free up disk space and try again."
+    } else if lower.contains("permission denied") || lower.contains("access is denied") {
+        "Check that you have permission to update this app."
+    } else if lower.contains("target missing") || lower.contains("no launchable app") {
+        "The app is missing from this update. Check the App Store."
+    } else {
+        return None;
+    };
+    Some(reason.into())
 }
 
 fn version_reached(current: &str, target: &str) -> bool {
@@ -1649,5 +1700,68 @@ mod tests {
         assert_eq!(dismissed.step, UpdateStep::Available);
 
         Ok(())
+    }
+
+    #[test]
+    fn haps_audit_and_install_failures_surface_actionable_details() {
+        let dir = tempfile::tempdir().unwrap();
+        let updater = AppUpdater::with_config(UpdaterConfig {
+            current_version: "0.1.13".into(),
+            root_dir: dir.path().to_path_buf(),
+            state_dir: dir.path().join("Updates"),
+            app_path: None,
+            update_ref_override: None,
+            auto_check_interval: Duration::from_secs(60),
+            manifest_timeout: Duration::from_millis(200),
+            download_timeout: Duration::from_secs(5),
+            notice_duration: Duration::from_secs(10),
+            relaunch: Relaunch::default(),
+            allow_auto_checks: false,
+        });
+        updater.fail(
+            0,
+            Some("v0.1.14".into()),
+            UpdateFailure::AuditRequired,
+            None,
+            "haps update failed: release requires 1 audit(s) from your social graph; found 0."
+                .into(),
+        );
+        let audit_view = updater.view();
+        assert_eq!(audit_view.step, UpdateStep::Failed);
+        assert_eq!(audit_view.status, "Update v0.1.14 needs a Haps audit");
+        assert_eq!(
+            audit_view.detail.as_deref(),
+            Some("Review this version in the App Store.")
+        );
+
+        assert!(is_haps_audit_requirement_error(
+            "release requires 2 audit(s) from your social graph; found 1"
+        ));
+        assert!(!is_haps_audit_requirement_error("publisher is muted"));
+        assert_eq!(summarize_install_error("unexpected /private/path"), None);
+        let summarized = summarize_install_error(
+            "install failed: haps update failed: trusted release warnings:\n  abc: broken build",
+        );
+        assert_eq!(
+            summarized.as_deref(),
+            Some(
+                "A trusted reviewer warned against this version. Check the App Store for details."
+            )
+        );
+        updater.fail(
+            0,
+            Some("v0.1.14".into()),
+            UpdateFailure::InstallFailed,
+            summarized,
+            "haps update failed: trusted release warnings: abc: broken build".into(),
+        );
+        let install_view = updater.view();
+        assert_eq!(install_view.status, "Couldn’t install the update");
+        assert_eq!(
+            install_view.detail.as_deref(),
+            Some(
+                "A trusted reviewer warned against this version. Check the App Store for details."
+            )
+        );
     }
 }
