@@ -81,6 +81,7 @@ pub struct Renderer {
     config: gpu::SurfaceConfiguration,
     present_modes: Vec<gpu::PresentMode>,
     configured: bool,
+    surface_timed_out: bool,
     depth: Option<gpu::TextureView>,
     gpu: Graphics,
     shader_lock: Arc<std::sync::Mutex<()>>,
@@ -129,6 +130,7 @@ impl Renderer {
             surface,
             present_modes: caps.present_modes,
             configured: false,
+            surface_timed_out: false,
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
             shader_lock: Default::default(),
@@ -141,6 +143,7 @@ impl Renderer {
     /// Discard guest-owned resources between game sessions. Slot zero is the
     /// host's immutable white texture; the glyph atlas only contains font data.
     pub fn clear_game(&mut self) {
+        self.surface_timed_out = false;
         self.depth = None;
         self.gpu.fallback_depth = None;
         self.gpu.studio = None;
@@ -159,7 +162,9 @@ impl Renderer {
     }
 
     pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
+        let _guard = self.shader_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.gpu.set_shaders(shaders);
+        drop(_guard);
         self.recover_device();
     }
 
@@ -178,11 +183,12 @@ impl Renderer {
         let hdr = gpu.hdr_rgb;
         let format = gpu.format;
         let lock = self.shader_lock.clone();
+        let cached_pipes = gpu.cached_pipes.clone();
         move |shaders, progress| {
             PreparedShaders(shaders.and_then(|s| {
                 // Error scopes and the pipeline cache belong to this device.
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                Studio::new(
+                Studio::new_with_cache(
                     &device,
                     &queue,
                     &lost,
@@ -192,6 +198,7 @@ impl Renderer {
                     format,
                     s.clone(),
                     progress,
+                    Some(&cached_pipes),
                 )
                 .map(Box::new)
             }))
@@ -335,6 +342,11 @@ impl Renderer {
             gpu::PresentMode::AutoNoVsync
         };
         self.configured = false;
+        self.surface_timed_out = false;
+    }
+
+    pub fn surface_timed_out(&self) -> bool {
+        self.surface_timed_out
     }
 
     pub fn is_vsync_blocking(&self) -> bool {
@@ -345,6 +357,7 @@ impl Renderer {
     }
 
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32, dpr: f32) -> Result<()> {
+        self.surface_timed_out = false;
         self.gpu.upload(frame)?;
         if frame.flags & 1 == 0 || width == 0 || height == 0 {
             if !frame.textures.is_empty() || !frame.meshes.is_empty() {
@@ -377,7 +390,10 @@ impl Renderer {
             Err(error) => {
                 self.gpu.queue.submit([]);
                 match error {
-                    gpu::SurfaceError::Timeout => return Ok(()),
+                    gpu::SurfaceError::Timeout => {
+                        self.surface_timed_out = true;
+                        return Ok(());
+                    }
                     gpu::SurfaceError::Lost | gpu::SurfaceError::Outdated => {
                         self.configured = false;
                         self.depth = None;
@@ -497,6 +513,7 @@ struct Graphics {
     format: gpu::TextureFormat,
     hdr_rgb: gpu::TextureFormat,
     studio: Option<Studio>,
+    cached_pipes: Arc<std::sync::Mutex<Option<studio::CachedPipelines>>>,
     studio_enabled: bool,
     fallback_depth: Option<(u32, u32, gpu::TextureView)>,
     scene_layout: gpu::BindGroupLayout,
@@ -646,6 +663,7 @@ impl Graphics {
             format,
             hdr_rgb,
             studio: None,
+            cached_pipes: Default::default(),
             studio_enabled: true,
             fallback_depth: None,
             world: None,
@@ -676,7 +694,7 @@ impl Graphics {
 
     fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
         self.studio = shaders.and_then(|s| {
-            Studio::new(
+            Studio::new_with_cache(
                 &self.device,
                 &self.queue,
                 &self.device_lost,
@@ -686,6 +704,7 @@ impl Graphics {
                 self.format,
                 s.clone(),
                 &ShaderProgress::default(),
+                Some(&self.cached_pipes),
             )
         });
         self.studio_enabled = true;

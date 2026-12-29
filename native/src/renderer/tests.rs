@@ -1254,3 +1254,86 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     assert!(l2[0] > 230 && (110..=145).contains(&l2[2]), "frame 2 camera jump (0): {l2:?}");
     Ok(())
 }
+
+#[test]
+fn studio_reuses_compiled_pipelines_for_matching_shaders_and_replaces_on_change() -> Result<()> {
+    let font = test_font()?;
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let format = gpu::TextureFormat::Rgba8Unorm;
+    let mut graphics = Graphics::new(&adapter, format, &font)?;
+    let make_shaders = |tint_r: f32| GameShaders {
+        world: format!(
+            r#"
+struct Globals {{ vp: mat4x4f, eye: vec4f }}
+struct Instance {{ model: mat4x4f, tint: vec4f, info: vec4u }}
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V {{ @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }}
+struct F {{ @builtin(position) clip: vec4f }}
+@vertex fn shadow(v: V) -> @builtin(position) vec4f {{ return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }}
+@vertex fn vertex(v: V) -> F {{ return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }}
+@fragment fn fragment(_f: F) -> @location(0) vec4f {{ return vec4f({tint_r}, 0.0, 0.0, 1.0); }}
+@fragment fn skyFragment(_f: F) -> @location(0) vec4f {{ return vec4f(0.0, 0.0, 0.0, 1.0); }}
+@fragment fn mistFragment(_f: F) -> @location(0) vec4f {{ return vec4f(0.0, 0.0, 0.0, 1.0); }}
+"#
+        ),
+        lens: r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var glow: texture_2d<f32>;
+@group(0) @binding(2) var linear: sampler;
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    return vec4f(p[i], 0.0, 1.0);
+}
+@fragment fn fragment(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    return textureSample(src, linear, pos.xy);
+}
+"#
+        .into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+    };
+
+    let shaders_a = make_shaders(1.0);
+    graphics.set_shaders(Some(&shaders_a));
+    let ptr1 = graphics.studio.as_ref().expect("studio a1").pipes_ptr();
+
+    // Clearing the active session drops Studio buffers/targets but keeps compiled pipelines warm.
+    graphics.studio = None;
+    graphics.set_shaders(Some(&shaders_a));
+    let ptr2 = graphics.studio.as_ref().expect("studio a2").pipes_ptr();
+    assert_eq!(ptr1, ptr2, "relaunching same game should reuse StudioPipelines");
+
+    // Different game shaders compile a fresh pipeline set and replace the single cached entry.
+    let shaders_b = make_shaders(0.5);
+    graphics.studio = None;
+    graphics.set_shaders(Some(&shaders_b));
+    let ptr3 = graphics.studio.as_ref().expect("studio b").pipes_ptr();
+    assert_ne!(ptr2, ptr3, "different shaders must compile fresh StudioPipelines");
+    Ok(())
+}

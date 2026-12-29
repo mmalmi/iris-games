@@ -1385,6 +1385,7 @@ fn main() -> Result<()> {
     let mut pad = first_pad();
     let mut focused = !minimized;
     let mut visible = !minimized;
+    let mut surface_occluded = false;
     let mut last_size = (1024, 680);
     let mut last_dpr = 1.0_f32;
     let mut game: Option<Game> = None;
@@ -1449,7 +1450,9 @@ fn main() -> Result<()> {
         let poll_social = lib.settings.friends.enabled() || panel.pending();
         // Block while idle. Catalog work happens off the window thread.
         let fullscreen_game = game.is_some() && !docked;
-        let first = if !fullscreen_game && launch.is_none() && (!redraw || (!visible && !smoke)) {
+        let render_visible = visible && !surface_occluded;
+        let first =
+            if !fullscreen_game && launch.is_none() && (!redraw || (!render_visible && !smoke)) {
             if let Some(active) = game.as_ref().filter(|g| g.player.status().is_some()) {
                 let wait = background_wait_ms(active.last.elapsed());
                 if wait > 0 {
@@ -1576,6 +1579,7 @@ fn main() -> Result<()> {
                 } => {
                     focused = true;
                     visible = true;
+                    surface_occluded = false;
                     if focused && chat.opened() {
                         chat.focus(&mut lib);
                     }
@@ -1586,6 +1590,7 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     visible = false;
+                    surface_occluded = false;
                     voice.set_ptt_held(false);
                     lib.settings.friends.focus(None);
                     mouse.set_relative_mouse_mode(&window, false);
@@ -1602,9 +1607,22 @@ fn main() -> Result<()> {
                     ..
                 } => {
                     visible = true;
+                    surface_occluded = false;
                     if focused && chat.opened() {
                         chat.focus(&mut lib);
                     }
+                    redraw = true;
+                }
+                Event::Window {
+                    win_event:
+                        WindowEvent::MouseEnter
+                        | WindowEvent::Resized(..)
+                        | WindowEvent::PixelSizeChanged(..)
+                        | WindowEvent::EnterFullscreen
+                        | WindowEvent::LeaveFullscreen,
+                    ..
+                } => {
+                    surface_occluded = false;
                     redraw = true;
                 }
                 Event::GamepadAdded { .. } | Event::GamepadRemoved { .. } => pad = first_pad(),
@@ -2348,6 +2366,7 @@ fn main() -> Result<()> {
             last_size = size;
             last_dpr = w as f32 / size.0 as f32;
         }
+        let render_visible = visible && !surface_occluded;
         let mut quit_game = false;
 
         if let Some(active) = game.as_mut()
@@ -2401,7 +2420,7 @@ fn main() -> Result<()> {
             if !smoke && (!focused || !visible) && background_wait_ms(active.last.elapsed()) > 0 {
                 continue;
             }
-            let (render_w, render_h) = render_extent(visible, (w, h), smoke);
+            let (render_w, render_h) = render_extent(render_visible, (w, h), smoke);
             let step_size = if size.0 > 0 && size.1 > 0 {
                 size
             } else {
@@ -2505,9 +2524,10 @@ fn main() -> Result<()> {
                     active.step_frame.recycle_uploads();
                 }
                 let has_retained_scene = active.has_rendered_frame();
+                let starting_runtime = active.player.is_starting();
                 let waiting_connect = !rendered_tick
                     && !has_retained_scene
-                    && status.as_ref().is_some_and(|s| !s.connected);
+                    && (starting_runtime || status.as_ref().is_some_and(|s| !s.connected));
                 waiting = waiting_connect;
                 let plan = plan_game_present(
                     render_w > 0 && render_h > 0,
@@ -2530,9 +2550,13 @@ fn main() -> Result<()> {
                 let base = active.frame.hud.len();
                 let flags = active.frame.flags;
                 if waiting_connect {
+                    let message = if starting_runtime {
+                        "Starting game…"
+                    } else {
+                        "Connecting to players…"
+                    };
                     active.frame.hud.extend(
-                        menu::waiting(step_size, &font, &active.title, "Connecting to players…")
-                            .hud,
+                        menu::waiting(step_size, &font, &active.title, message).hud,
                     );
                 }
                 if rendered_tick {
@@ -2593,6 +2617,13 @@ fn main() -> Result<()> {
                 let result =
                     presenter.present(&mut events, &mut active.frame, render_w, render_h, step_dpr);
                 render_elapsed = render_start.elapsed();
+                if result.is_ok() {
+                    surface_occluded = update_surface_occluded(
+                        focused,
+                        presenter.renderer().surface_timed_out(),
+                        surface_occluded,
+                    );
+                }
                 active.frame.hud.truncate(base);
                 active.frame.flags = flags;
                 // The GPU already owns these uploads. Recycle buffers so dynamic
@@ -2685,6 +2716,13 @@ fn main() -> Result<()> {
                             );
                             continue;
                         }
+                        if active.player.is_starting() {
+                            if smoke_started.elapsed() > Duration::from_secs(30) {
+                                bail!("Multiplayer startup timed out");
+                            }
+                            std::thread::sleep(Duration::from_millis(16));
+                            continue;
+                        }
                     }
                     // Exclude the first five complete frames for pipeline setup.
                     // Count time spent on a suspended frame until it finishes.
@@ -2723,9 +2761,12 @@ fn main() -> Result<()> {
                 if (focused && visible) || smoke {
                     if waiting {
                         next_frame = None;
-                        std::thread::sleep(
-                            Duration::from_micros(80_000).saturating_sub(start.elapsed()),
-                        );
+                        let interval = if active.player.is_starting() {
+                            Duration::from_millis(16)
+                        } else {
+                            Duration::from_millis(80)
+                        };
+                        std::thread::sleep(interval.saturating_sub(start.elapsed()));
                     } else if smoke || !presenter.renderer().is_vsync_blocking() {
                         // In normal gameplay with blocking Fifo vsync, let hardware vblank
                         // pace frames cleanly without double-sleeping or capping >60 Hz displays.
@@ -2809,9 +2850,9 @@ fn main() -> Result<()> {
                 }
             }
             if redraw {
-                let (render_w, render_h) = render_extent(visible, (w, h), smoke);
+                let (render_w, render_h) = render_extent(render_visible, (w, h), smoke);
                 if size.0 == 0 || size.1 == 0 || render_w == 0 || render_h == 0 {
-                    if visible {
+                    if render_visible {
                         std::thread::sleep(Duration::from_millis(100));
                     }
                     continue;
@@ -2863,6 +2904,11 @@ fn main() -> Result<()> {
                     )
                 };
                 presenter.present(&mut events, &mut frame, render_w, render_h, last_dpr)?;
+                surface_occluded = update_surface_occluded(
+                    focused,
+                    presenter.renderer().surface_timed_out(),
+                    surface_occluded,
+                );
                 redraw = false;
                 if smoke && !lib.busy() {
                     launch = lib.play(0, "")?;
@@ -2913,6 +2959,21 @@ fn render_extent(visible: bool, pixels: (u32, u32), smoke: bool) -> (u32, u32) {
         pixels
     } else {
         (0, 0)
+    }
+}
+
+/// On Wayland compositors (e.g. Hyprland), switching workspaces drops focus
+/// without sending `Hidden`/`Occluded` while stopping `wl_surface.frame`
+/// callbacks, causing `get_current_texture()` to block for 1+ s per frame.
+/// Latch occlusion after an unfocused swapchain timeout until focus/visibility
+/// returns, while never latching during a transient focused timeout.
+fn update_surface_occluded(focused: bool, timed_out: bool, current: bool) -> bool {
+    if focused {
+        false
+    } else if timed_out {
+        true
+    } else {
+        current
     }
 }
 
@@ -3014,6 +3075,15 @@ mod tests {
         assert_eq!(render_extent(true, (0, 0), false), (0, 0));
         assert_eq!(render_extent(true, (1024, 680), false), (1024, 680));
         assert_eq!(render_extent(false, (1024, 680), true), (1024, 680));
+
+        // Unfocused swapchain timeout latches occlusion so off-workspace online
+        // games stop stalling 1 s per frame in `get_current_texture()`; focused
+        // timeouts never latch and focus regain clears it.
+        assert!(!update_surface_occluded(false, false, false));
+        assert!(update_surface_occluded(false, true, false));
+        assert!(update_surface_occluded(false, false, true));
+        assert!(!update_surface_occluded(true, true, false));
+        assert!(!update_surface_occluded(true, false, true));
     }
 
     #[test]
