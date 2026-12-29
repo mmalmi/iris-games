@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use wgpu::{self as gpu, util::DeviceExt};
@@ -49,6 +49,30 @@ const TRANSLUCENT: u32 = 1;
 /// Compiled on a startup worker, then transferred to the owning renderer.
 #[derive(Default)]
 pub struct PreparedShaders(Option<Box<Studio>>);
+
+/// One counter pair per launch. Workers finish in arbitrary order.
+#[derive(Default)]
+pub struct ShaderProgress {
+    total: AtomicUsize,
+    completed: AtomicUsize,
+}
+
+impl ShaderProgress {
+    fn begin(&self, total: usize) {
+        self.completed.store(0, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    fn finish_pipeline(&self) {
+        self.completed.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn fraction(&self) -> f32 {
+        let done = self.completed.load(Ordering::Acquire);
+        let total = self.total.load(Ordering::Relaxed);
+        done as f32 / total.max(1) as f32
+    }
+}
 
 pub struct Renderer {
     surface: gpu::Surface<'static>,
@@ -143,7 +167,8 @@ impl Renderer {
     /// A cancelled launch can still be compiling when the next one starts.
     pub fn shader_compiler(
         &self,
-    ) -> impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static + use<> {
+    ) -> impl FnOnce(Option<&GameShaders>, &ShaderProgress) -> PreparedShaders + Send + 'static + use<>
+    {
         let gpu = &self.gpu;
         let device = gpu.device.clone();
         let queue = gpu.queue.clone();
@@ -153,7 +178,7 @@ impl Renderer {
         let hdr = gpu.hdr_rgb;
         let format = gpu.format;
         let lock = self.shader_lock.clone();
-        move |shaders| {
+        move |shaders, progress| {
             PreparedShaders(shaders.and_then(|s| {
                 // Error scopes and the pipeline cache belong to this device.
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -166,6 +191,7 @@ impl Renderer {
                     hdr,
                     format,
                     s.clone(),
+                    progress,
                 )
                 .map(Box::new)
             }))
@@ -659,6 +685,7 @@ impl Graphics {
                 self.hdr_rgb,
                 self.format,
                 s.clone(),
+                &ShaderProgress::default(),
             )
         });
         self.studio_enabled = true;

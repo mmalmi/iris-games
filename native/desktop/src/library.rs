@@ -153,7 +153,8 @@ pub struct Library {
     pub updater: iris_games::updater::AppUpdater,
     pub update_view: iris_games::updater::UpdateView,
     pub options: bool,
-    pub privacy: bool,
+    pub settings_tab: crate::menu::SettingsTab,
+    pub profile_page: usize,
     pub lobby: Option<iris_games::lobby::Lobby>,
     pub draft: String,
     root: PathBuf,
@@ -439,7 +440,8 @@ impl Library {
             updater,
             update_view,
             options: false,
-            privacy: false,
+            settings_tab: crate::menu::SettingsTab::Profiles,
+            profile_page: 0,
             lobby: None,
             draft: String::new(),
             root,
@@ -483,13 +485,6 @@ impl Library {
             .as_ref()
             .and_then(|p| p.target_view.as_ref())
             .unwrap_or(&self.view)
-    }
-
-    pub fn is_loading_new_destination(&self) -> bool {
-        self.pending
-            .as_ref()
-            .and_then(|p| p.target_view.as_ref())
-            .is_some_and(|target| target != &self.view)
     }
 
     pub fn is_store_section(&self) -> bool {
@@ -784,7 +779,6 @@ impl Library {
 
     pub fn open_store(&mut self, refresh: bool, scroll_to_top: bool) -> Result<()> {
         self.options = false;
-        self.privacy = false;
         self.lobby = None;
         self.invitation = None;
         self.issue = None;
@@ -880,7 +874,6 @@ impl Library {
 
     pub fn open_activity(&mut self, section: &str, refresh: bool) -> Result<()> {
         self.options = false;
-        self.privacy = false;
         self.lobby = None;
         self.invitation = None;
         self.issue = None;
@@ -1327,7 +1320,6 @@ impl Library {
     pub fn home(&mut self) -> Result<()> {
         self.cancel_load();
         self.options = false;
-        self.privacy = false;
         self.lobby = None;
         self.invitation = None;
         self.issue = None;
@@ -1437,9 +1429,9 @@ impl Library {
                     "Opening game…"
                 }
                 .into(),
-                stage: progress.stage,
-                detail: progress.detail,
-                fraction: None,
+                stage: progress.stage.clone(),
+                detail: progress.summary(),
+                fraction: progress.fraction(),
                 elapsed_secs: files.started.elapsed().as_secs_f32(),
             });
         }

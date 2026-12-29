@@ -18,11 +18,11 @@ use input::Input;
 use iris_games::{
     app::Player,
     frame::Frame,
-    renderer::{HOST_UI_TEXTURE_BASE, PreparedShaders, Renderer},
+    renderer::{HOST_UI_TEXTURE_BASE, PreparedShaders, Renderer, ShaderProgress},
     runtime::lighting::GameShaders,
 };
 use library::{Launch, Library};
-use menu::{Hit, Layout};
+use menu::{Hit, Layout, SettingsTab};
 use overlay::{Action, Page};
 use sdl3::{
     event::{Event, WindowEvent},
@@ -157,6 +157,7 @@ struct PendingStart {
     mode: String,
     started: Instant,
     graphics: Arc<AtomicBool>,
+    pipelines: Arc<ShaderProgress>,
     cancel: Option<iris_games::runtime::CancelToken>,
     rx: Receiver<Result<(StartedPlayer, PreparedShaders)>>,
 }
@@ -174,9 +175,11 @@ impl PendingStart {
         launch: Launch,
         saved: PathBuf,
         join: iris_games::net::JoinOptions,
-        compile: impl FnOnce(Option<&GameShaders>) -> PreparedShaders + Send + 'static,
+        compile: impl FnOnce(Option<&GameShaders>, &ShaderProgress) -> PreparedShaders + Send + 'static,
     ) -> Result<Self> {
         let graphics = Arc::new(AtomicBool::new(false));
+        let pipelines = Arc::new(ShaderProgress::default());
+        let worker_pipelines = pipelines.clone();
         let progress = Arc::downgrade(&graphics);
         let cancel = iris_games::runtime::CancelToken::new();
         let worker_cancel = cancel.clone();
@@ -210,7 +213,7 @@ impl PendingStart {
                         .upgrade()
                         .context("Cancelled")?
                         .store(true, Ordering::Relaxed);
-                    let shaders = compile(player.shaders());
+                    let shaders = compile(player.shaders(), &worker_pipelines);
                     Ok((
                         StartedPlayer {
                             player,
@@ -235,22 +238,24 @@ impl PendingStart {
             mode,
             started: Instant::now(),
             graphics,
+            pipelines,
             cancel: Some(cancel),
             rx,
         })
     }
 
     fn loading_view(&self) -> library::LoadingView {
+        let graphics = self.graphics.load(Ordering::Relaxed);
         library::LoadingView {
             title: format!("Starting {}…", self.title),
-            stage: if self.graphics.load(Ordering::Relaxed) {
+            stage: if graphics {
                 "Preparing graphics…"
             } else {
                 "Loading game files…"
             }
             .into(),
-            detail: "Esc or Cancel to stop".into(),
-            fraction: None,
+            detail: String::new(),
+            fraction: graphics.then(|| self.pipelines.fraction()),
             elapsed_secs: self.started.elapsed().as_secs_f32(),
         }
     }
@@ -459,6 +464,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
     match hit {
         Hit::CancelLoad => {
             lib.cancel_load();
+            lib.notice.clear();
             return Ok(None);
         }
         Hit::BrandHome => {
@@ -503,10 +509,15 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             lib.go_forward();
             return Ok(None);
         }
-        Hit::Settings => {
+        Hit::Settings | Hit::Account => {
             lib.cancel_load();
-            lib.privacy = false;
             lib.options = !lib.options;
+            lib.settings_tab = if hit == Hit::Account {
+                SettingsTab::Profiles
+            } else {
+                SettingsTab::Games
+            };
+            lib.profile_page = 0;
             lib.notice.clear();
             return Ok(None);
         }
@@ -595,12 +606,26 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         | Hit::MiniClose => {
             unreachable!("window hit handled before menu_event")
         }
-        Hit::Privacy => {
-            lib.privacy = !lib.privacy;
-            lib.notice.clear();
+        Hit::Tab(tab) => {
+            lib.settings_tab = tab;
         }
+        Hit::ProfilePage(page) => lib.profile_page = page,
+        Hit::SelectProfile(index) => {
+            if let Some(profile) = lib.settings.prefs.profiles.get(index) {
+                lib.settings.apply(&format!("select:{}", profile.npub))?;
+            }
+        }
+        Hit::Players => lib.settings.apply("show_players")?,
+        Hit::Fps => lib.settings.apply("fps")?,
+        Hit::SetSensitivity(step) => lib
+            .settings
+            .apply(&format!("sensitivity:{:.2}", f32::from(step) / 20.))?,
+        Hit::ResetSensitivity => lib.settings.apply("sensitivity:1.00")?,
         Hit::PrivacyOption(command) => lib.settings.apply(command)?,
-        Hit::Create => lib.settings.apply("create")?,
+        Hit::Create => {
+            lib.settings.apply("create")?;
+            lib.profile_page = 0;
+        }
         Hit::Switch => {
             let prefs = &lib.settings.prefs;
             let at = prefs
@@ -638,11 +663,11 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         Hit::MicMode => lib.settings.apply("mic_mode")?,
         Hit::CycleMic | Hit::TestMic => unreachable!("mic handled by window"),
         Hit::SensitivityDown => {
-            let next = (lib.settings.prefs.mouse_sensitivity - 0.1).max(0.1);
+            let next = (lib.settings.prefs.mouse_sensitivity - 0.05).max(0.1);
             lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
         }
         Hit::SensitivityUp => {
-            let next = (lib.settings.prefs.mouse_sensitivity + 0.1).min(3.0);
+            let next = (lib.settings.prefs.mouse_sensitivity + 0.05).min(3.0);
             lib.settings.apply(&format!("sensitivity:{next:.2}"))?;
         }
         Hit::LaunchOnStartup => lib.settings.apply("launch_on_startup")?,
@@ -716,6 +741,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
 fn menu_event(
     lib: &mut Library,
     layout: &Layout,
+    pending_start: &mut Option<PendingStart>,
     e: &Event,
     video: &sdl3::VideoSubsystem,
 ) -> Result<Option<Launch>> {
@@ -816,42 +842,6 @@ fn menu_event(
             Ok(None)
         };
     }
-    if lib.privacy {
-        let options = privacy::rows(lib);
-        let hit = match e {
-            Event::KeyDown {
-                scancode: Some(Key::Escape | Key::F4),
-                repeat: false,
-                ..
-            }
-            | Event::GamepadButtonDown {
-                button: Button::East,
-                ..
-            } => Some(Hit::Privacy),
-            Event::KeyDown {
-                scancode: Some(k),
-                repeat: false,
-                ..
-            } => [Key::_1, Key::_2, Key::_3, Key::_4]
-                .iter()
-                .position(|v| v == k)
-                .and_then(|i| options.get(i))
-                .map(|(_, _, cmd)| Hit::PrivacyOption(cmd)),
-            Event::MouseButtonDown {
-                mouse_btn: MouseButton::Left,
-                x,
-                y,
-                ..
-            } => layout.hit(*x, *y, lib),
-            _ => None,
-        };
-        return if let Some(hit) = hit {
-            lib.notice.clear();
-            action(lib, hit)
-        } else {
-            Ok(None)
-        };
-    }
     if lib.options {
         let hit = match e {
             Event::KeyDown {
@@ -861,8 +851,31 @@ fn menu_event(
                 ..
             } => match key {
                 Key::Escape | Key::F4 => Some(Hit::Settings),
-                Key::Return | Key::KpEnter => Some(Hit::Switch),
-                Key::D => Some(Hit::Privacy),
+                Key::Return | Key::KpEnter if lib.settings_tab == SettingsTab::Profiles => {
+                    Some(Hit::Switch)
+                }
+                Key::D => Some(Hit::Tab(SettingsTab::Privacy)),
+                Key::_1 | Key::_2 | Key::_3 | Key::_4
+                    if lib.settings_tab == SettingsTab::Privacy =>
+                {
+                    [Key::_1, Key::_2, Key::_3, Key::_4]
+                        .iter()
+                        .position(|v| v == key)
+                        .map(|i| Hit::PrivacyOption(privacy::ROWS[i].1))
+                }
+                Key::Tab => {
+                    let tabs = SettingsTab::ALL;
+                    let current = tabs
+                        .iter()
+                        .position(|tab| *tab == lib.settings_tab)
+                        .unwrap();
+                    let delta = if keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) {
+                        tabs.len() - 1
+                    } else {
+                        1
+                    };
+                    Some(Hit::Tab(tabs[(current + delta) % tabs.len()]))
+                }
                 Key::S => Some(Hit::Sound),
                 Key::P => Some(Hit::Peers),
                 Key::Minus | Key::Left => Some(Hit::SensitivityDown),
@@ -898,6 +911,7 @@ fn menu_event(
             );
             secret.insert_str(0, "import:");
             lib.settings.apply(secret.as_str())?;
+            lib.profile_page = 0;
             return Ok(None);
         }
         return action(lib, hit);
@@ -1088,7 +1102,7 @@ fn menu_event(
         | Event::GamepadButtonDown {
             button: Button::East,
             ..
-        } => Some(if lib.busy() {
+        } => Some(if layout.loading() {
             Hit::CancelLoad
         } else if !lib.query.is_empty() {
             Hit::ClearSearch
@@ -1133,6 +1147,27 @@ fn menu_event(
         _ => None,
     };
     if let Some(hit) = hit {
+        if layout.loading() {
+            match hit {
+                Hit::Host(_) => return Ok(None),
+                Hit::Submit if lib.query.is_empty() => return Ok(None),
+                Hit::BrandHome
+                | Hit::Explore
+                | Hit::Home
+                | Hit::OpenSessions
+                | Hit::Live
+                | Hit::Activity
+                | Hit::Back
+                | Hit::Forward
+                | Hit::Settings
+                | Hit::Account
+                | Hit::Chat
+                | Hit::CancelLoad
+                | Hit::Submit
+                | Hit::Refresh => *pending_start = None,
+                _ => {}
+            }
+        }
         action(lib, hit)
     } else {
         Ok(None)
@@ -1403,7 +1438,8 @@ fn main() -> Result<()> {
             redraw |= game.ui.expire_toast();
         }
         if voice.is_testing() {
-            if !lib.options || (game.is_some() && !docked) {
+            if !lib.options || lib.settings_tab != SettingsTab::Voice || (game.is_some() && !docked)
+            {
                 voice.stop_test();
             } else {
                 redraw = true;
@@ -1944,17 +1980,6 @@ fn main() -> Result<()> {
                     let has_mini = docked && game.is_some();
                     let layout = Layout::with_state(window.size(), &lib, has_loading, has_mini);
                     if let Event::KeyDown {
-                        scancode: Some(Key::Escape),
-                        repeat: false,
-                        ..
-                    } = e
-                        && pending_start.is_some()
-                    {
-                        pending_start = None;
-                        lib.notice = "Cancelled.".into();
-                        continue;
-                    }
-                    if let Event::KeyDown {
                         scancode: Some(Key::Return | Key::KpEnter),
                         repeat: false,
                         ..
@@ -1962,7 +1987,6 @@ fn main() -> Result<()> {
                         && lib.invite_prompt.is_none()
                         && lib.lobby.is_none()
                         && !lib.options
-                        && !lib.privacy
                         && let Some(watch_url) = library::is_watch_url(&lib.query)
                     {
                         lib.query.clear();
@@ -1979,14 +2003,6 @@ fn main() -> Result<()> {
                     } = e
                     {
                         match layout.hit_at(x, y) {
-                            Some(Hit::CancelLoad) => {
-                                let cancelled_start = pending_start.take().is_some();
-                                let cancelled_load = lib.cancel_load();
-                                if cancelled_start || cancelled_load {
-                                    lib.notice = "Cancelled.".into();
-                                }
-                                continue;
-                            }
                             Some(Hit::Messages) => {
                                 chat.open();
                                 continue;
@@ -2078,24 +2094,10 @@ fn main() -> Result<()> {
                                 voice.toggle_test(&sdl, smoke, &lib.settings.prefs.mic_device_id);
                                 continue;
                             }
-                            Some(
-                                Hit::BrandHome
-                                | Hit::Explore
-                                | Hit::Home
-                                | Hit::OpenSessions
-                                | Hit::Live
-                                | Hit::Activity
-                                | Hit::Back
-                                | Hit::Forward
-                                | Hit::Settings
-                                | Hit::Chat,
-                            ) => {
-                                pending_start = None;
-                            }
                             _ => {}
                         }
                     }
-                    match menu_event(&mut lib, &layout, &e, &video) {
+                    match menu_event(&mut lib, &layout, &mut pending_start, &e, &video) {
                         Ok(next) => launch = next,
                         Err(err) => lib.notice = err.to_string(),
                     }
@@ -2526,7 +2528,12 @@ fn main() -> Result<()> {
                     active
                         .frame
                         .hud
-                        .extend(chat.frame(&lib, step_size, &font).hud);
+                        .push(iris_games::frame::Hud::Clip { xywh: [0.; 4] });
+                    active.ui.refresh_players(&active.player, true);
+                    active
+                        .frame
+                        .hud
+                        .extend(chat.frame(&lib, step_size, &font, &active.ui.players).hud);
                 } else if active.ui.open()
                     || slow_banner
                     || active.ui.timeout().is_some()
@@ -2541,7 +2548,7 @@ fn main() -> Result<()> {
                             || (lib.settings.prefs.show_players
                                 && status
                                     .as_ref()
-                                    .is_some_and(|s| s.connected && s.peer_count > 0))))
+                                    .is_some_and(|s| s.connected && overlay::count(s) > 1))))
                 {
                     overlay::draw(
                         active,
@@ -2796,7 +2803,7 @@ fn main() -> Result<()> {
                     continue;
                 }
                 let mut frame = if chat.opened() {
-                    chat.frame(&lib, size, &font)
+                    chat.frame(&lib, size, &font, &[])
                 } else {
                     cover_cache.sync(&lib, presenter.renderer());
                     let mini_sub;
@@ -2960,7 +2967,7 @@ mod tests {
             launch,
             temp.path().join("saves"),
             Default::default(),
-            move |_| {
+            move |_, _| {
                 entered.send(std::thread::current().id()).unwrap();
                 wait.recv_timeout(timeout).unwrap();
                 PreparedShaders::default()
@@ -2969,6 +2976,7 @@ mod tests {
         assert_ne!(started.recv_timeout(timeout)?, window_thread);
         assert!(matches!(pending.rx.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(pending.loading_view().stage, "Preparing graphics…");
+        assert_eq!(pending.loading_view().fraction, Some(0.));
         release.send(())?;
         let _ = pending.rx.recv_timeout(timeout)??;
         Ok(())
@@ -3373,6 +3381,7 @@ mod tests {
         assert!(lib.settings.prefs.start_minimized);
 
         action(&mut lib, Hit::Settings)?;
+        action(&mut lib, Hit::Tab(SettingsTab::System))?;
         let settings_layout = Layout::new((1024, 680), &lib);
         for expected in [
             Hit::LaunchOnStartup,
@@ -3454,8 +3463,10 @@ mod tests {
         lib.view = library::ViewKind::Store;
         lib.featured = vec![0];
         let featured_layout = Layout::with_state((1024, 680), &lib, true, false);
+        assert!(featured_layout.hit_rect(Hit::CancelLoad).is_some());
+        assert!(featured_layout.hit_rect(Hit::Play(0)).is_none());
+        let featured_layout = Layout::new((1024, 680), &lib);
         for expected in [
-            Hit::CancelLoad,
             Hit::FeaturedPlay,
             Hit::FeaturedDetails,
             Hit::OpenListing(0),

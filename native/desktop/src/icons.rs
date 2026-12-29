@@ -99,6 +99,16 @@ impl Line<'_> {
         self.corners(rect, color, r, Corner::Outline)
     }
 
+    pub fn placeholder(&mut self, x: f32, y: f32, side: f32) {
+        self.card([x, y, side, side], 0xff60504a, side.ceil() as usize);
+        self.center_icon(
+            [x, y, side, side],
+            (side * 0.8).round(),
+            Icon::User,
+            0xffeee5e2,
+        );
+    }
+
     pub fn center_icon(&mut self, [x, y, w, h]: [f32; 4], size: f32, icon: Icon, color: u32) {
         self.icon(
             x + (w - size) * 0.5,

@@ -485,6 +485,20 @@ impl Overlay {
         None
     }
 
+    pub fn refresh_players(&mut self, player: &iris_games::app::Player, full: bool) {
+        if self
+            .players_updated
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+        {
+            self.players = if full {
+                player.players()
+            } else {
+                player.hud_players(3)
+            };
+            self.players_updated = Some(Instant::now());
+        }
+    }
+
     pub fn scroll(&mut self, by: i8) {
         self.offset = self.offset.saturating_add_signed(by as isize);
     }
@@ -496,6 +510,24 @@ struct Painter<'a, 'b> {
 }
 
 impl Line<'_> {
+    pub(crate) fn portrait(&mut self, index: usize, player: &PlayerRow, x: f32, y: f32, side: f32) {
+        if player.avatar.is_some() && index < 64 {
+            self.sprite(
+                PLAYER_FACE_BASE + index as u32,
+                [x, y, side, side],
+                [0., 0., 1., 1.],
+                WHITE,
+            );
+        } else {
+            self.placeholder(x, y, side);
+        }
+        if player.checked {
+            let badge = [x + side - 9., y + side - 9., 11., 11.];
+            self.card(badge, 0xffed7629, 6);
+            self.center_icon(badge, 9., Icon::Check, WHITE);
+        }
+    }
+
     pub(crate) fn pill(&mut self, rect: [f32; 4], color: u32) {
         let r = ((rect[3] * 0.5).floor() as usize).max(1);
         self.card(rect, color, r);
@@ -566,12 +598,18 @@ impl Painter<'_, '_> {
         } else {
             14.
         };
-        let size = if w < 170. { 14. } else { 16. };
-        let top = y + (h - size) / 2. - 1.;
+        let size = if w < 170. {
+            14.
+        } else if icon.is_some() && w < 230. {
+            15.
+        } else {
+            16.
+        };
+        let top = self.p.text_top(y + h * 0.5, size);
         let hint_w = if hint.is_empty() {
             0.
         } else {
-            hint.chars().count() as f32 * 8. + 12.
+            self.p.measure(13., hint) + 14.
         };
         let fg = if primary {
             INK
@@ -580,6 +618,10 @@ impl Painter<'_, '_> {
         } else {
             WHITE
         };
+        if icon.is_none() && hint.is_empty() {
+            self.p.text_centered(rect, size, fg, text, true);
+            return;
+        }
         if let Some(symbol) = icon {
             self.p.center_icon([x + 12., y, 20., h], 20., symbol, fg);
         }
@@ -591,11 +633,11 @@ impl Painter<'_, '_> {
             return;
         }
         self.p
-            .strong(x + xpad, top, size, fg, text, w - xpad - hint_w);
+            .strong(x + xpad, top, size, fg, text, w - xpad - hint_w - 6.);
         if !hint.is_empty() {
             self.p.text(
                 x + w - hint_w,
-                top + 2.,
+                self.p.text_top(y + h * 0.5, 13.),
                 13.,
                 if primary { INK } else { MUTED },
                 hint,
@@ -744,7 +786,7 @@ impl Painter<'_, '_> {
             Action::MicMode,
             [x + (bw + gap) * 2., top, w - (bw + gap) * 2., 30.],
             if prefs.mic_mode == "open" {
-                "Voice auto"
+                "Always on"
             } else {
                 "Push to talk"
             },
@@ -893,7 +935,7 @@ impl Painter<'_, '_> {
             input_y + 40.,
             12.,
             MUTED,
-            "Private to current players in this game. Clears when the session ends.",
+            "Only current players can read this chat. It clears on exit.",
             w - 4.,
         );
     }
@@ -908,7 +950,18 @@ impl Painter<'_, '_> {
         use Action::*;
         let left = x;
         let right = x + w;
-        self.p.strong(x, y, 22., WHITE, "Multiplayer", w);
+        self.p.strong(
+            x,
+            y,
+            if status.is_some() && w < 420. {
+                20.
+            } else {
+                22.
+            },
+            WHITE,
+            "Multiplayer",
+            if status.is_some() { w - 258. } else { w },
+        );
         let mut top = y + 42.;
         let row = |y| [left, y, w, 38.];
         if let Some(status) = status {
@@ -916,9 +969,9 @@ impl Painter<'_, '_> {
                 ShowPlayers,
                 [right - 252., y - 4., 119., 35.],
                 if lib.settings.prefs.show_players {
-                    "Players HUD: On"
+                    "Hide players"
                 } else {
-                    "Players HUD: Off"
+                    "Show players"
                 },
                 "",
                 lib.settings.prefs.show_players,
@@ -967,54 +1020,21 @@ impl Painter<'_, '_> {
             for i in 0..count_visible {
                 let idx = start + i;
                 let t = top + i as f32 * 32.;
-                let (
-                    peer_id,
-                    is_self,
-                    is_host,
-                    checked,
-                    speaking,
-                    overmuted,
-                    rtt_ms,
-                    direct,
-                    has_avatar,
-                    name,
-                    pubkey,
-                ) = {
+                let (peer_id, is_self, is_host, speaking, overmuted, rtt_ms, direct, name, pubkey) = {
                     let player = &self.ui.players[idx];
                     (
                         player.peer_id,
                         player.is_self,
                         player.is_host,
-                        player.checked,
                         player.speaking,
                         player.overmuted,
                         player.rtt_ms,
                         player.direct,
-                        player.avatar.is_some(),
                         player.name.clone(),
                         player.pubkey.clone(),
                     )
                 };
-                if has_avatar {
-                    self.p.hud.push(Hud::Sprite {
-                        texture: PLAYER_FACE_BASE + idx as u32,
-                        xywh: [x, t, 24., 24.],
-                        uv: [0., 0., 1., 1.],
-                        color: WHITE,
-                    });
-                } else {
-                    self.p.card([x, t, 24., 24.], 0xff51443d, 12);
-                    self.p.card([x + 9., t + 5., 6., 6.], MUTED, 3);
-                    self.p.card([x + 5., t + 13., 14., 6.], MUTED, 3);
-                }
-                if checked {
-                    self.p.card([x + 13., t + 13., 13., 13.], 0xffed7629, 6);
-                    for j in 0..6 {
-                        let dy = if j < 2 { j } else { 4 - j };
-                        self.p
-                            .rect([x + 16. + j as f32, t + 18. + dy as f32, 2., 2.], WHITE);
-                    }
-                }
+                self.p.portrait(idx, &self.ui.players[idx], x, t, 24.);
                 let mut end_x = right - if end > 0 { 44. } else { 0. };
                 let peer_muted = !is_self
                     && self.ui.is_peer_muted(
@@ -1203,6 +1223,8 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         font,
         hud: std::mem::take(&mut game.frame.hud),
     };
+    // Guest clipping must never hide host controls or player portraits.
+    p.clear_clip();
     let ui = &mut game.ui;
     ui.hud_hits.clear();
     let want_full_players = ui.page == Page::Multiplayer && status.is_some_and(|s| s.connected);
@@ -1210,18 +1232,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         && lib.settings.prefs.show_players
         && status.is_some_and(|s| s.connected && count(s) > 1);
     if want_full_players || want_hud_players {
-        if ui
-            .players_updated
-            .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
-            || (want_full_players && ui.players.len() < status.map_or(0, count))
-        {
-            ui.players = if want_full_players {
-                game.player.players()
-            } else {
-                game.player.hud_players(3)
-            };
-            ui.players_updated = Some(Instant::now());
-        }
+        ui.refresh_players(&game.player, want_full_players);
     } else {
         ui.players.clear();
         ui.players_updated = None;
@@ -1330,8 +1341,10 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 if s.connected
                     && let Some(stat) = format_link_stat(s.rtt_ms, s.direct)
                 {
-                    text.push_str("  ·  ");
-                    text.push_str(&stat);
+                    let with_stat = format!("{text}  ·  {stat}");
+                    if painter.p.measure(14., &with_stat) <= side - 21. {
+                        text = with_stat;
+                    }
                 }
                 text
             }
@@ -1339,7 +1352,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         };
         painter
             .p
-            .text(margin + 21., top, 14., WHITE, &subtitle, side - 13.);
+            .text(margin + 21., top, 14., WHITE, &subtitle, side - 21.);
         top += 29.;
         for (action, title, hint) in actions {
             if action == Action::Library {
@@ -1634,11 +1647,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             let visible = ui.players.len().min(4);
             let card_w = 158.;
             let row_h = 26.;
-            let card_h = if visible > 0 {
-                8. + visible as f32 * row_h
-            } else {
-                34.
-            };
+            let card_h = 8. + (visible + usize::from(visible < 2)) as f32 * row_h;
             let rect = [w - card_w - 10., top_right_y, card_w, card_h];
             p.card(rect, 0xbc190b08, 12);
             if visible > 0 {
@@ -1661,34 +1670,30 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                     }
                     let ax = rect[0] + 8.;
                     let ay = ry + 3.;
-                    if player.avatar.is_some() {
-                        p.hud.push(Hud::Sprite {
-                            texture: PLAYER_FACE_BASE + idx as u32,
-                            xywh: [ax, ay, 18., 18.],
-                            uv: [0., 0., 1., 1.],
-                            color: WHITE,
-                        });
-                    } else {
-                        p.card([ax, ay, 18., 18.], 0xff51443d, 9);
-                        p.card([ax + 6.5, ay + 3.5, 5., 5.], MUTED, 2);
-                        p.card([ax + 3.5, ay + 10., 11., 5.], MUTED, 2);
-                    }
-                    let mut text_max = card_w - 38.;
+                    p.portrait(idx, player, ax, ay, 19.);
+                    let mut text_max = card_w - 42.;
                     if idx == 1 && hidden > 0 {
                         let tag = format!("+{hidden}");
-                        p.strong(rect[0] + card_w - 28., ry + 5., 11., MUTED, &tag, 24.);
+                        p.strong(
+                            rect[0] + card_w - 28. - if peer_muted || speaking { 18. } else { 0. },
+                            ry + 5.,
+                            11.,
+                            MUTED,
+                            &tag,
+                            24.,
+                        );
                         text_max -= 26.;
                     }
                     if peer_muted {
-                        p.card([rect[0] + card_w - 15., ry + 9., 6., 6.], BAD, 3);
-                        text_max -= 12.;
+                        p.icon(rect[0] + card_w - 23., ry + 5., 14., Icon::Muted, BAD);
+                        text_max -= 18.;
                     } else if speaking {
-                        p.card([rect[0] + card_w - 15., ry + 9., 6., 6.], LIME, 3);
-                        text_max -= 12.;
+                        p.icon(rect[0] + card_w - 23., ry + 5., 14., Icon::Sound, LIME);
+                        text_max -= 18.;
                     }
                     p.text(
                         ax + 24.,
-                        ry + 5.,
+                        p.text_top(ay + 9.5, 12.),
                         12.,
                         if peer_muted {
                             MUTED
@@ -1701,14 +1706,18 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                         text_max.max(24.),
                     );
                 }
-            } else {
+            }
+            // The connection count can arrive before peer identities.
+            if visible < 2 {
+                let top = rect[1] + 4. + visible as f32 * row_h;
+                p.placeholder(rect[0] + 8., top + 3., 19.);
                 p.strong(
-                    rect[0] + 12.,
-                    rect[1] + 9.,
+                    rect[0] + 32.,
+                    top + 5.,
                     12.,
                     WHITE,
                     &format!("{} players", count(st)),
-                    card_w - 24.,
+                    card_w - 40.,
                 );
             }
             if !ctx.locked {
@@ -2426,6 +2435,43 @@ mod tests {
                 .any(|h| matches!(h, Hud::Text { text, .. } if text == "Copy world link"))
         );
 
+        // A guest may leave its last scissor active. The host roster must
+        // still be visible, even before the peer sends a name or portrait.
+        game.overlay(Page::Hidden);
+        game.frame.clear();
+        game.frame.hud.push(Hud::Clip {
+            xywh: [0., 0., 1., 1.],
+        });
+        draw(
+            &mut game,
+            &lib,
+            (680, 460),
+            &font,
+            HudContext {
+                status: Some(&world_status),
+                fullscreen: false,
+                focused: true,
+                locked: false,
+                slow_banner: false,
+                voice: VoiceSnapshot::default(),
+                voice_error: None,
+            },
+        );
+        assert!(matches!(game.frame.hud[1],Hud::Clip {xywh} if xywh==[0.;4]));
+        assert!(
+            game.frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd,Hud::Text{text,..} if text=="2 players"))
+        );
+        assert!(
+            game.frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd,Hud::Sprite{texture,xywh,..}
+            if *texture==iris_games::renderer::HOST_ICON_TEXTURE && xywh[2]==15. && xywh[0]>500.))
+        );
+
         // Slow-step banner draws Wait and Stop targets while the overlay menu is closed.
         game.overlay(Page::Hidden);
         assert!(game.ui.show_slow_banner(Some(Duration::from_secs(5))));
@@ -2445,7 +2491,12 @@ mod tests {
                 voice_error: None,
             },
         );
-        assert!(game.ui.hud_hits.iter().any(|(id, _)| *id == Action::WaitSlow));
+        assert!(
+            game.ui
+                .hud_hits
+                .iter()
+                .any(|(id, _)| *id == Action::WaitSlow)
+        );
         assert!(game.ui.hud_hits.iter().any(|(id, _)| *id == Action::Quit));
         game.ui.snooze_slow();
         assert!(!game.ui.show_slow_banner(Some(Duration::from_secs(5))));

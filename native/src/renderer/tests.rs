@@ -3,6 +3,23 @@ use super::*;
 use crate::frame::{Hud, Texture};
 use crate::runtime::lighting::{DEFAULT_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS, MAX_GPU_UNIFORMS};
 
+#[test]
+fn pipeline_progress_counts_completed_jobs_across_workers() {
+    let progress = ShaderProgress::default();
+    assert_eq!(progress.fraction(), 0.);
+    progress.begin(8);
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| progress.finish_pipeline());
+        }
+    });
+    assert_eq!(progress.fraction(), 0.375);
+    for _ in 3..8 {
+        progress.finish_pipeline();
+    }
+    assert_eq!(progress.fraction(), 1.);
+}
+
 fn test_font() -> Result<Vec<u8>> {
     for path in [
         "/System/Library/Fonts/Supplemental/Arial.ttf",

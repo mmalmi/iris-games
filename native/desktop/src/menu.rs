@@ -39,7 +39,7 @@ const TOP_BAR_H: f32 = 56.;
 const SUBHEADER_H: f32 = 46.;
 const FOOTER_H: f32 = 40.;
 const BANNER_H: f32 = 44.;
-const LOADING_CARD_H: f32 = 76.;
+const LOADING_CARD_H: f32 = 46.;
 
 #[derive(Default, Clone, Copy)]
 pub struct MicTestInfo<'a> {
@@ -65,9 +65,17 @@ pub enum Hit {
     Messages,
     Chat,
     Settings,
+    Account,
+    Tab(SettingsTab),
+    SelectProfile(usize),
+    ProfilePage(usize),
+    Players,
+    Fps,
+    ResetSensitivity,
+    SensitivityTrack,
+    SetSensitivity(u8),
     Refresh,
     CancelLoad,
-    Privacy,
     PrivacyOption(&'static str),
     ChatSubmit,
     Create,
@@ -215,6 +223,40 @@ impl Line<'_> {
         });
     }
 
+    // HUD text is positioned by ascent. Center the visible cap height, which
+    // differs between DejaVu Sans, Segoe UI and fontconfig fallbacks.
+    pub fn text_top(&self, mid: f32, size: f32) -> f32 {
+        let ascent = self
+            .font
+            .horizontal_line_metrics(size)
+            .map_or(size, |m| m.ascent);
+        let cap = self.font.metrics('H', size).bounds;
+        mid - ascent + cap.ymin + cap.height * 0.5
+    }
+
+    fn icon_label(
+        &mut self,
+        [x, y, w, h]: [f32; 4],
+        icon: Icon,
+        label: &str,
+        size: f32,
+        tint: u32,
+        color: u32,
+    ) {
+        let available = (w - 28.).max(0.);
+        let width = self.measure(size, label).min(available);
+        let left = x + (w - width - 20.) * 0.5;
+        self.center_icon([left, y, 16., h], 16., icon, tint);
+        self.strong(
+            left + 20.,
+            self.text_top(y + h * 0.5, size),
+            size,
+            color,
+            label,
+            available,
+        );
+    }
+
     pub fn text_centered(
         &mut self,
         [x, y, w, h]: [f32; 4],
@@ -225,7 +267,7 @@ impl Line<'_> {
     ) {
         let tw = self.measure(size, s).min(w - 8.).max(0.);
         let tx = (x + (w - tw) * 0.5).floor();
-        let ty = (y + (h - size) * 0.5 - 1.).floor();
+        let ty = self.text_top(y + h * 0.5, size);
         if bold {
             self.strong(tx, ty, size, color, s, (w - 8.).max(8.));
         } else {
@@ -324,21 +366,7 @@ impl Line<'_> {
     fn play_pill(&mut self, rect: [f32; 4], label: &str, hovered: bool) {
         let bg = if hovered { LIME_HOVER } else { LIME };
         self.pill(rect, bg);
-        let icon_w = 10.;
-        let gap = 7.;
-        let tw = self.measure(14.5, label);
-        let total = icon_w + gap + tw;
-        let sx = (rect[0] + (rect[2] - total) * 0.5).max(rect[0] + 10.);
-        let cy = rect[1] + rect[3] * 0.5;
-        self.icon(sx - 3., cy - 8., 16., Icon::Play, NIGHT);
-        self.strong(
-            sx + icon_w + gap,
-            (cy - 8.).floor(),
-            14.5,
-            NIGHT,
-            label,
-            (rect[2] - (sx - rect[0]) - icon_w - gap - 8.).max(24.),
-        );
+        self.icon_label(rect, Icon::Play, label, 14., NIGHT, NIGHT);
     }
 
     fn star_burst(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
@@ -420,109 +448,139 @@ pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Fr
 }
 
 // Shared geometry for drawing and hit testing the launcher settings.
-fn settings_actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
-    if lib.privacy {
-        let mut rows = vec![(Hit::Privacy, [width - 112., 70., 112., 38.], "Back")];
-        for (i, (name, _, command)) in crate::privacy::rows(lib).into_iter().enumerate() {
-            rows.push((
-                Hit::PrivacyOption(command),
-                [0., 130. + i as f32 * 64., width, 52.],
-                name,
-            ));
-        }
-        return rows;
-    }
-    let prefs = &lib.settings.prefs;
-    let view = &lib.update_view;
-    let half = ((width - 12.) * 0.5).floor();
-    let right_col = half + 12.;
-    let mut rows = vec![
-        (Hit::Privacy, [width - 236., 70., 112., 36.], "Privacy"),
-        (Hit::Settings, [width - 112., 70., 112., 36.], "Done"),
-        (Hit::Create, [0., 162., 150., 32.], "Create profile"),
-        (Hit::Paste, [160., 162., 162., 32.], "Paste secret key"),
-        (Hit::Sound, [0., 202., half, 32.], "Game sound"),
-        (
-            Hit::Peers,
-            [right_col, 202., width - right_col, 32.],
-            "Store peers",
-        ),
-        (Hit::HudChat, [0., 239., half, 32.], "In-game chat HUD"),
-        (
-            Hit::OverlayHint,
-            [right_col, 239., width - right_col, 32.],
-            "Shift+Tab hint",
-        ),
-        (Hit::VoiceListen, [0., 276., half, 32.], "Listen to voice"),
-        (
-            Hit::VoiceSpeak,
-            [right_col, 276., width - right_col, 32.],
-            "Mic in multiplayer",
-        ),
-        (Hit::MicMode, [0., 313., half, 32.], "Mic mode"),
-        (Hit::SensitivityDown, [width - 144., 315., 34., 28.], "-"),
-        (Hit::SensitivityUp, [width - 38., 315., 34., 28.], "+"),
-        (Hit::CycleMic, [0., 350., width - 134., 32.], "Microphone"),
-        (Hit::TestMic, [width - 124., 350., 124., 32.], "Test mic"),
-        (
-            Hit::AutoMuteOvermuted,
-            [0., 387., half, 32.],
-            "Auto-mute overmuted",
-        ),
-        (
-            Hit::VoiceCompressor,
-            [right_col, 387., width - right_col, 32.],
-            "Voice cleanup",
-        ),
-        (
-            Hit::LaunchOnStartup,
-            [0., 424., half, 32.],
-            "Start on startup",
-        ),
-        (
-            Hit::StartMinimized,
-            [right_col, 424., width - right_col, 32.],
-            "Start minimized",
-        ),
-        (
-            Hit::AutoCheckUpdates,
-            [0., 461., half, 32.],
-            "Auto-check updates",
-        ),
-        (
-            Hit::AutoInstallUpdates,
-            [right_col, 461., width - right_col, 32.],
-            "Auto-install updates",
-        ),
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SettingsTab {
+    Profiles,
+    Games,
+    Voice,
+    Privacy,
+    System,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 5] = [
+        Self::Profiles,
+        Self::Games,
+        Self::Voice,
+        Self::Privacy,
+        Self::System,
     ];
-    if view.can_check {
-        rows.push((
-            Hit::UpdateCheck,
-            [width - 112., 498., 112., 32.],
-            "Check now",
-        ));
-    }
-    if !view.busy && view.action_label.is_some() {
-        let action_x = if view.can_check {
-            width - 210.
-        } else {
-            width - 112.
+}
+
+const PROFILES_PER_PAGE: usize = 3;
+
+fn settings_actions(lib: &Library, width: f32) -> Vec<(Hit, [f32; 4], &'static str)> {
+    use SettingsTab::*;
+    let prefs = &lib.settings.prefs;
+    let mut rows = vec![(Hit::Settings, [width - 88., 68., 88., 34.], "Done")];
+    let tab_w = width / SettingsTab::ALL.len() as f32;
+    for (i, tab) in SettingsTab::ALL.into_iter().enumerate() {
+        let label = match tab {
+            Profiles => "Profiles",
+            Games => "Games",
+            Voice => "Voice",
+            Privacy => "Privacy",
+            System => "System",
         };
-        rows.push((Hit::UpdateAction, [action_x, 498., 90., 32.], "Install"));
-    }
-    if prefs.profiles.len() > 1 || (prefs.account().is_none() && !prefs.profiles.is_empty()) {
         rows.push((
-            Hit::Switch,
-            [332., 162., 134., 32.],
-            if prefs.account().is_some() {
-                "Switch profile"
-            } else {
-                "Sign in"
-            },
+            Hit::Tab(tab),
+            [i as f32 * tab_w + 2., 116., tab_w - 4., 34.],
+            label,
         ));
     }
-    if prefs.account().is_some() {
-        rows.push((Hit::SignOut, [width - 102., 162., 102., 32.], "Sign out"));
+    let full = |i: usize| [0., 168. + i as f32 * 46., width, 40.];
+    let half = (width - 10.) / 2.;
+    let pair = |i: usize, right: bool| [if right { half + 10. } else { 0. }, full(i)[1], half, 40.];
+    match lib.settings_tab {
+        Privacy => {
+            for (i, &(label, command)) in crate::privacy::ROWS.iter().enumerate() {
+                rows.push((Hit::PrivacyOption(command), full(i), label));
+            }
+        }
+        Profiles => {
+            let start = lib.profile_page * PROFILES_PER_PAGE;
+            for (i, _) in prefs
+                .profiles
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(PROFILES_PER_PAGE)
+            {
+                rows.push((Hit::SelectProfile(i), full(i - start + 1), ""));
+            }
+            let buttons_y =
+                full((prefs.profiles.len().saturating_sub(start)).min(PROFILES_PER_PAGE) + 1)[1];
+            rows.push((Hit::Create, [0., buttons_y, 146., 40.], "Create profile"));
+            rows.push((Hit::Paste, [154., buttons_y, 166., 40.], "Paste secret key"));
+            if prefs.account().is_some() {
+                rows.push((Hit::SignOut, [328., buttons_y, 110., 40.], "Sign out"));
+            }
+            if start > 0 {
+                rows.push((
+                    Hit::ProfilePage(lib.profile_page - 1),
+                    [width - 166., buttons_y, 90., 40.],
+                    "Previous",
+                ));
+            }
+            if start + PROFILES_PER_PAGE < prefs.profiles.len() {
+                rows.push((
+                    Hit::ProfilePage(lib.profile_page + 1),
+                    [width - 70., buttons_y, 70., 40.],
+                    "Next",
+                ));
+            }
+        }
+        Games => rows.extend([
+            (Hit::Sound, pair(0, false), "Game sound"),
+            (Hit::Peers, pair(0, true), "Store peers"),
+            (Hit::Players, pair(1, false), "Show players in game"),
+            (Hit::HudChat, pair(1, true), "Show in-game chat"),
+            (Hit::OverlayHint, pair(2, false), "Show Shift+Tab hint"),
+            (Hit::Fps, pair(2, true), "Show frame rate"),
+            (Hit::SensitivityTrack, [168., 310., width - 420., 32.], ""),
+            (Hit::SensitivityDown, [width - 232., 310., 38., 32.], "−"),
+            (Hit::SensitivityUp, [width - 120., 310., 38., 32.], "+"),
+            (
+                Hit::ResetSensitivity,
+                [width - 76., 310., 72., 32.],
+                "Reset",
+            ),
+        ]),
+        Voice => rows.extend([
+            (Hit::VoiceListen, pair(0, false), "Listen to voice"),
+            (
+                Hit::AutoMuteOvermuted,
+                pair(0, true),
+                "Auto-mute overmuted players",
+            ),
+            (Hit::VoiceSpeak, pair(1, false), "Multiplayer microphone"),
+            (Hit::VoiceCompressor, pair(1, true), "Voice cleanup"),
+            (Hit::MicMode, full(2), "Microphone mode"),
+            (Hit::CycleMic, [0., 306., width - 128., 40.], "Microphone"),
+            (Hit::TestMic, [width - 118., 306., 118., 40.], "Test mic"),
+        ]),
+        System => {
+            rows.extend([
+                (Hit::LaunchOnStartup, pair(0, false), "Start on startup"),
+                (Hit::StartMinimized, pair(0, true), "Start minimized"),
+                (Hit::AutoCheckUpdates, pair(2, false), "Auto-check updates"),
+                (
+                    Hit::AutoInstallUpdates,
+                    pair(2, true),
+                    "Auto-install updates",
+                ),
+            ]);
+            let view = &lib.update_view;
+            if view.can_check {
+                rows.push((Hit::UpdateCheck, [0., 352., 128., 40.], "Check now"));
+            }
+            if !view.busy && view.action_label.is_some() {
+                rows.push((Hit::UpdateAction, [138., 352., 172., 40.], "Install"));
+            }
+            if !view.busy && view.secondary_action_label.is_some() {
+                rows.push((Hit::UpdateSecondary, [320., 352., 172., 40.], "Later"));
+            }
+        }
     }
     rows
 }
@@ -619,7 +677,7 @@ impl Layout {
         let right = left + width;
 
         // Top navigation bar geometry (macOS Toolbar parity).
-        let compact = win_w < 900.;
+        let compact = win_w < 940.;
         let pad = if compact { 12. } else { 18. };
         let brand_w = if compact { 40. } else { 140. };
         let brand = [pad, 10., brand_w, 36.];
@@ -628,8 +686,13 @@ impl Layout {
         let forward = [back[0] + nav_w + 3., 14., nav_w, 28.];
 
         let icon_btn = if compact { 32. } else { 34. };
-        let add = [win_w - pad - icon_btn, 11., icon_btn, icon_btn];
-        let activity = [add[0] - 6. - icon_btn, 11., icon_btn, icon_btn];
+        let add = [
+            win_w - pad - icon_btn,
+            28. - icon_btn / 2.,
+            icon_btn,
+            icon_btn,
+        ];
+        let activity = [add[0] - 6. - icon_btn, add[1], icon_btn, icon_btn];
         let search_w = if compact {
             (win_w * 0.21).clamp(112., 156.)
         } else {
@@ -644,9 +707,9 @@ impl Layout {
         ]);
 
         let (w_store, w_lib, w_sess, w_live) = if compact {
-            (70., 80., 92., 60.)
+            (66., 76., 90., 58.)
         } else {
-            (78., 86., 130., 68.)
+            (78., 86., 138., 68.)
         };
         let tab_gap = 3.;
         let cap_pad = 4.;
@@ -726,7 +789,6 @@ impl Layout {
 
         // Optional Update Banner.
         let modal_open = lib.options
-            || lib.privacy
             || lib.lobby.is_some()
             || lib.issue.is_some()
             || lib.invitation().is_some()
@@ -791,7 +853,7 @@ impl Layout {
         // Optional Live Loading / Starting Status Banner.
         let loading = if !modal_open && has_loading {
             let card = [left, cursor_y, width, LOADING_CARD_H];
-            let cancel = [right - 92., cursor_y + 12., 78., 30.];
+            let cancel = [right - 78., cursor_y + 8., 78., 30.];
             cursor_y += LOADING_CARD_H + 12.;
             Some(LoadingRects { card, cancel })
         } else {
@@ -861,7 +923,7 @@ impl Layout {
             self.push_hit(Hit::ChatSubmit, [right - 136., end, 136., 46.]);
             return;
         }
-        if lib.privacy || lib.options {
+        if lib.options {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
             for (hit, [l, t, bw, bh], _) in settings_actions(lib, w) {
                 self.push_hit(hit, [x + l, t, bw, bh]);
@@ -976,7 +1038,7 @@ impl Layout {
         self.scroll_y = lib.scroll_y.clamp(0., self.max_scroll);
 
         // Register scrolled content hits FIRST (clipped to scroll viewport).
-        if !lib.is_loading_new_destination() {
+        if self.loading.is_none() {
             let mut y = self.content_top - self.scroll_y;
             match &lib.view {
                 ViewKind::Store => {
@@ -1139,7 +1201,7 @@ impl Layout {
         }
         self.push_hit(Hit::Messages, self.subheader.friends);
         self.push_hit(Hit::Chat, self.subheader.lobby);
-        self.push_hit(Hit::Settings, self.subheader.account);
+        self.push_hit(Hit::Account, self.subheader.account);
         self.push_hit(Hit::Settings, self.subheader.settings);
         if let Some(r) = self.subheader.refresh {
             self.push_hit(Hit::Refresh, r);
@@ -1206,6 +1268,10 @@ impl Layout {
         ]
     }
 
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
     pub fn hit_at(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits
             .iter()
@@ -1214,7 +1280,13 @@ impl Layout {
     }
 
     pub fn hit(&self, x: f32, y: f32, _lib: &Library) -> Option<Hit> {
-        self.hit_at(x, y)
+        let hit = self.hit_at(x, y)?;
+        if hit == Hit::SensitivityTrack {
+            let [left, _, width, _] = self.hit_rect(hit)?;
+            let fraction = ((x - left - 8.) / (width - 16.)).clamp(0., 1.);
+            return Some(Hit::SetSensitivity((fraction * 58.).round() as u8 + 2));
+        }
+        Some(hit)
     }
 
     #[cfg(test)]
@@ -1231,7 +1303,6 @@ impl Layout {
         .hit_at(x, y)
     }
 
-    #[cfg(test)]
     pub fn hit_rect(&self, target: Hit) -> Option<[f32; 4]> {
         self.hits
             .iter()
@@ -1255,14 +1326,6 @@ impl Layout {
         // Modal / secondary full views.
         if let Some(room) = &lib.lobby {
             self.draw_lobby(&mut p, lib, room, hover);
-            return Frame {
-                flags: 1,
-                hud: p.hud,
-                ..Default::default()
-            };
-        }
-        if lib.privacy {
-            self.draw_privacy(&mut p, lib, hover);
             return Frame {
                 flags: 1,
                 hud: p.hud,
@@ -1325,19 +1388,7 @@ impl Layout {
         p.clip(clip_rect);
         let mut y = self.content_top - self.scroll_y;
         let now = now_unix_sec();
-        if lib.is_loading_new_destination() {
-            // Avoid flashing the previous tab's content while switching to a new uncached destination.
-            for i in 0..3 {
-                let sy = y + i as f32 * 130.;
-                if sy + 116. >= self.content_top && sy <= self.content_bottom {
-                    p.card([x, sy, w, 116.], 0x802b1b19, 20);
-                    p.card([x + 14., sy + 11., 108., 94.], 0x8034211f, 14);
-                    p.pill([x + 138., sy + 20., 190., 18.], 0x8034211f);
-                    p.pill([x + 138., sy + 48., 110., 12.], 0x6034211f);
-                    p.pill([x + 138., sy + 72., (w - 300.).max(120.), 12.], 0x5034211f);
-                }
-            }
-        } else {
+        if self.loading.is_none() {
             match &lib.view {
                 ViewKind::Store => {
                     if let Some((_feat_idx, feat)) = lib.current_featured() {
@@ -1349,8 +1400,7 @@ impl Layout {
                     }
                     let visible = lib.visible_game_indices();
                     if visible.is_empty() {
-                        if state.loading.is_none() {
-                            p.text(
+                        p.text(
                             x,
                             y + 12.,
                             16.,
@@ -1362,7 +1412,6 @@ impl Layout {
                             },
                             w,
                         );
-                        }
                     } else {
                         for &idx in &visible {
                             if y + 116. >= self.content_top && y <= self.content_bottom {
@@ -1383,7 +1432,7 @@ impl Layout {
                 }
                 ViewKind::Publisher(_) => {
                     let visible = lib.visible_game_indices();
-                    if visible.is_empty() && state.loading.is_none() {
+                    if visible.is_empty() {
                         p.text(x, y + 12., 16., MUTED, "No games published yet.", w);
                     } else {
                         for &idx in &visible {
@@ -1424,14 +1473,12 @@ impl Layout {
                 ViewKind::Activity(sec) => {
                     let visible = lib.visible_activity_indices(now);
                     if visible.is_empty() {
-                        if state.loading.is_none() {
-                            let msg = match sec.as_str() {
-                                "session" => "No open sessions right now.",
-                                "live" => "No live streams right now.",
-                                _ => "No recent public activity.",
-                            };
-                            p.text(x, y + 12., 16., MUTED, msg, w);
-                        }
+                        let msg = match sec.as_str() {
+                            "session" => "No open sessions right now.",
+                            "live" => "No live streams right now.",
+                            _ => "No recent public activity.",
+                        };
+                        p.text(x, y + 12., 16., MUTED, msg, w);
                     } else {
                         for &idx in &visible {
                             let item = &lib.activity[idx];
@@ -1448,7 +1495,7 @@ impl Layout {
         p.clear_clip();
 
         // Thin scrollbar when scrollable.
-        if self.max_scroll > 1. {
+        if self.loading.is_none() && self.max_scroll > 1. {
             let track_h = (self.content_bottom - self.content_top - 8.).max(20.);
             let ratio = ((self.content_bottom - self.content_top) / self.content_height.max(1.))
                 .clamp(0.08, 1.0);
@@ -1542,6 +1589,18 @@ impl Layout {
             );
         }
 
+        if lib.options {
+            p.text(
+                tb.brand[0] + tb.brand[2] + 16.,
+                p.text_top(28., 13.),
+                13.,
+                TEXT_SUB,
+                "Tab to switch sections   ·   Esc to close",
+                320.,
+            );
+            return;
+        }
+
         // Back & Forward buttons.
         for (hit, rect, enabled, glyph) in [
             (Hit::Back, tb.back, lib.can_go_back(), Icon::Back),
@@ -1560,7 +1619,6 @@ impl Layout {
 
         // Centered destination capsule (Store | Library | Open sessions | Live).
         let in_main = !lib.options
-            && !lib.privacy
             && lib.lobby.is_none()
             && lib.issue.is_none()
             && lib.invitation().is_none()
@@ -1618,15 +1676,21 @@ impl Layout {
             } else {
                 TEXT_SUB
             };
-            let icon_x = rect[0] + 8.;
-            let icon_y = rect[1] + 7.;
-            if is_live {
-                p.icon(icon_x, icon_y, 16., Icon::Live, PINK);
-            } else if let Some(glyph) = icon {
-                let icon_col = if selected { LIME } else { MUTED };
-                p.icon(icon_x, icon_y, 16., glyph, icon_col);
-            }
-            p.strong(icon_x + 19., rect[1] + 8., 13., fg, label, rect[2] - 24.);
+            let tint = if is_live {
+                PINK
+            } else if selected {
+                LIME
+            } else {
+                MUTED
+            };
+            p.icon_label(
+                rect,
+                icon.unwrap_or(Icon::Live),
+                label,
+                if tb.compact { 12. } else { 13. },
+                tint,
+                fg,
+            );
         }
 
         // Rounded Search pill.
@@ -1668,7 +1732,7 @@ impl Layout {
         let search_text_w = tb.search[2] - if tb.clear_search.is_some() { 58. } else { 36. };
         p.text(
             tb.search[0] + 30.,
-            tb.search[1] + 9.,
+            p.text_top(tb.search[1] + 17., 13.5),
             13.5,
             if lib.query.is_empty() { MUTED } else { WHITE },
             hint,
@@ -1712,7 +1776,7 @@ impl Layout {
     fn draw_subheader(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>) {
         let sh = self.subheader;
         let sub_y = TOP_BAR_H + 10.;
-        let title_max_w = (sh.friends[0] - self.left - 16.).max(80.);
+        let title_max_w = sh.browser.unwrap_or(sh.friends)[0] - self.left - 12.;
         p.strong(
             self.left,
             sub_y + 3.,
@@ -1729,15 +1793,7 @@ impl Layout {
                 SURFACE
             };
             p.pill(br, bg);
-            p.icon(br[0] + 10., br[1] + 8., 16., Icon::Globe, MUTED);
-            p.text(
-                br[0] + 26.,
-                br[1] + 7.,
-                12.5,
-                TEXT_SUB,
-                "Browser",
-                br[2] - 32.,
-            );
+            p.icon_label(br, Icon::Globe, "Browser", 12., MUTED, TEXT_SUB);
         }
 
         // Friends button with lime unread dot.
@@ -1745,21 +1801,7 @@ impl Layout {
         if hover == Some(Hit::Messages) {
             p.pill(sh.friends, SURFACE);
         }
-        p.icon(
-            sh.friends[0] + 7.,
-            sh.friends[1] + 7.,
-            16.,
-            Icon::People,
-            TEXT_SUB,
-        );
-        p.text(
-            sh.friends[0] + 26.,
-            sh.friends[1] + 7.,
-            13.,
-            WHITE,
-            "Friends",
-            sh.friends[2] - 34.,
-        );
+        p.icon_label(sh.friends, Icon::People, "Friends", 13., TEXT_SUB, WHITE);
         if has_unread {
             p.pill(
                 [
@@ -1776,47 +1818,17 @@ impl Layout {
         if hover == Some(Hit::Chat) {
             p.pill(sh.lobby, SURFACE);
         }
-        p.icon(
-            sh.lobby[0] + 7.,
-            sh.lobby[1] + 7.,
-            16.,
-            Icon::Chat,
-            TEXT_SUB,
-        );
-        p.text(
-            sh.lobby[0] + 26.,
-            sh.lobby[1] + 7.,
-            13.,
-            WHITE,
-            "Chat",
-            sh.lobby[2] - 30.,
-        );
-
+        p.icon_label(sh.lobby, Icon::Chat, "Chat", 13., TEXT_SUB, WHITE);
         // Account / Sign in button.
         let acct_name = lib
             .settings
             .prefs
             .account()
             .map_or("Sign in", |prof| prof.name.as_str());
-        if hover == Some(Hit::Settings) {
+        if hover == Some(Hit::Account) {
             p.pill(sh.account, SURFACE);
         }
-        p.icon(
-            sh.account[0] + 7.,
-            sh.account[1] + 7.,
-            16.,
-            Icon::User,
-            TEXT_SUB,
-        );
-        p.text(
-            sh.account[0] + 25.,
-            sh.account[1] + 7.,
-            13.,
-            WHITE,
-            acct_name,
-            sh.account[2] - 30.,
-        );
-
+        p.icon_label(sh.account, Icon::User, acct_name, 13., TEXT_SUB, WHITE);
         // Settings gear icon button.
         if hover == Some(Hit::Settings) {
             p.pill(sh.settings, SURFACE);
@@ -1855,7 +1867,7 @@ impl Layout {
         p.round_outline(b.bar, BORDER, 12);
         p.pill([b.bar[0] + 6., b.bar[1] + 8., 4., b.bar[3] - 16.], accent);
 
-        let right_edge = if view.busy {
+        let right_edge = if view.busy && view.progress.is_some() {
             b.bar[0] + b.bar[2] - 164.
         } else {
             b.auto_install
@@ -1879,9 +1891,20 @@ impl Layout {
         if view.busy {
             let bar_x = b.bar[0] + b.bar[2] - 150.;
             let bar_y = b.bar[1] + 18.;
-            p.pill([bar_x, bar_y, 136., 8.], 0x26ffffff);
-            let frac = view.progress.unwrap_or(0.35).clamp(0.05, 1.0) as f32;
-            p.pill([bar_x, bar_y, (136. * frac).max(8.), 8.], LIME);
+            if let Some(frac) = view.progress {
+                p.pill([bar_x, bar_y, 92., 8.], 0x26ffffff);
+                let frac = frac.clamp(0., 1.) as f32;
+                if frac > 0. {
+                    p.pill([bar_x, bar_y, (92. * frac).max(2.), 8.], LIME);
+                }
+                p.text_centered(
+                    [bar_x + 94., b.bar[1], 50., b.bar[3]],
+                    13.,
+                    LIME,
+                    &format!("{}%", (frac * 100.).round() as u32),
+                    true,
+                );
+            }
         } else {
             if let Some([l, t, bw, bh]) = b.auto_install {
                 let checked = lib.settings.prefs.auto_install_updates;
@@ -1954,69 +1977,75 @@ impl Layout {
         status: &LoadingView,
         hover: Option<Hit>,
     ) {
-        let [cx, cy, cw, ch] = l.card;
-        p.card(l.card, CARD_BG, 14);
-        p.round_outline(l.card, 0x3878ffd5, 14);
-
-        let elapsed = if status.elapsed_secs >= 0.5 {
-            format!("{:.1}s", status.elapsed_secs)
+        let [x, y, _, h] = l.card;
+        let right = l.cancel[0] - 16.;
+        let mid = y + h / 2.;
+        let mut left = x;
+        let mut end = right;
+        if let Some(fraction) = status.fraction {
+            let frac = fraction.clamp(0., 1.);
+            let width = (right - x) * 0.3;
+            end -= width + 68.;
+            let track = [right - width - 52., mid - 3., width, 6.];
+            p.pill(track, SURFACE);
+            if frac > 0. {
+                p.pill([track[0], track[1], (width * frac).max(2.), 6.], LIME);
+            }
+            p.text_centered(
+                [right - 48., y, 48., h],
+                13.,
+                LIME,
+                &format!("{}%", (frac * 100.).round() as u32),
+                true,
+            );
         } else {
-            String::new()
-        };
-        let cancel_left = l.cancel[0] - 12.;
-        let title_w = (cancel_left - cx - 72.).max(100.);
-        p.strong(cx + 18., cy + 12., 15.5, WHITE, &status.title, title_w);
-        if !elapsed.is_empty() {
-            let ew = p.measure(12.5, &elapsed);
-            p.text(cancel_left - ew, cy + 14., 12.5, MUTED, &elapsed, ew + 4.);
+            // Unknown totals (including discovery) get a small activity indicator.
+            let step = (status.elapsed_secs * 10.) as usize;
+            for i in 0..8 {
+                let angle = (step + i) as f32 * std::f32::consts::FRAC_PI_4;
+                p.pill(
+                    [
+                        x + 8. + angle.cos() * 7.,
+                        mid - 1.5 + angle.sin() * 7.,
+                        3.,
+                        3.,
+                    ],
+                    ((48 + i as u32 * 29) << 24) | 0xffffff,
+                );
+            }
+            left += 28.;
         }
-
-        // Cancel button.
-        let cancel_bg = if hover == Some(Hit::CancelLoad) {
-            SURFACE_HOVER
+        let distinct = !status.stage.is_empty() && status.stage != status.title;
+        let label = if distinct {
+            &status.stage
         } else {
-            SURFACE
+            &status.title
         };
-        p.pill(l.cancel, cancel_bg);
-        p.round_outline(l.cancel, BORDER, 15);
-        p.text_centered(l.cancel, 13., WHITE, "Cancel", false);
-
-        // Stage + byte/file detail line (avoid repeating identical title/stage).
-        let subtitle = if status.stage == status.title {
-            status.detail.clone()
-        } else if status.detail.is_empty() {
-            status.stage.clone()
+        let detail = if status.fraction.is_some() && !status.detail.is_empty() {
+            status.detail.as_str()
+        } else if distinct {
+            status.title.as_str()
         } else {
-            format!("{}  ·  {}", status.stage, status.detail)
+            ""
         };
-        p.text(
-            cx + 18.,
-            cy + 36.,
-            13.,
-            TEXT_SUB,
-            &subtitle,
-            (cancel_left - cx - 18.).max(120.),
+        let top = if detail.is_empty() {
+            p.text_top(mid, 15.)
+        } else {
+            y + 3.
+        };
+        p.strong(left, top, 15., WHITE, label, end - left);
+        if !detail.is_empty() {
+            p.text(left, y + 25., 13., MUTED, detail, end - left);
+        }
+        p.pill(
+            l.cancel,
+            if hover == Some(Hit::CancelLoad) {
+                SURFACE_HOVER
+            } else {
+                SURFACE
+            },
         );
-
-        // Progress bar track (determinate fill or smooth indeterminate glider).
-        let bar_x = cx + 18.;
-        let bar_y = cy + ch - 16.;
-        let bar_w = (cw - 36. - if status.fraction.is_some() { 44. } else { 0. }).max(80.);
-        p.pill([bar_x, bar_y, bar_w, 6.], 0x22ffffff);
-        if let Some(frac) = status.fraction {
-            let clamped = frac.clamp(0.02, 1.0);
-            p.pill([bar_x, bar_y, (bar_w * clamped).max(10.), 6.], LIME);
-            let pct = format!("{}%", (frac.clamp(0.0, 1.0) * 100.0).round() as u32);
-            p.strong(bar_x + bar_w + 10., bar_y - 4., 12., LIME, &pct, 36.);
-        } else {
-            let seg_w = (bar_w * 0.28).clamp(48., 180.);
-            let travel = (bar_w - seg_w).max(1.);
-            let phase = (status.elapsed_secs * 1.15) % 2.0;
-            let t = if phase <= 1.0 { phase } else { 2.0 - phase };
-            // Smooth ease-in-out cubic.
-            let eased = t * t * (3.0 - 2.0 * t);
-            p.pill([bar_x + travel * eased, bar_y, seg_w, 6.], LIME);
-        }
+        p.text_centered(l.cancel, 13., WHITE, "Cancel", false);
     }
 
     fn draw_featured_hero(
@@ -2298,7 +2327,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.icon(web_r[0] + 14., web_r[1] + 14., 16., Icon::Globe, TEXT_SUB);
+            p.center_icon(web_r, 16., Icon::Globe, TEXT_SUB);
             p.text(
                 web_r[0] + 32.,
                 web_r[1] + 12.,
@@ -2615,7 +2644,15 @@ impl Layout {
             if let Some(acc) = item.access.as_deref() {
                 host_line.push_str(&format!("  ·  {acc}"));
             }
-            p.text(self.left + 16., y + 65., 13., LIME, &host_line, text_w);
+            p.placeholder(self.left + 16., y + 64., 18.);
+            p.text(
+                self.left + 40.,
+                y + 65.,
+                13.,
+                LIME,
+                &host_line,
+                text_w - 24.,
+            );
             p.text(self.left + 16., y + 85., 13., MUTED, &item.detail, text_w);
         } else {
             p.text(self.left + 16., y + 66., 13.5, MUTED, &item.detail, text_w);
@@ -2814,338 +2851,253 @@ impl Layout {
         );
     }
 
-    fn draw_privacy(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>) {
-        let (x, w) = (self.left, self.width);
-        p.strong(x, 73., 21., WHITE, "Privacy", w - 130.);
-        let options = crate::privacy::rows(lib);
-        for (hit, [l, t, width, height], label) in settings_actions(lib, w) {
-            let rect = [x + l, t, width, height];
-            let bg = if hover == Some(hit) {
-                CARD_HOVER
-            } else {
-                CARD_BG
-            };
-            p.card(rect, bg, 12);
-            p.round_outline(rect, BORDER_SUBTLE, 12);
-            let top = t + (height - 18.) / 2.;
-            if let Hit::PrivacyOption(command) = hit {
-                if let Some((idx, (_, value, _))) = options
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (_, _, c))| *c == command)
-                {
-                    p.text(
-                        x + 18.,
-                        top,
-                        15.5,
-                        WHITE,
-                        &format!("{}   {label}", idx + 1),
-                        w * 0.57 - 24.,
-                    );
-                    p.strong(x + w * 0.57, top, 15.5, LIME, value, w * 0.43 - 10.);
-                }
-            } else {
-                p.text_centered(rect, 15., WHITE, label, false);
-            }
-        }
-        if self.bottom >= 490. {
-            let help = match lib.settings.prefs.requests {
-                iris_games::friends::Requests::Friends => {
-                    "Only people you follow can send messages."
-                }
-                iris_games::friends::Requests::Recent => {
-                    "Players from the last 7 days can send up to 10 silent requests in total."
-                }
-                iris_games::friends::Requests::Everyone => {
-                    "Anyone can request a chat. Up to 10 silent requests, one per player."
-                }
-            };
-            p.text(x, 404., 14.5, TEXT_SUB, help, w);
-        }
-        p.text(
-            x,
-            self.bottom - 38.,
-            14.,
-            LIME,
-            if lib.notice.is_empty() {
-                "Click an option or press its number to change it.  Esc to go back."
-            } else {
-                &lib.notice
-            },
-            w,
-        );
-    }
-
     fn draw_settings(
         &self,
         p: &mut Line<'_>,
         lib: &Library,
-        mic_test: MicTestInfo<'_>,
+        mic: MicTestInfo<'_>,
         hover: Option<Hit>,
     ) {
+        use SettingsTab::*;
         let (x, w) = (self.left, self.width);
         let right = x + w;
-        p.strong(x, 73., 21., WHITE, "Settings", w - 260.);
         let prefs = &lib.settings.prefs;
-        let (name, detail) = match prefs.account() {
-            Some(profile) => (
-                profile.name.as_str(),
-                "Your solo saves are separate for each profile.",
-            ),
-            None => (
-                "Playing as guest",
-                "Create a local profile or sign in with your secret key.",
-            ),
-        };
-        p.strong(x, 114., 18., WHITE, name, w);
-        p.text(x, 138., 13.5, MUTED, detail, w);
-        let half = ((w - 12.) * 0.5).floor();
-        let right_col = half + 12.;
-        p.pill([x + right_col, 313., w - right_col, 32.], CARD_BG);
-        p.text(
-            x + right_col + 16.,
-            321.,
-            14.,
-            WHITE,
-            "Sensitivity",
-            (w - right_col - 160.).max(40.),
-        );
-        p.strong(
-            right - 104.,
-            321.,
-            14.,
-            LIME,
-            &format!("{:.2}×", prefs.mouse_sensitivity),
-            64.,
-        );
-        let view = &lib.update_view;
-        let right_btns_w = if !view.busy && view.action_label.is_some() && view.can_check {
-            220.
-        } else if view.can_check || (!view.busy && view.action_label.is_some()) {
-            122.
-        } else {
-            0.
-        };
-        let status_w = (w - right_btns_w).max(120.);
-        p.pill([x, 498., status_w, 32.], CARD_BG);
-        let status_line = if !view.status.is_empty() {
-            format!("v{}  ·  {}", view.current_version, view.status)
-        } else {
-            format!(
-                "Iris Games v{}  ·  {}",
-                view.current_version,
-                if prefs.auto_check_updates {
-                    "Auto-check on"
-                } else {
-                    "Auto-check off"
+        let update = &lib.update_view;
+        p.strong(x, 72., 21., WHITE, "Settings", w - 110.);
+        p.card([x, 114., w, 38.], PILL_BG, 12);
+        let hint = match lib.settings_tab {
+            Privacy => match prefs.requests {
+                iris_games::friends::Requests::Friends => {
+                    "Only people you follow can send messages."
                 }
-            )
-        };
-        let status_color = match view.step {
-            iris_games::updater::UpdateStep::Available
-            | iris_games::updater::UpdateStep::Updated => LIME,
-            iris_games::updater::UpdateStep::Failed => WARN,
-            _ => WHITE,
-        };
-        p.text(
-            x + 16.,
-            506.,
-            13.5,
-            status_color,
-            &status_line,
-            status_w - 28.,
-        );
-        for (hit, [l, t, width, height], label) in settings_actions(lib, w) {
-            let primary = hit == Hit::Switch
-                || (hit == Hit::Create && prefs.account().is_none())
-                || (hit == Hit::TestMic && mic_test.active)
-                || (hit == Hit::UpdateAction
-                    && view.step == iris_games::updater::UpdateStep::Available);
-            let is_step = matches!(hit, Hit::SensitivityDown | Hit::SensitivityUp);
-            let is_hover = hover == Some(hit);
-            let bg = if primary {
-                if is_hover { LIME_HOVER } else { LIME }
-            } else if is_step {
-                if is_hover { SURFACE_HOVER } else { SURFACE }
-            } else if is_hover {
-                CARD_HOVER
-            } else {
-                CARD_BG
-            };
-            p.pill([x + l, t, width, height], bg);
-            let display = match hit {
-                Hit::TestMic if mic_test.active => "Stop test",
-                Hit::UpdateAction => view.action_label.as_deref().unwrap_or(label),
-                _ => label,
-            };
-            let text_pad = if is_step { 13. } else { 16. };
-            let value_pad = match hit {
-                Hit::Sound
-                | Hit::Peers
-                | Hit::HudChat
-                | Hit::OverlayHint
-                | Hit::VoiceListen
-                | Hit::AutoMuteOvermuted
-                | Hit::VoiceSpeak
-                | Hit::VoiceCompressor
-                | Hit::LaunchOnStartup
-                | Hit::StartMinimized
-                | Hit::AutoCheckUpdates
-                | Hit::AutoInstallUpdates => 52.,
-                Hit::MicMode => 106.,
-                Hit::CycleMic => width * 0.58,
-                _ => 18.,
-            };
-            let is_action_btn = matches!(
-                hit,
-                Hit::Privacy
-                    | Hit::Settings
-                    | Hit::Create
-                    | Hit::Paste
-                    | Hit::Switch
-                    | Hit::SignOut
-                    | Hit::TestMic
-                    | Hit::UpdateCheck
-                    | Hit::UpdateAction
-                    | Hit::SensitivityDown
-                    | Hit::SensitivityUp
-            );
-            if is_action_btn {
+                iris_games::friends::Requests::Recent => {
+                    "Recent players can request a chat for 7 days after a game."
+                }
+                iris_games::friends::Requests::Everyone => {
+                    "Anyone can request a chat. Up to 10 silent requests, one per player."
+                }
+            },
+            Profiles => {
+                p.placeholder(x, 170., 36.);
+                p.strong(
+                    x + 48.,
+                    176.,
+                    17.,
+                    WHITE,
+                    prefs.account().map_or("Playing as guest", |a| &a.name),
+                    w - 56.,
+                );
+                "Each profile has its own solo saves."
+            }
+            Games => {
+                p.card([x, 306., w, 40.], CARD_BG, 10);
+                p.text(x + 14., 317., 14., WHITE, "Mouse sensitivity", 150.);
                 p.text_centered(
-                    [x + l, t, width, height],
+                    [right - 194., 306., 74., 40.],
                     14.,
-                    if primary { NIGHT } else { WHITE },
-                    display,
-                    primary || is_step,
+                    LIME,
+                    &format!("{:.2}×", prefs.mouse_sensitivity),
+                    true,
                 );
-            } else {
-                p.text(
-                    x + l + text_pad,
-                    t + (height - 17.) / 2.,
-                    14.,
-                    if primary { NIGHT } else { WHITE },
-                    display,
-                    (width - text_pad - value_pad).max(32.),
-                );
+                "Store peers let you download games from other players and share game files."
             }
-            let right_x = x + l + width;
-            match hit {
-                Hit::Sound
-                | Hit::Peers
-                | Hit::HudChat
-                | Hit::OverlayHint
-                | Hit::VoiceListen
-                | Hit::AutoMuteOvermuted
-                | Hit::VoiceSpeak
-                | Hit::VoiceCompressor
-                | Hit::LaunchOnStartup
-                | Hit::StartMinimized
-                | Hit::AutoCheckUpdates
-                | Hit::AutoInstallUpdates => {
-                    let on = match hit {
-                        Hit::Sound => !prefs.muted,
-                        Hit::Peers => !prefs.disable_peers,
-                        Hit::HudChat => prefs.hud_chat,
-                        Hit::OverlayHint => prefs.show_overlay_hint,
-                        Hit::VoiceListen => prefs.voice_listen,
-                        Hit::AutoMuteOvermuted => prefs.auto_mute_overmuted,
-                        Hit::VoiceSpeak => prefs.voice_speak,
-                        Hit::VoiceCompressor => prefs.voice_compressor,
-                        Hit::LaunchOnStartup => prefs.launch_on_startup,
-                        Hit::StartMinimized => prefs.start_minimized,
-                        Hit::AutoCheckUpdates => prefs.auto_check_updates,
-                        Hit::AutoInstallUpdates => prefs.auto_install_updates,
-                        _ => false,
-                    };
-                    let share = iris_games::store::bandwidth::sharing_snapshot();
-                    let (status_text, status_color) = if hit == Hit::Peers && on && share.paused {
-                        ("Paused", WARN)
-                    } else if on {
-                        ("On", LIME)
-                    } else {
-                        ("Off", MUTED)
-                    };
-                    let status_x = if status_text == "Paused" {
-                        right_x - 62.
-                    } else {
-                        right_x - 42.
-                    };
-                    p.strong(
-                        status_x,
-                        t + (height - 17.) / 2.,
-                        14.,
-                        status_color,
-                        status_text,
-                        56.,
-                    );
+            Voice => {
+                if mic.active {
+                    p.pill([x, 362., w, 7.], SURFACE);
+                    if mic.level > 0.01 {
+                        p.pill([x, 362., (w * mic.level.min(1.)).max(7.), 7.], LIME);
+                    }
+                    if mic.no_signal {
+                        p.text(
+                            x,
+                            378.,
+                            13.,
+                            WARN,
+                            "No mic signal. Check your input device or system mute.",
+                            w,
+                        );
+                    }
+                } else if let Some(err) = mic.error {
+                    p.text(x, 360., 13., BAD, err, w);
                 }
-                Hit::MicMode => {
-                    let mode_label = if prefs.mic_mode == "open" {
-                        "Voice auto"
-                    } else {
-                        "Push to talk"
-                    };
-                    p.strong(
-                        right_x - 98.,
-                        t + (height - 17.) / 2.,
-                        13.5,
-                        LIME,
-                        mode_label,
-                        92.,
-                    );
-                }
-                Hit::CycleMic => {
-                    let mic_name = if prefs.mic_device_id.is_empty() {
-                        "System default"
-                    } else {
-                        prefs.mic_device_id.as_str()
-                    };
-                    p.text(
-                        x + l + 116.,
-                        t + (height - 17.) / 2.,
-                        13.5,
-                        LIME,
-                        mic_name,
-                        (width - 130.).max(40.),
-                    );
-                }
-                _ => {}
+                "Press T in multiplayer games for chat and voice controls."
             }
-        }
-        if mic_test.active {
-            let meter_y = 538.;
-            p.pill([x, meter_y, w, 7.], 0x26ffffff);
-            let lv = mic_test.level.clamp(0.0, 1.0);
-            if lv > 0.01 {
-                p.pill(
-                    [x, meter_y, (w * lv).max(7.), 7.],
-                    if mic_test.no_signal { WARN } else { LIME },
-                );
-            }
-            if mic_test.no_signal {
-                p.text(
+            System => {
+                p.strong(
                     x,
-                    meter_y + 11.,
-                    13.,
-                    WARN,
-                    "No mic signal — check input device or system mute",
+                    225.,
+                    16.,
+                    WHITE,
+                    &format!("Updates   ·   Iris Games v{}", update.current_version),
                     w,
                 );
+                p.text(
+                    x,
+                    316.,
+                    14.,
+                    if update.step == iris_games::updater::UpdateStep::Failed {
+                        WARN
+                    } else {
+                        TEXT_SUB
+                    },
+                    &update.status,
+                    w,
+                );
+                if let Some(fraction) = update.progress {
+                    p.pill([x, 338., w, 5.], SURFACE);
+                    if fraction > 0. {
+                        p.pill([x, 338., w * fraction.min(1.) as f32, 5.], LIME);
+                    }
+                }
+                update.detail.as_deref().unwrap_or("")
             }
-        } else if let Some(err) = mic_test.error {
-            p.text(x, 538., 13., BAD, err, w);
-        } else if let Some(detail) = view.detail.as_deref() {
-            p.text(x, 538., 13., MUTED, detail, w);
-        }
-        let hint = if lib.notice.is_empty() {
-            lib.settings
-                .warning
-                .as_deref()
-                .unwrap_or("Press T in multiplayer games for chat and voice controls.")
-        } else {
-            &lib.notice
         };
-        p.text(x, self.bottom - 34., 13.5, TEXT_SUB, hint, w);
+        for (hit, [l, t, width, height], label) in settings_actions(lib, w) {
+            let rect = [x + l, t, width, height];
+            let hot = hover == Some(hit);
+            if let Hit::Tab(tab) = hit {
+                let active = tab == lib.settings_tab;
+                if active || hot {
+                    p.card(rect, if active { LIME_BG } else { SURFACE }, 10);
+                }
+                p.text_centered(
+                    rect,
+                    14.,
+                    if active { LIME } else { TEXT_SUB },
+                    label,
+                    active,
+                );
+                continue;
+            }
+            if hit == Hit::SensitivityTrack {
+                let start = rect[0] + 8.;
+                let span = width - 16.;
+                let filled = span * ((prefs.mouse_sensitivity - 0.1) / 2.9).clamp(0., 1.);
+                p.pill([start, t + 14., span, 4.], SURFACE_HOVER);
+                if filled > 0. {
+                    p.pill([start, t + 14., filled, 4.], LIME);
+                }
+                p.pill(
+                    [start + filled - 7., t + 9., 14., 14.],
+                    if hot { WHITE } else { LIME },
+                );
+                continue;
+            }
+            let on = match hit {
+                Hit::Sound => Some(!prefs.muted),
+                Hit::Peers => Some(!prefs.disable_peers),
+                Hit::Players => Some(prefs.show_players),
+                Hit::Fps => Some(prefs.show_fps),
+                Hit::HudChat => Some(prefs.hud_chat),
+                Hit::OverlayHint => Some(prefs.show_overlay_hint),
+                Hit::VoiceListen => Some(prefs.voice_listen),
+                Hit::VoiceSpeak => Some(prefs.voice_speak),
+                Hit::VoiceCompressor => Some(prefs.voice_compressor),
+                Hit::AutoMuteOvermuted => Some(prefs.auto_mute_overmuted),
+                Hit::LaunchOnStartup => Some(prefs.launch_on_startup),
+                Hit::StartMinimized => Some(prefs.start_minimized),
+                Hit::AutoCheckUpdates => Some(prefs.auto_check_updates),
+                Hit::AutoInstallUpdates => Some(prefs.auto_install_updates),
+                Hit::PrivacyOption("presence") => Some(prefs.show_presence),
+                Hit::PrivacyOption("messages") => Some(!prefs.disable_message_notices),
+                Hit::PrivacyOption("joins") => Some(!prefs.disable_join_notices),
+                _ => None,
+            };
+            let primary = matches!(hit, Hit::Settings | Hit::UpdateAction)
+                || (hit == Hit::TestMic && mic.active)
+                || (hit == Hit::Create && prefs.account().is_none());
+            let bg = match (primary, hot) {
+                (true, true) => LIME_HOVER,
+                (true, false) => LIME,
+                (false, true) => CARD_HOVER,
+                (false, false) => {
+                    if matches!(
+                        hit,
+                        Hit::SensitivityDown | Hit::SensitivityUp | Hit::ResetSensitivity
+                    ) {
+                        SURFACE
+                    } else {
+                        CARD_BG
+                    }
+                }
+            };
+            p.card(rect, bg, 10);
+            let left = x + l;
+            let end = left + width;
+            if let Some(on) = on {
+                let paused =
+                    hit == Hit::Peers && on && iris_games::store::bandwidth::is_sharing_paused();
+                p.text(
+                    left + 14.,
+                    t + 11.,
+                    14.,
+                    WHITE,
+                    label,
+                    width - if paused { 132. } else { 70. },
+                );
+                if paused {
+                    p.text(end - 112., t + 11., 14., WARN, "Paused", 60.);
+                }
+                p.pill(
+                    [end - 48., t + 10., 36., 20.],
+                    if on { LIME } else { 0xff655651 },
+                );
+                p.pill(
+                    [end - if on { 30. } else { 46. }, t + 12., 16., 16.],
+                    if on { NIGHT } else { WHITE },
+                );
+                continue;
+            }
+            match hit {
+                Hit::SelectProfile(i) => {
+                    let profile = &prefs.profiles[i];
+                    let selected = prefs.selected.as_ref() == Some(&profile.npub);
+                    p.placeholder(left + 10., t + 7., 26.);
+                    p.text(left + 46., t + 10., 15., WHITE, &profile.name, width - 154.);
+                    if selected {
+                        p.center_icon([end - 44., t, 40., height], 20., Icon::Check, LIME);
+                    } else {
+                        p.text_centered([end - 98., t, 96., height], 14., LIME, "Sign in", false);
+                    }
+                }
+                Hit::PrivacyOption(_) | Hit::MicMode | Hit::CycleMic => {
+                    let value = match hit {
+                        Hit::MicMode if prefs.mic_mode == "open" => "Always on",
+                        Hit::MicMode => "Push to talk (hold V)",
+                        Hit::CycleMic if prefs.mic_device_id.is_empty() => "System default",
+                        Hit::CycleMic => &prefs.mic_device_id,
+                        _ => prefs.requests.label(),
+                    };
+                    let vw = p.measure(14., value).min(width - 194.);
+                    p.text(left + 14., t + 11., 14., WHITE, label, width - vw - 56.);
+                    p.text(end - vw - 36., t + 11., 14., LIME, value, vw + 1.);
+                    p.center_icon([end - 32., t, 24., height], 12., Icon::Forward, MUTED);
+                }
+                _ => {
+                    let display = match hit {
+                        Hit::TestMic if mic.active => "Stop test",
+                        Hit::UpdateAction => update.action_label.as_deref().unwrap_or(label),
+                        Hit::UpdateSecondary => {
+                            update.secondary_action_label.as_deref().unwrap_or(label)
+                        }
+                        _ => label,
+                    };
+                    p.text_centered(
+                        rect,
+                        14.,
+                        if primary { NIGHT } else { WHITE },
+                        display,
+                        primary,
+                    );
+                }
+            }
+        }
+        let footer = if !lib.notice.is_empty() {
+            &lib.notice
+        } else {
+            lib.settings.warning.as_deref().unwrap_or(hint)
+        };
+        p.wrap_text(x, self.bottom - 48., 13., 17., TEXT_SUB, footer, w, 2);
     }
 
     fn draw_issue(
@@ -3345,5 +3297,140 @@ impl Layout {
             },
         );
         p.text_centered(can_r, 14.5, WHITE, "Cancel", false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+
+    #[test]
+    fn settings_fit_and_actions_match_at_minimum_size() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        crate::action(&mut lib, Hit::Account)?;
+        for _ in 0..7 {
+            crate::action(&mut lib, Hit::Create)?;
+        }
+        crate::action(&mut lib, Hit::ProfilePage(1))?;
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        for hit in [
+            Hit::Tab(SettingsTab::Profiles),
+            Hit::Tab(SettingsTab::Games),
+            Hit::Tab(SettingsTab::Voice),
+            Hit::Tab(SettingsTab::System),
+            Hit::Tab(SettingsTab::Privacy),
+        ] {
+            crate::action(&mut lib, hit)?;
+            for size in [(680, 460), (940, 560), (1440, 900)] {
+                let layout = Layout::new(size, &lib);
+                if hit == Hit::Tab(SettingsTab::Games) {
+                    let [x, y, w, _] = layout.hit_rect(Hit::SensitivityTrack).unwrap();
+                    assert_eq!(
+                        layout.hit(x + 1., y + 10., &lib),
+                        Some(Hit::SetSensitivity(2))
+                    );
+                    assert_eq!(
+                        layout.hit(x + w - 1., y + 10., &lib),
+                        Some(Hit::SetSensitivity(60))
+                    );
+                }
+                for (i, &(target, [x, y, w, h])) in layout.hits.iter().enumerate() {
+                    assert!(
+                        x >= 0. && y >= 0. && x + w <= layout.win_w && y + h <= layout.win_h - 48.,
+                        "{target:?}"
+                    );
+                    assert_eq!(layout.hit_at(x + w / 2., y + h / 2.), Some(target));
+                    for &(other, [a, b, c, d]) in &layout.hits[..i] {
+                        assert!(
+                            x >= a + c || y >= b + d || x + w <= a || y + h <= b,
+                            "{target:?} overlaps {other:?}"
+                        );
+                    }
+                }
+                let frame = layout.frame(
+                    &lib,
+                    &font,
+                    &MenuState {
+                        mini: None,
+                        loading: None,
+                        mic_test: Default::default(),
+                        covers: &HashMap::new(),
+                        hover: None,
+                    },
+                );
+                assert!(
+                    frame
+                        .hud
+                        .iter()
+                        .any(|cmd| matches!(cmd,Hud::Text{text,..} if text=="Done"))
+                );
+            }
+        }
+        crate::action(&mut lib, Hit::Tab(SettingsTab::Profiles))?;
+        crate::action(&mut lib, Hit::SelectProfile(4))?;
+        assert_eq!(
+            lib.settings.prefs.selected.as_ref(),
+            Some(&lib.settings.prefs.profiles[4].npub)
+        );
+        crate::action(&mut lib, Hit::Players)?;
+        crate::action(&mut lib, Hit::Fps)?;
+        crate::action(&mut lib, Hit::SensitivityUp)?;
+        crate::action(&mut lib, Hit::ResetSensitivity)?;
+        assert!(!lib.settings.prefs.show_players && lib.settings.prefs.show_fps);
+        assert_eq!(lib.settings.prefs.mouse_sensitivity, 1.);
+        Ok(())
+    }
+
+    #[test]
+    fn graphics_progress_keeps_navigation_and_cancel_without_underlying_play_targets() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let lib = Library::new(dir.path().join("library"), true)?;
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        for width in [680, 900, 940, 1024, 1440] {
+            let layout = Layout::with_state((width, 460), &lib, true, false);
+            assert!(
+                layout.top_bar.capsule[0] + layout.top_bar.capsule[2] <= layout.top_bar.search[0]
+            );
+            assert!(layout.hit_rect(Hit::Play(0)).is_none());
+            assert!(layout.hit_rect(Hit::CancelLoad).is_some());
+            let loading = LoadingView {
+                title: "Starting Star Catch…".into(),
+                stage: "Preparing graphics…".into(),
+                fraction: Some(0.625),
+                detail: String::new(),
+                elapsed_secs: 2.,
+            };
+            let frame = layout.frame(
+                &lib,
+                &font,
+                &MenuState {
+                    mini: None,
+                    loading: Some(&loading),
+                    mic_test: Default::default(),
+                    covers: &HashMap::new(),
+                    hover: None,
+                },
+            );
+            for label in [
+                "Preparing graphics…",
+                "Starting Star Catch…",
+                "63%",
+                "Cancel",
+                "Store",
+                "Library",
+            ] {
+                assert!(
+                    frame
+                        .hud
+                        .iter()
+                        .any(|cmd| matches!(cmd,Hud::Text{text,..} if text==label)),
+                    "missing {label}"
+                );
+            }
+        }
+        Ok(())
     }
 }

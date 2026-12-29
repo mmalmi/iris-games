@@ -441,6 +441,7 @@ impl Studio {
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: GameShaders,
+        progress: &super::ShaderProgress,
     ) -> Option<Self> {
         if device.limits().max_storage_buffers_per_shader_stage < 2
             || device_lost.load(Ordering::Acquire)
@@ -487,6 +488,7 @@ impl Studio {
             output,
             shaders,
             uniform_bytes,
+            progress,
         );
         let val_err = pollster::block_on(device.pop_error_scope());
         let oom_err = pollster::block_on(device.pop_error_scope());
@@ -519,6 +521,7 @@ impl Studio {
         output: gpu::TextureFormat,
         shaders: GameShaders,
         uniform_bytes: usize,
+        progress: &super::ShaderProgress,
     ) -> Option<Self> {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
@@ -624,6 +627,7 @@ impl Studio {
             output,
             &shaders,
             pipeline_cache.as_ref(),
+            progress,
         )?;
         if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
             && !device_lost.load(Ordering::Acquire)

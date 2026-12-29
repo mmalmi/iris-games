@@ -224,7 +224,24 @@ impl Chat {
             .extend(text.chars().filter(|c| !c.is_control()).take(remaining));
     }
 
-    pub fn frame(&self, lib: &Library, (width, height): (u32, u32), font: &Font) -> Frame {
+    pub fn frame(
+        &self,
+        lib: &Library,
+        (width, height): (u32, u32),
+        font: &Font,
+        players: &[iris_games::net::roster::PlayerRow],
+    ) -> Frame {
+        let portrait = |p: &mut Line<'_>, key: &str, x, y, side| {
+            if let Some((index, player)) = players
+                .iter()
+                .enumerate()
+                .find(|(_, player)| player.pubkey.as_deref() == Some(key))
+            {
+                p.portrait(index, player, x, y, side);
+            } else {
+                p.placeholder(x, y, side);
+            }
+        };
         let (w, h) = (width as f32, height as f32);
         let mut p = Line {
             font,
@@ -260,9 +277,10 @@ impl Chat {
             } else {
                 "Offline"
             };
-            p.text(46., y + 4., 16., WHITE, &row.name, 190.);
+            portrait(&mut p, &row.key, 40., y + 7., 32.);
+            p.text(82., y + 4., 16., WHITE, &row.name, 156.);
             p.text(
-                46.,
+                82.,
                 y + 24.,
                 13.,
                 if row.request || !row.online {
@@ -271,11 +289,12 @@ impl Chat {
                     LIME
                 },
                 detail,
-                190.,
+                156.,
             );
         }
         if let Some(row) = rows.iter().find(|r| Some(&r.key) == self.selected.as_ref()) {
-            p.text(274., 87., 19., WHITE, &row.name, w - 318.);
+            portrait(&mut p, &row.key, 274., 84., 30.);
+            p.text(314., 87., 19., WHITE, &row.name, w - 358.);
             let mut lines = Vec::new();
             for msg in row.messages.iter().rev() {
                 let clock = format_chat_clock(msg.created_at)

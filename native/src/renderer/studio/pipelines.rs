@@ -227,6 +227,7 @@ impl StudioPipelines {
         output: gpu::TextureFormat,
         shaders: &GameShaders,
         pipeline_cache: Option<&gpu::PipelineCache>,
+        progress: &crate::renderer::ShaderProgress,
     ) -> Option<Self> {
         let module = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("iris.gpu.v1 world"),
@@ -1003,6 +1004,7 @@ impl StudioPipelines {
         jobs.push((20, Box::new(|| make_post("tent", hdr_rgb, None))));
         jobs.push((21, Box::new(|| make_post("bright", hdr_rgb, None))));
 
+        progress.begin(jobs.len());
         let workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(1, 8)
@@ -1017,6 +1019,7 @@ impl StudioPipelines {
                 }
                 let pipe = job();
                 results.lock().unwrap()[slot] = Some(pipe);
+                progress.finish_pipeline();
             }
         } else {
             std::thread::scope(|s| {
@@ -1030,6 +1033,7 @@ impl StudioPipelines {
                             let Some((slot, job)) = next else { break };
                             let pipe = job();
                             results.lock().unwrap()[slot] = Some(pipe);
+                            progress.finish_pipeline();
                         }
                     });
                 }
