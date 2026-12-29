@@ -41,6 +41,7 @@ const EPOCH_TICK_MS: u64 = 50;
 const EPOCH_TICK: Duration = Duration::from_millis(EPOCH_TICK_MS);
 const EPOCH_STEP_TICKS: u64 = 2;
 const QUANTUM: Duration = Duration::from_millis(50);
+const SAVE_TIMEOUT: Duration = Duration::from_secs(2);
 const SIM_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 const STEP_POINTER_LOCK: u32 = 1 << 1;
@@ -52,6 +53,7 @@ const INPUT_QUIT: u32 = 1 << 5;
 struct ControlState {
     paused: bool,
     cancelled: bool,
+    save_deadline: Option<Instant>,
     engine: Option<Engine>,
 }
 
@@ -63,6 +65,15 @@ struct Control {
 #[derive(Clone)]
 pub struct CancelToken {
     inner: Arc<Control>,
+}
+
+struct SaveDeadlineGuard<'a>(&'a CancelToken);
+
+impl Drop for SaveDeadlineGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.0.inner.state.lock().unwrap();
+        guard.save_deadline = None;
+    }
 }
 
 impl Default for CancelToken {
@@ -78,6 +89,7 @@ impl CancelToken {
                 state: Mutex::new(ControlState {
                     paused: false,
                     cancelled: false,
+                    save_deadline: None,
                     engine: None,
                 }),
                 wake: Condvar::new(),
@@ -129,6 +141,13 @@ impl CancelToken {
         Ok(())
     }
 
+    fn begin_bounded_save(&self, deadline: Instant) -> SaveDeadlineGuard<'_> {
+        let mut guard = self.inner.state.lock().unwrap();
+        guard.save_deadline = Some(deadline);
+        self.inner.wake.notify_all();
+        SaveDeadlineGuard(self)
+    }
+
     fn prepare_call(&self, store: &mut Store<StoreLimits>) -> Result<()> {
         let mut guard = self.inner.state.lock().unwrap();
         while guard.paused && !guard.cancelled {
@@ -136,6 +155,21 @@ impl CancelToken {
         }
         if guard.cancelled {
             bail!("Game stopped");
+        }
+        store.set_epoch_deadline(EPOCH_STEP_TICKS);
+        Ok(())
+    }
+
+    fn prepare_save_call(&self, store: &mut Store<StoreLimits>, bounded: bool) -> Result<()> {
+        if !bounded {
+            return self.prepare_call(store);
+        }
+        let guard = self.inner.state.lock().unwrap();
+        if guard.cancelled {
+            bail!("Game stopped");
+        }
+        if guard.save_deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("Game save timed out");
         }
         store.set_epoch_deadline(EPOCH_STEP_TICKS);
         Ok(())
@@ -328,6 +362,12 @@ impl Core {
         let ctrl = cancel.inner.clone();
         store.epoch_deadline_callback(move |_store| {
             let mut guard = ctrl.state.lock().unwrap();
+            if let Some(deadline) = guard.save_deadline {
+                if guard.cancelled || Instant::now() >= deadline {
+                    return Ok(UpdateDeadline::Interrupt);
+                }
+                return Ok(UpdateDeadline::Continue(EPOCH_STEP_TICKS));
+            }
             while guard.paused && !guard.cancelled {
                 guard = ctrl.wake.wait(guard).unwrap();
             }
@@ -530,18 +570,22 @@ impl Core {
         Ok((step_flags, data.len(), self.net_in_cap, self.io_in_cap))
     }
 
-    fn execute_save(&mut self) -> Result<Option<Vec<u8>>> {
+    fn execute_save(&mut self, bounded: bool) -> Result<Option<Vec<u8>>> {
         let Some(ref write) = self.write_save else {
             return Ok(None);
         };
-        let len = run_call(
-            &mut self.store,
-            &self.engine,
-            &self.cancel,
-            write,
-            (),
-            "Game save failed",
-        )? as usize;
+        self.cancel.prepare_save_call(&mut self.store, bounded)?;
+        let _guard = EpochGuard::enter(&self.engine);
+        let len = write.call(&mut self.store, ()).map_err(|e| {
+            if bounded
+                && e.downcast_ref::<Trap>() == Some(&Trap::Interrupt)
+                && !self.cancel.is_cancelled()
+            {
+                anyhow!("Game save timed out")
+            } else {
+                wasm_err(e, "Game save failed")
+            }
+        })? as usize;
         let mem = self.memory.data(&self.store);
         let h = abi::header(mem, self.header)?;
         ensure!(len <= h[21] as usize, "Save output overflow");
@@ -591,7 +635,9 @@ struct StepRequest {
 
 enum WorkerCmd {
     Step(Box<StepRequest>),
-    Save,
+    Save {
+        bounded: bool,
+    },
     DeliverAsset {
         slot: u32,
         bytes: Vec<u8>,
@@ -781,7 +827,7 @@ impl Runtime {
             return false;
         }
         let mut guard = self.channel.state.lock().unwrap();
-        guard.cmd = Some(WorkerCmd::Save);
+        guard.cmd = Some(WorkerCmd::Save { bounded: false });
         self.busy = Some(BusyOp::Save {
             started: Instant::now(),
         });
@@ -804,7 +850,15 @@ impl Runtime {
         });
         self.channel.cmd_ready.notify_one();
         while guard.reply.is_none() {
-            guard = self.channel.reply_ready.wait(guard).unwrap();
+            if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                bail!("Simulation thread stopped unexpectedly");
+            }
+            let (next, _) = self
+                .channel
+                .reply_ready
+                .wait_timeout(guard, Duration::from_millis(25))
+                .unwrap();
+            guard = next;
         }
         match guard.reply.take() {
             Some(WorkerReply::DeliverAsset(res)) => {
@@ -948,17 +1002,34 @@ impl Runtime {
     }
 
     pub fn save(&mut self) -> Result<Option<Vec<u8>>> {
+        self.save_with_timeout(SAVE_TIMEOUT)
+    }
+
+    pub(crate) fn save_with_timeout(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>> {
         if let Some(res) = self.completed_save.take() {
             return res;
         }
         if self.busy.is_some() || self.cancel.is_cancelled() {
             return Ok(None);
         }
+        let deadline = Instant::now() + timeout;
+        let _deadline_guard = self.cancel.begin_bounded_save(deadline);
         let mut guard = self.channel.state.lock().unwrap();
-        guard.cmd = Some(WorkerCmd::Save);
+        guard.cmd = Some(WorkerCmd::Save { bounded: true });
         self.channel.cmd_ready.notify_one();
         while guard.reply.is_none() {
-            guard = self.channel.reply_ready.wait(guard).unwrap();
+            if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                bail!("Simulation thread stopped unexpectedly");
+            }
+            if Instant::now() >= deadline {
+                self.engine.increment_epoch();
+            }
+            let (next, _) = self
+                .channel
+                .reply_ready
+                .wait_timeout(guard, Duration::from_millis(25))
+                .unwrap();
+            guard = next;
         }
         match guard.reply.take() {
             Some(WorkerReply::Save(res)) => res,
@@ -994,6 +1065,9 @@ impl Drop for Runtime {
                 drop(guard);
                 let mut spins = 0u32;
                 loop {
+                    if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                        break;
+                    }
                     engine.increment_epoch();
                     let g = chan.state.lock().unwrap();
                     if g.reply.is_some() {
@@ -1126,7 +1200,7 @@ fn sim_loop(mut core: Core, channel: Arc<WorkerChannel>) {
                     frame: Box::new(frame),
                 }
             }
-            WorkerCmd::Save => WorkerReply::Save(core.execute_save()),
+            WorkerCmd::Save { bounded } => WorkerReply::Save(core.execute_save(bounded)),
             WorkerCmd::DeliverAsset { slot, bytes } => {
                 WorkerReply::DeliverAsset(core.execute_deliver_asset(slot, &bytes))
             }

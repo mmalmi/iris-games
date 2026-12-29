@@ -8,10 +8,19 @@ pub struct Playback(AudioStreamWithCallback<Sink>);
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        // Stop new calls and let an in-flight callback return before SDL's
-        // Rust wrapper drops its callback data.
+        // Stop new calls and atomically detach the stream callback before SDL's
+        // Rust wrapper frees its callback userdata ahead of SDL_DestroyAudioStream.
         let _ = self.0.pause();
-        drop(self.0.lock());
+        // SAFETY: `self.0.raw()` is a live stream owned by `self.0`. Clearing
+        // the get-callback acquires the stream lock, waits for any in-flight
+        // callback to finish, and prevents future callbacks from observing freed data.
+        unsafe {
+            sdl3::sys::audio::SDL_SetAudioStreamGetCallback(
+                self.0.raw(),
+                None,
+                std::ptr::null_mut(),
+            );
+        }
     }
 }
 

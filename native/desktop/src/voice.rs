@@ -552,7 +552,16 @@ struct ActiveCapture(AudioStreamWithCallback<CaptureSink>);
 impl Drop for ActiveCapture {
     fn drop(&mut self) {
         let _ = self.0.pause();
-        drop(self.0.lock());
+        // SAFETY: `self.0.raw()` is a live stream owned by `self.0`. Clearing
+        // the put-callback locks the stream so any in-flight capture callback
+        // returns before `AudioStreamWithCallback::drop` frees its userdata.
+        unsafe {
+            sdl3::sys::audio::SDL_SetAudioStreamPutCallback(
+                self.0.raw(),
+                None,
+                std::ptr::null_mut(),
+            );
+        }
     }
 }
 
@@ -561,7 +570,16 @@ struct ActivePlayback(AudioStreamWithCallback<PlaybackSink>);
 impl Drop for ActivePlayback {
     fn drop(&mut self) {
         let _ = self.0.pause();
-        drop(self.0.lock());
+        // SAFETY: `self.0.raw()` is a live stream owned by `self.0`. Clearing
+        // the get-callback locks the stream so any in-flight playback callback
+        // returns before `AudioStreamWithCallback::drop` frees its userdata.
+        unsafe {
+            sdl3::sys::audio::SDL_SetAudioStreamGetCallback(
+                self.0.raw(),
+                None,
+                std::ptr::null_mut(),
+            );
+        }
     }
 }
 

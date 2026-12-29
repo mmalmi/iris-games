@@ -2123,4 +2123,39 @@ mod tests {
         assert!(token.is_cancelled());
         Ok(())
     }
+
+    #[test]
+    fn paused_solo_game_saves_and_quits_cleanly() -> Result<()> {
+        let saves = tempfile::tempdir()?;
+        let module = guest(
+            r#"(i32.store (i32.const 80) (i32.const 768))
+               (i32.store (i32.const 84) (i32.const 4))
+               (i32.store (i32.const 768) (i32.const 0x56415321))"#,
+            "",
+            r#"(func (export "write_save") (result i32) i32.const 4)"#,
+        );
+        let files = BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"PausedQuit","objective":"Test"}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]);
+        let pkg = Package::from_files(files)?;
+        let id = pkg.id.clone();
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let _ = player.step(&[0u8; 128], 16.0)?;
+        // Opening the Shift+Tab overlay pauses solo simulation before Quit calls save().
+        player.set_paused(true);
+        let started = Instant::now();
+        player.save()?;
+        drop(player);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "paused quit took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(std::fs::read(saves.path().join(&id))?, b"!SAV");
+        Ok(())
+    }
 }

@@ -2285,6 +2285,7 @@ fn main() -> Result<()> {
             docked = false;
             voice.stop_all();
             if let Some(mut g) = game.take() {
+                g.audio = None;
                 g.player.deactivate_host_autostart();
                 let result = g.player.save();
                 if let Err(e) = result {
@@ -2352,6 +2353,7 @@ fn main() -> Result<()> {
                                 docked = false;
                                 voice.stop_all();
                                 if let Some(mut old) = game.take() {
+                                    old.audio = None;
                                     old.player.deactivate_host_autostart();
                                     let _ = old.player.save();
                                 }
@@ -2523,6 +2525,7 @@ fn main() -> Result<()> {
             } else {
                 voice.stop_all();
                 if docked && let Some(mut prev) = game.take() {
+                    prev.audio = None;
                     prev.player.deactivate_host_autostart();
                     let _ = prev.player.save();
                     docked = false;
@@ -2982,6 +2985,43 @@ fn main() -> Result<()> {
                             || net_status.as_ref().is_none_or(|s| s.peer_count == 0)
                             || smoke_started.elapsed() > Duration::from_secs(30)
                         {
+                            // Exercise the real paused-overlay quit path (pause -> save -> drop ->
+                            // clear_game -> Library frame) on solo smoke runs so quit hangs regress loudly.
+                            if smoke_mode.is_empty() && !smoke_wait_peer && net_status.is_none() {
+                                active.overlay(Page::Menu);
+                                active.player.set_paused(true);
+                                voice.stop_all();
+                                if let Some(mut g) = game.take() {
+                                    g.audio = None;
+                                    g.player.deactivate_host_autostart();
+                                    g.player.save()?;
+                                }
+                                window.set_title("Iris Games")?;
+                                mouse.set_relative_mouse_mode(&window, false);
+                                presenter.renderer().clear_game();
+                                let (rw, rh) = render_extent(true, (w, h), true);
+                                if size.0 > 0 && size.1 > 0 && rw > 0 && rh > 0 {
+                                    let layout = Layout::with_state(size, &lib, false, false, false);
+                                    let mut lib_frame = layout.frame(
+                                        &lib,
+                                        &font,
+                                        &menu::MenuState {
+                                            mini: None,
+                                            loading: None,
+                                            mic_test: menu::MicTestInfo {
+                                                active: false,
+                                                level: 0.0,
+                                                no_signal: false,
+                                                error: None,
+                                            },
+                                            covers: &cover_cache.slots,
+                                            hover: None,
+                                            fullscreen: false,
+                                        },
+                                    );
+                                    presenter.present(&mut events, &mut lib_frame, rw, rh, last_dpr)?;
+                                }
+                            }
                             break;
                         }
                     }
@@ -3161,6 +3201,7 @@ fn main() -> Result<()> {
         if quit_game {
             voice.stop_all();
             if let Some(mut g) = game.take() {
+                g.audio = None;
                 g.player.deactivate_host_autostart();
                 let result = g.player.save();
                 lib.home()?;
@@ -3176,7 +3217,8 @@ fn main() -> Result<()> {
         }
     }
     if let Some(mut game) = game {
-        game.player.save()?;
+        game.audio = None;
+        let _ = game.player.save();
     }
     if smoke && smoke_frames != 15 {
         bail!("Incomplete game smoke test")

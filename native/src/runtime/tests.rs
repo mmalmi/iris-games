@@ -442,6 +442,80 @@ fn slow_and_stuck_games_yield_pause_and_cancel_cleanly() -> Result<()> {
 }
 
 #[test]
+fn save_succeeds_while_paused_and_times_out_if_write_save_hangs() -> Result<()> {
+    // 1. Opening the Shift+Tab overlay pauses a solo game; quitting calls save()
+    // while paused and must persist bytes promptly instead of deadlocking.
+    let saveable = guest(
+        r#"(i32.store (i32.const 80) (i32.const 768))
+           (i32.store (i32.const 84) (i32.const 4))
+           (i32.store (i32.const 768) (i32.const 0x44434241))"#,
+        "",
+        r#"(func (export "write_save") (result i32) i32.const 4)"#,
+    );
+    let mut game = run(&saveable)?;
+    game.step(&[0; 128], 16.0, |_| vec![])?;
+    game.set_paused(true);
+    let started = Instant::now();
+    let saved = game.save()?.expect("paused save should return bytes");
+    assert_eq!(saved, b"ABCD");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "paused save took {:?}",
+        started.elapsed()
+    );
+    drop(game);
+
+    // 2. A write_save that runs across multiple epoch ticks while paused must still
+    // finish without stalling inside epoch_deadline_callback.
+    let slow_save = guest(
+        r#"(i32.store (i32.const 80) (i32.const 768))
+           (i32.store (i32.const 84) (i32.const 4))
+           (i32.store (i32.const 768) (i32.const 0x214b4f21))"#,
+        "",
+        r#"(func (export "write_save") (result i32)
+            (local $i i32)
+            (loop $l
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $l (i32.lt_u (local.get $i) (i32.const 4000000))))
+            i32.const 4)"#,
+    );
+    let mut slow_game = run(&slow_save)?;
+    slow_game.set_paused(true);
+    assert_eq!(
+        slow_game
+            .save_with_timeout(Duration::from_secs(2))?
+            .as_deref(),
+        Some(b"!OK!".as_slice())
+    );
+    drop(slow_game);
+
+    // 3. An infinite loop inside write_save while paused must time out promptly
+    // so quitting the game never freezes the desktop app.
+    let stuck_save = guest(
+        "(i32.store (i32.const 80) (i32.const 768)) (i32.store (i32.const 84) (i32.const 4))",
+        "",
+        r#"(func (export "write_save") (result i32) (loop br 0) i32.const 0)"#,
+    );
+    let mut hung = run(&stuck_save)?;
+    hung.set_paused(true);
+    let started = Instant::now();
+    let err = hung
+        .save_with_timeout(Duration::from_millis(120))
+        .expect_err("infinite write_save must time out");
+    assert!(
+        format!("{err:#}").contains("timed out"),
+        "expected timeout error, got {err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "timed-out save took {:?}",
+        started.elapsed()
+    );
+    drop(hung);
+    Ok(())
+}
+
+#[test]
 fn quit_and_menu_flags_require_fresh_host_input() -> Result<()> {
     // Always return STEP_RENDER | STEP_OPEN_MULTIPLAYER | STEP_QUIT (25), even
     // after tampering with the guest's writable copy of the input packet.
