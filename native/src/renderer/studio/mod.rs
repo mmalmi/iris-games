@@ -17,8 +17,29 @@ use crate::runtime::lighting::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use wgpu::{self as gpu};
+
+pub(super) struct CachedPipelines {
+    shaders: GameShaders,
+    hdr_rgb: gpu::TextureFormat,
+    output: gpu::TextureFormat,
+    pipes: Arc<StudioPipelines>,
+}
+
+impl CachedPipelines {
+    fn matches(
+        &self,
+        shaders: &GameShaders,
+        hdr_rgb: gpu::TextureFormat,
+        output: gpu::TextureFormat,
+    ) -> bool {
+        self.hdr_rgb == hdr_rgb && self.output == output && self.shaders == *shaders
+    }
+}
 
 const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -441,7 +462,7 @@ pub(super) struct Studio {
     spot_lamp_view: gpu::TextureView,
     spot_lamp_size: u32,
     lamps: usize,
-    pipes: StudioPipelines,
+    pipes: Arc<StudioPipelines>,
     depth_group: gpu::BindGroup,
     skin_depth_group: Option<gpu::BindGroup>,
     targets: Option<Targets>,
@@ -476,7 +497,7 @@ pub(super) struct Studio {
 }
 
 impl Studio {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn new(
         device: &gpu::Device,
         queue: &gpu::Queue,
@@ -487,6 +508,33 @@ impl Studio {
         output: gpu::TextureFormat,
         shaders: GameShaders,
         progress: &super::ShaderProgress,
+    ) -> Option<Self> {
+        Self::new_with_cache(
+            device,
+            queue,
+            device_lost,
+            adapter_info,
+            cache_dir,
+            hdr_rgb,
+            output,
+            shaders,
+            progress,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_cache(
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        device_lost: &AtomicBool,
+        adapter_info: &gpu::AdapterInfo,
+        cache_dir: Option<&Path>,
+        hdr_rgb: gpu::TextureFormat,
+        output: gpu::TextureFormat,
+        shaders: GameShaders,
+        progress: &super::ShaderProgress,
+        cache: Option<&Mutex<Option<CachedPipelines>>>,
     ) -> Option<Self> {
         if device.limits().max_storage_buffers_per_shader_stage < 2
             || device_lost.load(Ordering::Acquire)
@@ -520,6 +568,14 @@ impl Studio {
         if 80 + uniform_bytes > device.limits().max_uniform_buffer_binding_size as usize {
             return None;
         }
+        let reused_pipes = cache.and_then(|slot| {
+            let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .filter(|entry| entry.matches(&shaders, hdr_rgb, output))
+                .map(|entry| Arc::clone(&entry.pipes))
+        });
+        let was_reused = reused_pipes.is_some();
         device.push_error_scope(gpu::ErrorFilter::Internal);
         device.push_error_scope(gpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(gpu::ErrorFilter::Validation);
@@ -533,6 +589,7 @@ impl Studio {
             output,
             shaders,
             uniform_bytes,
+            reused_pipes,
             progress,
         );
         let val_err = pollster::block_on(device.pop_error_scope());
@@ -552,7 +609,23 @@ impl Studio {
             }
             return None;
         }
+        if let (Some(studio), Some(slot)) = (result.as_ref(), cache)
+            && !was_reused
+        {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(CachedPipelines {
+                shaders: studio.shaders.clone(),
+                hdr_rgb,
+                output,
+                pipes: Arc::clone(&studio.pipes),
+            });
+        }
         result
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn pipes_ptr(&self) -> usize {
+        Arc::as_ptr(&self.pipes) as usize
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -566,6 +639,7 @@ impl Studio {
         output: gpu::TextureFormat,
         shaders: GameShaders,
         uniform_bytes: usize,
+        reused_pipes: Option<Arc<StudioPipelines>>,
         progress: &super::ShaderProgress,
     ) -> Option<Self> {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
@@ -663,31 +737,38 @@ impl Studio {
         let spot_lamp = tex2d(device, spot_lamp_size, spot_lamp_size, DEPTH, 1);
         let spot_lamp_view = spot_lamp.create_view(&Default::default());
 
-        let (pipeline_cache, cache_path, initial_cache_len) =
-            open_pipeline_cache(device, adapter_info, cache_dir);
-        let pipes = StudioPipelines::build(
-            device,
-            device_lost,
-            hdr_rgb,
-            output,
-            &shaders,
-            pipeline_cache.as_ref(),
-            progress,
-        )?;
-        if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
-            && !device_lost.load(Ordering::Acquire)
-            && let Some(data) = cache.get_data()
-            && !data.is_empty()
-            && data.len() as u64 <= MAX_PIPELINE_CACHE_BYTES
-            && data.len() != initial_cache_len
-        {
-            std::thread::Builder::new()
-                .name("iris-vk-cache-save".into())
-                .spawn(move || {
-                    let _ = persist_pipeline_cache(&path, &data);
-                })
-                .ok();
-        }
+        let pipes = if let Some(cached) = reused_pipes {
+            progress.begin(1);
+            progress.finish_pipeline();
+            cached
+        } else {
+            let (pipeline_cache, cache_path, initial_cache_len) =
+                open_pipeline_cache(device, adapter_info, cache_dir);
+            let built = StudioPipelines::build(
+                device,
+                device_lost,
+                hdr_rgb,
+                output,
+                &shaders,
+                pipeline_cache.as_ref(),
+                progress,
+            )?;
+            if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
+                && !device_lost.load(Ordering::Acquire)
+                && let Some(data) = cache.get_data()
+                && !data.is_empty()
+                && data.len() as u64 <= MAX_PIPELINE_CACHE_BYTES
+                && data.len() != initial_cache_len
+            {
+                std::thread::Builder::new()
+                    .name("iris-vk-cache-save".into())
+                    .spawn(move || {
+                        let _ = persist_pipeline_cache(&path, &data);
+                    })
+                    .ok();
+            }
+            Arc::new(built)
+        };
         let depth_group = Self::make_depth_group(
             device,
             &pipes.shadow_scene_layout,

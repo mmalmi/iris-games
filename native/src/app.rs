@@ -356,6 +356,12 @@ pub fn resolve_with_progress(
     })
 }
 
+struct StartedRuntime {
+    engine: Runtime,
+    lazy_assets: LazyAssets,
+    pending: Vec<Texture>,
+}
+
 pub struct Player {
     package: Option<Package>,
     shaders: Option<crate::runtime::lighting::GameShaders>,
@@ -376,6 +382,7 @@ pub struct Player {
     profiles: profiles::Profiles,
     cancel: CancelToken,
     engine: Option<Runtime>,
+    starting: Option<std::sync::mpsc::Receiver<Result<StartedRuntime>>>,
     save_path: PathBuf,
     network: Option<Session>,
     host_lease: Option<HostLease>,
@@ -587,6 +594,7 @@ impl Player {
             permissions,
             cancel,
             engine: None,
+            starting: None,
             save_path,
             network,
             host_lease,
@@ -725,38 +733,40 @@ impl Player {
         ensure!(data.len() <= 4 * 1024 * 1024, "Oversized save");
         Ok(Some(data))
     }
-    fn start(&mut self, seed: u32, role: u32) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn build_runtime(
+        package: Package,
+        save_path: &Path,
+        saves_dir: &Path,
+        package_id: &str,
+        host_config: Option<Vec<u8>>,
+        resumed_host_save: bool,
+        seed: u32,
+        role: u32,
+        cancel: CancelToken,
+    ) -> Result<StartedRuntime> {
         // A shared room must not receive the player's local single-player save.
         // Only a solo game reads the private save; a resumed host session reads
         // its own isolated `.host.save` file.
         let save = if role == 0 {
-            Self::read_save_file(&self.save_path)?
+            Self::read_save_file(save_path)?
         } else if role == 1 {
-            if let Some(cfg) = self.host_config.clone() {
+            if let Some(cfg) = host_config {
                 Some(cfg)
-            } else if self.resumed_host_save {
-                Self::read_save_file(&host_session::host_save_path(
-                    &self.saves_dir,
-                    &self.package_id,
-                ))?
+            } else if resumed_host_save {
+                Self::read_save_file(&host_session::host_save_path(saves_dir, package_id))?
             } else {
                 None
             }
         } else {
             None
         };
-        let package = self.package.as_ref().context("Game already started")?;
         let source = package.source();
-        let (assets, textures) = package.assets()?;
-        self.pending = textures;
-        let cache_dir = self
-            .saves_dir
+        let (assets, pending) = package.assets()?;
+        let cache_dir = saves_dir
             .parent()
             .map(|root| root.join("Cache").join("wasm"));
-        if self.engine.take().is_some() {
-            self.cancel = CancelToken::new();
-        }
-        self.engine = Some(Runtime::with_options(
+        let engine = Runtime::with_options(
             source,
             seed,
             &assets,
@@ -764,11 +774,89 @@ impl Player {
             role,
             package.manifest.memory_mib,
             cache_dir.as_deref(),
-            self.cancel.clone(),
-        )?);
+            cancel,
+        )?;
         // The guest owns the loaded packs now. Keep only lazy assets and the running instance.
-        self.lazy_assets = self.package.take().unwrap().into_lazy_assets();
+        let lazy_assets = package.into_lazy_assets();
+        Ok(StartedRuntime {
+            engine,
+            lazy_assets,
+            pending,
+        })
+    }
+    fn start(&mut self, seed: u32, role: u32) -> Result<()> {
+        let package = self.package.take().context("Game already started")?;
+        if self.engine.take().is_some() {
+            self.cancel = CancelToken::new();
+        }
+        let started = Self::build_runtime(
+            package,
+            &self.save_path,
+            &self.saves_dir,
+            &self.package_id,
+            self.host_config.clone(),
+            self.resumed_host_save,
+            seed,
+            role,
+            self.cancel.clone(),
+        )?;
+        self.pending = started.pending;
+        self.engine = Some(started.engine);
+        self.lazy_assets = started.lazy_assets;
         Ok(())
+    }
+    /// Compile/load and initialize the multiplayer WASM runtime off the UI thread
+    /// once the network session connects, so large `.cwasm` loads or cold compiles
+    /// never freeze the desktop/mobile event loop.
+    fn poll_or_begin_start(&mut self, seed: u32, role: u32) -> Result<bool> {
+        if let Some(rx) = &self.starting {
+            match rx.try_recv() {
+                Ok(Ok(started)) => {
+                    self.starting = None;
+                    self.pending = started.pending;
+                    self.engine = Some(started.engine);
+                    self.lazy_assets = started.lazy_assets;
+                    return Ok(true);
+                }
+                Ok(Err(err)) => {
+                    self.starting = None;
+                    return Err(err);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.starting = None;
+                    bail!("Game startup interrupted");
+                }
+            }
+        }
+        let package = self.package.take().context("Game already started")?;
+        let save_path = self.save_path.clone();
+        let saves_dir = self.saves_dir.clone();
+        let package_id = self.package_id.clone();
+        let host_config = self.host_config.clone();
+        let resumed_host_save = self.resumed_host_save;
+        let cancel = self.cancel.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("iris-sim-start".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let res = Self::build_runtime(
+                    package,
+                    &save_path,
+                    &saves_dir,
+                    &package_id,
+                    host_config,
+                    resumed_host_save,
+                    seed,
+                    role,
+                    cancel,
+                );
+                let _ = tx.send(res);
+            })
+            .context("Failed to start game initialization thread")?;
+        self.starting = Some(rx);
+        Ok(false)
     }
 
     pub fn set_permissions(&mut self, permissions: GamePermissions) {
@@ -1240,8 +1328,11 @@ impl Player {
         }
         Ok(())
     }
+    pub fn is_starting(&self) -> bool {
+        self.starting.is_some()
+    }
     pub fn is_stepping(&self) -> bool {
-        self.engine.as_ref().is_some_and(Runtime::is_stepping)
+        self.starting.is_some() || self.engine.as_ref().is_some_and(Runtime::is_stepping)
     }
     pub fn busy_elapsed(&self) -> Option<Duration> {
         self.engine.as_ref().and_then(Runtime::busy_elapsed)
@@ -1332,8 +1423,9 @@ impl Player {
                     return Ok(());
                 }
             } else {
-                if self.engine.is_none() {
-                    self.start(status.seed, status.role)?
+                if self.engine.is_none() && !self.poll_or_begin_start(status.seed, status.role)? {
+                    frame.clear();
+                    return Ok(());
                 }
                 for (slot, value) in [status.role, status.peer_id, status.peer_count, 1]
                     .into_iter()
@@ -1447,6 +1539,12 @@ impl Player {
             None => None,
         };
         self.persist_save_bytes(data)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -1983,6 +2081,55 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), payload);
         assert_eq!(rx.try_recv().unwrap(), payload);
         assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn post_connect_start_runs_off_thread_and_cancels_on_drop() -> Result<()> {
+        let saves = tempfile::tempdir()?;
+        let module = guest(
+            "",
+            r#"(i32.store (i32.const 256) (i32.const 77))"#,
+            "",
+        );
+        let files = BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"AsyncStart","objective":"Test","multiplayer":true}"#
+                    .to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]);
+        let pkg = Package::from_files(files.clone())?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        // Simulate a multiplayer session whose runtime starts after connect.
+        player.engine = None;
+        player.cancel = CancelToken::new();
+        player.package = Some(Package::from_files(files.clone())?);
+        assert!(!player.is_starting());
+        assert!(!player.poll_or_begin_start(99, 2)?);
+        assert!(player.is_starting());
+        assert!(player.is_stepping());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if player.poll_or_begin_start(99, 2)? {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready, "background post-connect start should finish");
+        assert!(!player.is_starting());
+        let frame = player.step(&[0u8; 128], 16.0)?;
+        assert_eq!(frame.scene[0], 77);
+
+        // Dropping a Player cancels its shared CancelToken for any in-flight start.
+        let token = player.cancel.clone();
+        assert!(!token.is_cancelled());
+        drop(player);
+        assert!(token.is_cancelled());
         Ok(())
     }
 }
