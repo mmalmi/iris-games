@@ -105,7 +105,8 @@ export interface SandboxHostIoOptions {
   onStatsChange?: (stats: HostIoStats) => void
 }
 
-const MAX_IN_FLIGHT = 4
+// Announced to games with INPUT_MANY_REQUESTS. Older ones keep to 4.
+const MAX_IN_FLIGHT = 16
 const MAX_QUEUED_RESPONSES = 64
 const SINGLE_BLOCK_LIMIT = 2 * 1024 * 1024
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))

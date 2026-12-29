@@ -141,6 +141,7 @@ export const INPUT_UPLOAD_FILE = 1 << 14
 export const INPUT_WORLD_TREE = 1 << 15
 export const INPUT_TOUCH_POINTS = 1 << 16
 export const INPUT_PUBLIC_WORLDS = 1 << 17
+export const INPUT_MANY_REQUESTS = 1 << 18
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9

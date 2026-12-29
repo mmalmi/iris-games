@@ -68,7 +68,7 @@ All fields are `u32`. Multiple offsets list fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | `u32` CSS pixels, `f32` device pixel ratio |
-| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER`, `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O, `65536` `TouchState` valid, `131072` Public Worlds |
+| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER`, `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O, `65536` `TouchState` valid, `131072` Public Worlds, `262144` 16 requests at once |
 | 16, 20 | keys_lo, keys_hi | `u32` held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | `u32` new presses (`Space` = `16` in low word; `CapsLock` = bit `23` in high word) |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | `f32` pointer deltas, position, wheel |
@@ -159,6 +159,8 @@ When `InputState.flags & 32768` is set, ops `13`–`16` (`flags = 0`, no permiss
 | `14` Read | `u16 path_len`, UTF-8 path, `u32 offset`, `u32 len` (`1..=245,752`) | `u64 total_size`, slice bytes |
 | `15` Write | `u16 path_len`, UTF-8 path, `u32 offset`, `u32 total_len`, chunk bytes (single-shot or sequential stream ≤ 64 MiB) | `u8 committed`, `[u8;32] content_hash`, `u32 used_kib, quota_kib` |
 | `16` Delete | `u16 path_len`, UTF-8 path | `u32 used_kib, quota_kib` |
+
+When `InputState.flags & 262144` (`INPUT_MANY_REQUESTS`) is set, up to 16 requests may be on their way at once, instead of 4. Any more are answered with an error right away.
 
 When `InputState.flags & 131072` (`INPUT_PUBLIC_WORLDS`) is also set:
 - **Op `17` (`PUBLIC_WORLD_PUBLISH`, fresh input):** snapshots the prefix (`empty` or `u16 prefix_len` + UTF-8 prefix; `flags = 0` publish, `1` unpublish) into a public CHK Hashtree immediately (zero relay wait) and broadcasts a Device-Key-signed `kind 30078` pointer in the background. Success (44 B): `[u8;32] root_hash`, `u64 total_bytes`, `u32 file_count`.

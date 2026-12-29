@@ -168,6 +168,50 @@ test('remoteBlock uses scoped author Blossom servers without leaking them global
   }
 })
 
+test('all who want a block at the same time share one download, and any of them may leave', async (t) => {
+  const payload = new Uint8Array(5000).map((_, i) => i * 7)
+  const hash = await sha256(payload)
+  let answer = () => {}
+  const waits = new Promise<void>((resolve) => (answer = resolve))
+  let stopped = 0
+  const asked = t.mock.method(globalThis, 'fetch', async (_: unknown, init?: RequestInit) => {
+    init?.signal?.addEventListener('abort', () => stopped++)
+    await waits
+    return new Response(payload)
+  })
+  setBlossomServersOverride(['https://cdn.iris.to'])
+  try {
+    const leaves = new AbortController()
+    let heard = 0
+    const one = remoteBlock(hash, 8192, new AbortController().signal)
+    const two = remoteBlock(hash, 8192, leaves.signal)
+    const three = remoteBlock(hash, 8192, new AbortController().signal, (n) => (heard += n))
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    leaves.abort()
+    await assert.rejects(two, { name: 'AbortError' })
+    answer()
+    const [a, c] = await Promise.all([one, three])
+    assert.deepEqual([asked.mock.callCount(), stopped, heard], [1, 0, payload.length])
+    assert.deepEqual(a, payload)
+    // Each has bytes of its own.
+    a.fill(0)
+    assert.deepEqual(c, payload)
+
+    // When nobody waits any more, the download ends.
+    const other = await sha256(new Uint8Array([1, 2, 3]))
+    t.mock.method(globalThis, 'fetch', (_: unknown, init?: RequestInit) =>
+      new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => (stopped++, reject(init.signal!.reason)))))
+    const alone = new AbortController()
+    const read = remoteBlock(other, 8192, alone.signal)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    alone.abort()
+    await assert.rejects(read, { name: 'AbortError' })
+    assert.equal(stopped, 1)
+  } finally {
+    setBlossomServersOverride(undefined)
+  }
+})
+
 test('launch diagnostics show actual CDN misses without leaking unrelated errors or stale status', async (t) => {
   const hash = await sha256(new TextEncoder().encode('missing iris block'))
   const hex = Buffer.from(hash).toString('hex')

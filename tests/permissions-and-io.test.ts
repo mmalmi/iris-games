@@ -25,6 +25,7 @@ import {
   IO_STATUS_DENIED,
   IO_STATUS_INVALID,
   IO_STATUS_NOT_FOUND,
+  IO_STATUS_ERROR,
   IO_STATUS_OK,
   IO_STATUS_QUOTA,
   align4,
@@ -277,6 +278,35 @@ test('permissions default disabled except socialGraph and storageRead, persist p
   for (const text of copyStrings) {
     assert.equal(forbidden.test(text), false, `Found tech jargon in player-facing copy: ${text}`)
   }
+})
+
+test('sixteen requests are answered at once and the next one fails right away', async () => {
+  const ends: Array<() => void> = []
+  const waits = () => new Promise<Uint8Array>((resolve) => ends.push(() => resolve(new Uint8Array(4))))
+  const io = new SandboxHostIo({
+    gameId: 'busy-game',
+    eagerAssetCount: 0,
+    eagerBytes: 0,
+    lazyAssetPaths: ['assets/slow.pak'],
+    lazyAssets: new Map([['assets/slow.pak', { size: 4, digest: 'slow', read: waits }]]),
+    getPermissions: () => ({ socialGraph: false, networking: false, storageRead: true, storageWrite: false }),
+    requestPermission: async () => false,
+    deliverAsset: async () => true,
+    externalRead: async () => new Uint8Array(),
+    extraStorage: new MemoryGameExtraStorage(128),
+  })
+  const part = new Uint8Array(12)
+  new DataView(part.buffer).setUint32(0, 1, true)
+  new DataView(part.buffer).setUint32(8, 4, true)
+  for (let id = 1; id <= 17; id++) io.handleIoOut(encodeIoRequest(id, IO_OP_PKG_READ, part))
+  await flush()
+  const refused = decodeIoIn(io.drainIoIn(4096)!)
+  assert.deepEqual(refused.map((r) => [r.reqId, r.status]), [[17, IO_STATUS_ERROR]])
+  assert.equal(ends.length, 16)
+  for (const end of ends) end()
+  await flush()
+  const answers = decodeIoIn(io.drainIoIn(4096)!)
+  assert.equal(answers.filter((r) => r.status === IO_STATUS_OK).length, 16)
 })
 
 test('MemoryGameExtraStorage enforces per-game quota, deduplicates, and clears cleanly', async () => {

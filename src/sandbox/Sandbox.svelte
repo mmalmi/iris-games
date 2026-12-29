@@ -138,6 +138,7 @@
     STEP_RENDER,
     INPUT_QUIT,
     INPUT_PICK_MODEL,
+    INPUT_MANY_REQUESTS,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
     STEP_TOUCH_POINTS,
@@ -4944,6 +4945,7 @@
               (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
               (onQuit && !blocked ? INPUT_QUIT : 0) |
               INPUT_PICK_MODEL |
+              INPUT_MANY_REQUESTS |
               INPUT_HUD_PEER_TOKENS |
               INPUT_TEX_INDEXED |
               INPUT_HUD_CLIP |

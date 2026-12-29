@@ -96,8 +96,20 @@ let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
 const MAX_SCOPED_ROUTERS = 8
 const scopedRouters = new Map<string, BlobRouter>()
 
-// The router may coalesce callers. Retain the CDN result only while that block is in flight.
+// Retain the CDN result only while that block is in flight.
 const pendingReads = new Map<string, { readers: number; cdnStatus?: number }>()
+
+// Neighbouring map tiles lie in the same 2 MiB block and are read at once. All who want a block at the same time
+// share one download, which ends early only when none of them waits any more.
+interface SharedRead {
+  readers: number
+  several: boolean
+  loaded: number
+  listeners: Set<(bytes: number) => void>
+  stop: AbortController
+  data: Promise<Uint8Array>
+}
+const sharedReads = new Map<string, SharedRead>()
 
 /** Fetch that fails once no data has arrived for `stallMs`, however long the whole answer takes. */
 export function fetchUntilStalled(fetchImpl: typeof fetch, stallMs = BLOSSOM_STALL_MS): typeof fetch {
@@ -367,6 +379,61 @@ export async function remoteBlock(
   }
 
   signal.throwIfAborted()
+  const id = [toHex(hash), limit, ...(options?.extraBlossomServers ?? [])].join(' ')
+  let read = sharedReads.get(id)
+  if (read) read.several = true
+  else {
+    const listeners = new Set<(bytes: number) => void>()
+    const stop = new AbortController()
+    const started: SharedRead = {
+      readers: 0,
+      several: false,
+      loaded: 0,
+      listeners,
+      stop,
+      data: download(hash, limit, stop.signal, (bytes) => {
+        started.loaded += bytes
+        for (const heard of listeners) heard(bytes)
+      }, options).finally(() => {
+        if (sharedReads.get(id) === started) sharedReads.delete(id)
+      }),
+    }
+    // Whoever leaves early no longer hears how it ends.
+    started.data.catch(() => {})
+    sharedReads.set(id, (read = started))
+  }
+  const shared = read
+  shared.readers++
+  if (onChunk) {
+    if (shared.loaded > 0) onChunk(shared.loaded)
+    shared.listeners.add(onChunk)
+  }
+  let leave: (() => void) | undefined
+  try {
+    const left = new Promise<never>((_, reject) => {
+      leave = () => reject(signal.reason)
+      signal.addEventListener('abort', leave, { once: true })
+    })
+    const data = await Promise.race([shared.data, left])
+    // A reader may hand its bytes on to a worker, which takes them away from here.
+    return shared.several ? data.slice() : data
+  } finally {
+    if (leave) signal.removeEventListener('abort', leave)
+    if (onChunk) shared.listeners.delete(onChunk)
+    if (--shared.readers === 0) {
+      if (sharedReads.get(id) === shared) sharedReads.delete(id)
+      shared.stop.abort(new DOMException('Nobody waits for this block', 'AbortError'))
+    }
+  }
+}
+
+async function download(
+  hash: Uint8Array,
+  limit: number,
+  signal: AbortSignal,
+  onChunk: (bytes: number) => void,
+  options?: RemoteBlockOptions,
+): Promise<Uint8Array> {
   const router = getScopedRouter(options?.extraBlossomServers)
 
   const key = toHex(hash)
@@ -394,7 +461,7 @@ export async function remoteBlock(
   signal.throwIfAborted()
   if (result && result.data.byteLength > 0 && result.data.byteLength <= limit) {
     if (result.data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
-      void cache.putVerified(hash, result.data).catch(() => {})
+      void getSharedBlockCache().putVerified(hash, result.data).catch(() => {})
     }
     return result.data
   }
