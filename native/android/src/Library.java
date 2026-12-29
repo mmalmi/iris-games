@@ -708,10 +708,7 @@ public final class Library extends Activity {
         try {
             validated = host ? "host" : Imports.request(this, "invite", item.optString("id") + "\n" + mode).getString("token");
         } catch (Exception e) { ui.toast("Expected an invite for this game."); return; }
-        String action = host ? "Host" : "Join";
-        new AlertDialog.Builder(this).setTitle(action + " multiplayer?")
-            .setMessage("Direct connections can reveal your IP address to other players.")
-            .setPositiveButton(action, (d,w) -> play(item,validated)).setNegativeButton("Cancel",null).show();
+        play(item, validated);
     }
     private void play(JSONObject item, String mode) {
         JSONObject spec = item.optJSONObject("manifest");

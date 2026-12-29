@@ -611,8 +611,6 @@ final class GameOverlay extends FrameLayout {
             box.addView(roster,MATCH,WRAP);
             updatePlayers(session);
         } else {
-            box.addView(ui.label("Direct connections can reveal your IP address to other players.",14,DIM,false));
-            ui.gap(box, 12);
             boolean host = "host".equals(spec.optString("netMode","host"));
             if (host) {
                 if (game.getIntent().getBooleanExtra("listedGame",false)) {

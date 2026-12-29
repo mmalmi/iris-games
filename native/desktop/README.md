@@ -24,7 +24,7 @@ Launch Star Catch offline, pass/drop a game folder, or open **Store** to browse/
 
 - **Navigation:** Arrows + **Enter** / **Esc**; **F11** fullscreen; **F1** save & return to library; click captures mouse (**Esc** releases).
 - **Multiplayer & overlay:** **Shift+Tab** overlay (top-left hint toggleable; solo pauses, online continues), **F2** host / Multiplayer menu (**Pin session** floats a live card), **F3** copy invite, **J** accept invite, **T** session chat & voice (hold **V** PTT or **Always on**, mic picker/meter), **F6** public lobby, **F7** Friends & messages, **F4** Settings (profiles, secret-key import, audio, peers, voice, privacy).
-- **Gamepad:** D-pad + south selects/plays, north explores, west hosts, **Start** toggles overlay, left stick = WASD, right stick = look, triggers = mouse buttons. Direct connections may expose your IP to peers.
+- **Gamepad:** D-pad + south selects/plays, north explores, west hosts, **Start** toggles overlay, left stick = WASD, right stick = look, triggers = mouse buttons.
 
 ## Settings and startup
 

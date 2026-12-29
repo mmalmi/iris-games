@@ -1129,15 +1129,6 @@ impl Painter<'_, '_> {
             }
             return;
         }
-        self.p.text(
-            x,
-            top,
-            13.,
-            MUTED,
-            "Direct connections may reveal your IP to other players.",
-            w,
-        );
-        top += 32.;
         if self.ui.page == crate::overlay::Page::Sessions {
             if let Some(issue) = &lib.issue {
                 if issue.sessions.is_empty() {

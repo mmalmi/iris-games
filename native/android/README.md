@@ -3,7 +3,7 @@
 ARM64 app for Android 8 (API 26)+ using Android views, the shared Rust/Wasmtime (`wgpu`) core, Android audio, Wi-Fi multicast (LAN discovery), and optional microphone (voice chat).
 
 - **Library & Store:** Play Star Catch offline, import links/folders via **Add game**, or search public releases in **Store** (external web links confirm before opening). Solo saves are app-private and removed on uninstall.
-- **Overlay & Multiplayer:** Open overlay with **⋯**, **Shift+Tab**, or controller **Start** (solo pauses; online continues). Host, join, find open sessions, start shared worlds, copy invites, or **Pin session** (PiP, muted, no input). Direct connections may reveal your IP to peers.
+- **Overlay & Multiplayer:** Open overlay with **⋯**, **Shift+Tab**, or controller **Start** (solo pauses; online continues). Host, join, find open sessions, start shared worlds, copy invites, or **Pin session** (PiP, muted, no input).
 - **Friends & input:** **Friends** uses a temporary guest profile (presence off by default; message requests default to verified 7-day recent players, ≤ 10 pending, 1/sender/week). Supports touch, keyboard, and basic gamepads. No persistent accounts, store chat, live streaming, or cloud saves.
 
 ## Build unsigned APK

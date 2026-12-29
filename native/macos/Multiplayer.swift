@@ -350,8 +350,6 @@ struct MultiplayerView: View {
           if next == .sessions && sessions == nil { loadSessions() }
         }
 
-        Text("Direct connections can reveal your IP address to other players.")
-          .font(.caption).foregroundStyle(.secondary)
         switch tab {
         case .host: hostSetupTab
         case .world: worldSetupTab

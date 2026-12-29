@@ -990,8 +990,8 @@ impl Layout {
         }
         if lib.invitation().is_some() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
-            self.push_hit(Hit::Join, [x + 24., 264., 180., 44.]);
-            self.push_hit(Hit::Home, [x + 218., 264., 140., 44.]);
+            self.push_hit(Hit::Join, [x + 24., 212., 180., 44.]);
+            self.push_hit(Hit::Home, [x + 218., 212., 140., 44.]);
             return;
         }
         if lib.invite_prompt.is_some() {
@@ -3224,20 +3224,12 @@ impl Layout {
 
     fn draw_invitation(&self, p: &mut Line<'_>, title: &str, hover: Option<Hit>) {
         let (x, w) = (self.left, self.width);
-        let card = [x, 100., w.min(560.), 232.];
+        let card = [x, 100., w.min(560.), 180.];
         p.card(card, CARD_BG, 20);
         p.round_outline(card, BORDER, 20);
         p.strong(x + 24., 124., 14., LIME, "MULTIPLAYER INVITATION", 300.);
         p.strong(x + 24., 152., 28., WHITE, title, card[2] - 48.);
-        p.text(
-            x + 24.,
-            202.,
-            15.,
-            MUTED,
-            "Direct connections can reveal your IP address to other players.",
-            card[2] - 48.,
-        );
-        let join_r = [x + 24., 264., 180., 44.];
+        let join_r = [x + 24., 212., 180., 44.];
         p.pill(
             join_r,
             if hover == Some(Hit::Join) {
@@ -3247,7 +3239,7 @@ impl Layout {
             },
         );
         p.text_centered(join_r, 15.5, NIGHT, "Join game  (J)", true);
-        let cancel_r = [x + 218., 264., 140., 44.];
+        let cancel_r = [x + 218., 212., 140., 44.];
         p.pill(
             cancel_r,
             if hover == Some(Hit::Home) {

@@ -456,8 +456,6 @@ struct LibraryView: View {
         }
       }
       Button("Cancel", role: .cancel) { model.join = nil }
-    } message: {
-      Text("Direct connections can reveal your IP address to other players.")
     }
   }
 

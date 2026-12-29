@@ -23,7 +23,7 @@ Open **Stream game → Go live**, copy the watch link, and close the panel to pl
 - **Link only (default):** Secret stays in the URL fragment; chat uses NIP-44/NIP-59 encrypted envelopes (relays may retain ciphertext).
 - **Public:** Publishes kind `30311` live activity (compatible with Iris Video; kind `1311` chat, kind `7` reactions; 12-minute timeout if closed abruptly).
 
-Video (VP8) and optional Opus audio stream over authenticated FIPS (`@iris/calls`) to up to 6 direct viewers (no central recording; direct peers may see IP addresses). Game content cannot select endpoints or start broadcasts.
+Video (VP8) and optional Opus audio stream over authenticated FIPS (`@iris/calls`) to up to 6 direct viewers (no central recording). Game content cannot select endpoints or start broadcasts.
 
 ## Data and trust
 

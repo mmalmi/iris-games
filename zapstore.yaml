@@ -9,8 +9,6 @@ description: |-
   Host a peer-to-peer game on your phone and share an invite, or join a friend’s session. The built-in player also opens game links and runs games you import from a folder.
 
   Keep games in your library for offline play. Solo saves stay on your device. For profiles, chat and live streams, visit games.iris.to.
-
-  Direct connections can reveal your IP address to other players.
 website: https://games.iris.to/
 icon: listings/media/iris-games.png
 images:

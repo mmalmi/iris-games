@@ -360,7 +360,7 @@
               {:else}
                 Connect directly to the player. {watch.secret
                   ? 'Anyone with this link can watch and read the encrypted chat.'
-                  : 'Stream chat is public and can be saved.'} Peers may see your IP address.
+                  : 'Stream chat is public and can be saved.'}
               {/if}
             </p>
             {#if account}<label class="choice"
@@ -582,7 +582,7 @@
           Share gameplay and game sound publicly. Mic and camera stay off unless you turn them on.
         {:else}
           Share gameplay and game sound directly with up to six viewers. Mic and camera stay off unless
-          you turn them on. Direct connections may reveal your IP address.
+          you turn them on.
         {/if}
       </p>
       {#if issue}<p role="alert">{issue}</p>{/if}

@@ -5,7 +5,7 @@
   "id": "to.iris.games",
   "name": "Iris Games",
   "summary": "Discover multiplayer games, host a session and invite friends to play.",
-  "description": "Iris Games is a multiplayer game platform and social network. Explore a community catalog of games you can play solo or with friends. Build a world together in Voxel Classic or race to dig up treasure in Lanibombers.\n\nHost a peer-to-peer game on your phone and share an invite, or join a friend’s session. The built-in player also opens game links and runs games you import from a folder.\n\nKeep games in your library for offline play. Solo saves stay on your device. For profiles, chat and live streams, visit games.iris.to.\n\nDirect connections can reveal your IP address to other players.",
+  "description": "Iris Games is a multiplayer game platform and social network. Explore a community catalog of games you can play solo or with friends. Build a world together in Voxel Classic or race to dig up treasure in Lanibombers.\n\nHost a peer-to-peer game on your phone and share an invite, or join a friend’s session. The built-in player also opens game links and runs games you import from a folder.\n\nKeep games in your library for offline play. Solo saves stay on your device. For profiles, chat and live streams, visit games.iris.to.",
   "icon": {
     "file": "media/iris-games.png",
     "url": "https://cdn.iris.to/1bfb566cc238dd955425dde0fc0084924ee4a7a2e30da2666c080ca3c506107b.png"
