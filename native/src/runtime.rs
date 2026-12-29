@@ -346,13 +346,30 @@ impl Core {
         memory_mib: u16,
         cache_dir: Option<&Path>,
         cancel: CancelToken,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
     ) -> Result<Self> {
         check_memory_mib(memory_mib)?;
         ensure!(!cancel.is_cancelled(), "Game stopped");
         let engine = build_engine()?;
         cancel.attach_engine(&engine)?;
-        let module = cache::load_or_compile(&engine, wasm, memory_mib, cache_dir)?;
+        let phase_cb = |label: &str| {
+            if let Some(cb) = on_stage {
+                cb(label, 0.25);
+            }
+        };
+        let module = cache::load_or_compile_with_progress(
+            &engine,
+            wasm,
+            memory_mib,
+            cache_dir,
+            on_stage
+                .is_some()
+                .then_some(&phase_cb as &(dyn Fn(&str) + Sync)),
+        )?;
         ensure!(!cancel.is_cancelled(), "Game stopped");
+        if let Some(cb) = on_stage {
+            cb("Starting WebAssembly…", 0.60);
+        }
         let limits = StoreLimitsBuilder::new()
             .memories(1)
             .memory_size(usize::from(memory_mib) * 1024 * 1024)
@@ -430,7 +447,12 @@ impl Core {
                 .as_ref()
                 .zip(load_asset.as_ref())
                 .context("Missing binary asset exports")?;
-            for (slot, bytes) in assets {
+            let total = assets.len();
+            for (idx, (slot, bytes)) in assets.iter().enumerate() {
+                if let Some(cb) = on_stage {
+                    let frac = 0.60 + 0.22 * (idx as f32 / total as f32);
+                    cb(&format!("Loading game assets ({}/{total})…", idx + 1), frac);
+                }
                 let len = u32::try_from(bytes.len())?;
                 let ptr = run_call(
                     &mut store,
@@ -455,6 +477,9 @@ impl Core {
             }
         }
 
+        if let Some(cb) = on_stage {
+            cb("Initializing game…", 0.84);
+        }
         let header = run_call(
             &mut store,
             &engine,
@@ -469,6 +494,9 @@ impl Core {
         let io_in_cap = h[26] as usize;
 
         if let (Some(load), Some(data)) = (load_save, save.filter(|s| !s.is_empty())) {
+            if let Some(cb) = on_stage {
+                cb("Restoring save…", 0.94);
+            }
             ensure!(data.len() <= h[21] as usize, "Save exceeds game capacity");
             memory
                 .write(&mut store, h[20] as usize, data)
@@ -482,6 +510,9 @@ impl Core {
                 "Game save restoration failed",
             )?;
             ensure!(accepted != 0, "Game rejected save");
+        }
+        if let Some(cb) = on_stage {
+            cb("Game ready", 1.0);
         }
 
         Ok(Self {
@@ -747,6 +778,23 @@ impl Runtime {
         cache_dir: Option<&Path>,
         cancel: CancelToken,
     ) -> Result<Self> {
+        Self::with_progress(
+            wasm, seed, assets, save, role, memory_mib, cache_dir, cancel, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_progress(
+        wasm: &[u8],
+        seed: u32,
+        assets: &[(u32, &[u8])],
+        save: Option<&[u8]>,
+        role: u32,
+        memory_mib: u16,
+        cache_dir: Option<&Path>,
+        cancel: CancelToken,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
+    ) -> Result<Self> {
         let core = Core::new(
             wasm,
             seed,
@@ -756,6 +804,7 @@ impl Runtime {
             memory_mib,
             cache_dir,
             cancel.clone(),
+            on_stage,
         )?;
         let engine = core.engine.clone();
         let memory_bytes = core.memory.data(&core.store).len();
@@ -1187,14 +1236,8 @@ fn sim_loop(mut core: Core, channel: Arc<WorkerChannel>) {
                     allowed_actions,
                     mut frame,
                 } = *req;
-                let result = core.execute_step(
-                    &input,
-                    step_dt,
-                    &inbox,
-                    &io_in,
-                    allowed_actions,
-                    &mut frame,
-                );
+                let result =
+                    core.execute_step(&input, step_dt, &inbox, &io_in, allowed_actions, &mut frame);
                 WorkerReply::Step {
                     result,
                     frame: Box::new(frame),

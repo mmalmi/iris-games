@@ -514,6 +514,15 @@ impl SocialRanker {
 }
 
 pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
+    load_with_progress(r, viewer, None).await
+}
+
+pub async fn load_with_progress(
+    r: &Reader,
+    viewer: Option<PublicKey>,
+    control: Option<&crate::app::LoadControl>,
+) -> Result<Value> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let now = Timestamp::now().as_secs();
     let recent = |kind: u16, ttl| {
         Filter::new()
@@ -528,10 +537,30 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
     {
         social_authors.push(v);
     }
+    let done = AtomicUsize::new(0);
+    let bump = |detail: &str| {
+        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(c) = control {
+            let frac = 0.22 + 0.48 * (n.min(3) as f32 / 3.0);
+            c.set_fraction("Loading activity…", detail, frac);
+        }
+    };
     let (sessions, live, mut social_events) = tokio::join!(
-        r.query(recent(30078, 180).hashtag(SESSION)),
-        r.query(recent(30311, LIVE_TTL).hashtag(GAMES)),
-        crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
+        async {
+            let res = r.query(recent(30078, 180).hashtag(SESSION)).await;
+            bump("Checking open sessions & live streams");
+            res
+        },
+        async {
+            let res = r.query(recent(30311, LIVE_TTL).hashtag(GAMES)).await;
+            bump("Checking open sessions & live streams");
+            res
+        },
+        async {
+            let res = crate::net::announce::query_social_lists(&social_authors, &[3, 10000]).await;
+            bump("Checking open sessions & live streams");
+            res
+        },
     );
     let now = Timestamp::now().as_secs();
     let latest_sessions = latest(sessions, 30078, now);
@@ -548,10 +577,16 @@ pub async fn load(r: &Reader, viewer: Option<PublicKey>) -> Result<Value> {
     if needs_fof {
         let fof_authors = ranker.fof_candidates();
         if !fof_authors.is_empty() {
+            if let Some(c) = control {
+                c.set_fraction("Loading activity…", "Checking social graph", 0.76);
+            }
             social_events
                 .extend(crate::net::announce::query_social_lists(&fof_authors, &[3]).await);
             ranker = SocialRanker::from_events(viewer, &social_events);
         }
+    }
+    if let Some(c) = control {
+        c.set_fraction("Loading activity…", "Loading host profiles", 0.84);
     }
     let mut activity: Vec<_> = ranker.rank_sessions(&latest_sessions, now);
     let streams: BTreeMap<_, _> = latest(live, 30311, now)
@@ -689,7 +724,10 @@ mod tests {
         };
         let live = broadcast("live");
         let (room, row) = stream(&live, NOW).unwrap();
-        let url = format!("{ORIGIN}#watch={}.{id}", keys.public_key().to_bech32().unwrap());
+        let url = format!(
+            "{ORIGIN}#watch={}.{id}",
+            keys.public_key().to_bech32().unwrap()
+        );
         assert_eq!(row.url, url);
         assert_eq!(row.title, "Star Catch");
         assert!(stream(&live, NOW + LIVE_TTL).is_none());
@@ -709,10 +747,16 @@ mod tests {
             ],
         );
         let (uuid_room, uuid_row) = stream(&uuid_live, NOW).unwrap();
-        assert_eq!(uuid_room, format!("30311:{}:{uuid_id}", keys.public_key().to_hex()));
+        assert_eq!(
+            uuid_room,
+            format!("30311:{}:{uuid_id}", keys.public_key().to_hex())
+        );
         assert_eq!(
             uuid_row.url,
-            format!("{ORIGIN}#watch={}.{uuid_id}", keys.public_key().to_bech32().unwrap())
+            format!(
+                "{ORIGIN}#watch={}.{uuid_id}",
+                keys.public_key().to_bech32().unwrap()
+            )
         );
         let latest = latest(vec![live, broadcast("ended")], 30311, NOW);
         assert!(latest.iter().all(|e| stream(e, NOW).is_none()));

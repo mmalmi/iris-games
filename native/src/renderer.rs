@@ -55,6 +55,7 @@ pub struct PreparedShaders(Option<Box<Studio>>);
 pub struct ShaderProgress {
     total: AtomicUsize,
     completed: AtomicUsize,
+    cancelled: AtomicBool,
 }
 
 impl ShaderProgress {
@@ -65,6 +66,17 @@ impl ShaderProgress {
 
     fn finish_pipeline(&self) {
         self.completed.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.completed.load(Ordering::Acquire),
+            self.total.load(Ordering::Relaxed),
+        )
     }
 
     pub fn fraction(&self) -> f32 {

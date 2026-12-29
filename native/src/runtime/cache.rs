@@ -42,13 +42,17 @@ fn artifact_paths(dir: &Path, key: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-pub(crate) fn load_or_compile(
+pub(crate) fn load_or_compile_with_progress(
     engine: &Engine,
     wasm: &[u8],
     memory_mib: u16,
     cache_dir: Option<&Path>,
+    on_phase: Option<&(dyn Fn(&str) + Sync)>,
 ) -> Result<Module> {
     let Some(dir) = cache_dir else {
+        if let Some(cb) = on_phase {
+            cb("Compiling WebAssembly…");
+        }
         super::policy::check(wasm, memory_mib)?;
         return Module::new(engine, wasm).map_err(|e| anyhow::anyhow!("{e}"));
     };
@@ -56,8 +60,16 @@ pub(crate) fn load_or_compile(
     let (cwasm_path, sha_path) = artifact_paths(dir, &key);
     // A cache entry is only persisted after `policy::check(wasm, memory_mib)` succeeds,
     // and its filename key commits to the full SHA-256 of `(wasm, memory_mib, engine)`.
-    if let Some(module) = try_load_cached(engine, &cwasm_path, &sha_path) {
-        return Ok(module);
+    if cwasm_path.is_file() && sha_path.is_file() {
+        if let Some(cb) = on_phase {
+            cb("Loading WebAssembly…");
+        }
+        if let Some(module) = try_load_cached(engine, &cwasm_path, &sha_path) {
+            return Ok(module);
+        }
+    }
+    if let Some(cb) = on_phase {
+        cb("Compiling WebAssembly…");
     }
     super::policy::check(wasm, memory_mib)?;
     let module = Module::new(engine, wasm).map_err(|e| anyhow::anyhow!("{e}"))?;

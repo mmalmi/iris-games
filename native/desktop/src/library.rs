@@ -383,15 +383,32 @@ fn filter_sessions_for_listing(
         .collect()
 }
 
-fn decode_covers_off_thread(data: &Value) -> Vec<Option<CoverImage>> {
+fn decode_covers_off_thread(
+    data: &Value,
+    control: Option<&app::LoadControl>,
+) -> Vec<Option<CoverImage>> {
     let Some(rows) = data["games"].as_array() else {
         return Vec::new();
     };
+    let total = rows.iter().filter(|row| row["cover"].is_string()).count();
+    let mut done = 0usize;
     rows.iter()
         .map(|row| {
             let b64 = row["cover"].as_str()?;
             let path = row["path"].as_str().unwrap_or_default();
-            let (width, height, rgba) = covers::decode_cover_rgba(b64, 0)?;
+            let decoded = covers::decode_cover_rgba(b64, 0);
+            done += 1;
+            if let Some(c) = control
+                && total > 0
+            {
+                let frac = 0.90 + 0.10 * (done.min(total) as f32 / total as f32);
+                c.set_fraction(
+                    "Preparing artwork…",
+                    format!("{}/{total} covers", done.min(total)),
+                    frac,
+                );
+            }
+            let (width, height, rgba) = decoded?;
             Some(CoverImage {
                 key: path.to_owned(),
                 width,
@@ -1618,6 +1635,7 @@ impl Library {
         let root = self.root.clone();
         let importing = matches!(source, FileSource::Import(_));
         let control = app::LoadControl::new("Checking game files…", "Esc or Cancel to stop");
+        control.set_fraction("Checking game files…", "Esc or Cancel to stop", 0.04);
         let worker = control.clone();
         let (tx, request) = mpsc::channel();
         std::thread::Builder::new()
@@ -1625,14 +1643,16 @@ impl Library {
             .spawn(move || {
                 let result = match source {
                     FileSource::Import(path) => {
-                        Package::open_for_library(&path, &root).and_then(|package| {
-                            ensure!(!worker.is_cancelled(), "Cancelled");
-                            worker.set_stage("Installing game…", "Esc or Cancel to stop");
-                            package.install(&root)?;
-                            Ok(package)
-                        })
+                        Package::open_for_library_with_progress(&path, &root, Some(&worker))
+                            .and_then(|package| {
+                                ensure!(!worker.is_cancelled(), "Cancelled");
+                                package.install_with_progress(&root, Some(&worker))?;
+                                Ok(package)
+                            })
                     }
-                    FileSource::Installed(id) => open_installed(&root, &id),
+                    FileSource::Installed(id) => {
+                        open_installed_with_progress(&root, &id, Some(&worker))
+                    }
                 };
                 let _ = tx.send(result);
             })?;
@@ -1791,6 +1811,7 @@ impl Library {
         }
         self.cancel_load();
         let control = app::LoadControl::new(&label, "Connecting to relays & peers");
+        control.set_fraction(&label, "Connecting to relays & peers", 0.04);
         let worker_control = control.clone();
         let root = self.root.clone();
         let req_address = address.clone();
@@ -1805,7 +1826,7 @@ impl Library {
                             let covers = if worker_control.is_cancelled() {
                                 Vec::new()
                             } else {
-                                decode_covers_off_thread(&data)
+                                decode_covers_off_thread(&data, Some(&worker_control))
                             };
                             ResolveReply { data, covers }
                         });
@@ -2052,11 +2073,19 @@ impl Library {
 }
 
 fn open_installed(root: &Path, id: &str) -> Result<Package> {
+    open_installed_with_progress(root, id, None)
+}
+
+fn open_installed_with_progress(
+    root: &Path,
+    id: &str,
+    control: Option<&app::LoadControl>,
+) -> Result<Package> {
     ensure!(
         id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid game id"
     );
-    let package = Package::open_installed(&root.join(id))?;
+    let package = Package::open_installed_with_progress(&root.join(id), control)?;
     ensure!(package.id == id, "Installed game content has changed");
     Ok(package)
 }
@@ -2397,7 +2426,11 @@ fn import_large_manifest_and_cancel_reopen() -> Result<()> {
     std::fs::write(folder.join("game.wasm"), b"\0asm\x01\0\0\0")?;
     let mut lib = Library::new(dir.path().join("library"), true)?;
     assert!(lib.import(&folder)?.is_none());
-    assert!(lib.loading_status().is_some());
+    let status = lib.loading_status().context("missing loading status")?;
+    assert!(
+        status.fraction.is_some(),
+        "file open/import should expose determinate progress, got {status:?}"
+    );
     let imported = wait_for_files(&mut lib)?.context("missing import")?;
     assert_eq!(lib.games[1].path, imported.package.id);
     assert!(lib.play(1, "")?.is_none());

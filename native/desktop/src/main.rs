@@ -170,6 +170,7 @@ struct PendingStart {
     link: String,
     mode: String,
     started: Instant,
+    boot: iris_games::app::LoadControl,
     graphics: Arc<AtomicBool>,
     pipelines: Arc<ShaderProgress>,
     cancel: Option<iris_games::runtime::CancelToken>,
@@ -178,6 +179,7 @@ struct PendingStart {
 
 impl Drop for PendingStart {
     fn drop(&mut self) {
+        self.pipelines.cancel();
         if let Some(cancel) = self.cancel.take() {
             cancel.cancel();
         }
@@ -191,6 +193,9 @@ impl PendingStart {
         join: iris_games::net::JoinOptions,
         compile: impl FnOnce(Option<&GameShaders>, &ShaderProgress) -> PreparedShaders + Send + 'static,
     ) -> Result<Self> {
+        let boot = iris_games::app::LoadControl::new("Loading game files…", "");
+        boot.set_fraction("Loading game files…", "", 0.);
+        let worker_boot = boot.clone();
         let graphics = Arc::new(AtomicBool::new(false));
         let pipelines = Arc::new(ShaderProgress::default());
         let worker_pipelines = pipelines.clone();
@@ -213,12 +218,13 @@ impl PendingStart {
             .name("games-start".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let res = Player::new_with_cancel(
+                let res = Player::new_with_progress(
                     launch.package,
                     &saved,
                     &launch.mode,
                     join,
                     worker_cancel,
+                    Some(&|label, fraction| worker_boot.set_fraction(label, "", fraction * 0.35)),
                 )
                 .and_then(|player| {
                     // Dropping the loading screen cancels delivery and skips
@@ -251,6 +257,7 @@ impl PendingStart {
             link,
             mode,
             started: Instant::now(),
+            boot,
             graphics,
             pipelines,
             cancel: Some(cancel),
@@ -260,16 +267,25 @@ impl PendingStart {
 
     fn loading_view(&self) -> library::LoadingView {
         let graphics = self.graphics.load(Ordering::Relaxed);
+        let boot = self.boot.snapshot();
+        let (done, total) = self.pipelines.counts();
         library::LoadingView {
             title: format!("Starting {}…", self.title),
             stage: if graphics {
-                "Preparing graphics…"
+                "Preparing graphics…".into()
             } else {
-                "Loading game files…"
-            }
-            .into(),
-            detail: String::new(),
-            fraction: graphics.then(|| self.pipelines.fraction()),
+                boot.stage
+            },
+            detail: if graphics && total > 0 {
+                format!("{done}/{total} shaders")
+            } else {
+                String::new()
+            },
+            fraction: if graphics {
+                Some(0.35 + 0.65 * self.pipelines.fraction())
+            } else {
+                boot.fraction_override
+            },
             elapsed_secs: self.started.elapsed().as_secs_f32(),
         }
     }
@@ -3001,7 +3017,8 @@ fn main() -> Result<()> {
                                 presenter.renderer().clear_game();
                                 let (rw, rh) = render_extent(true, (w, h), true);
                                 if size.0 > 0 && size.1 > 0 && rw > 0 && rh > 0 {
-                                    let layout = Layout::with_state(size, &lib, false, false, false);
+                                    let layout =
+                                        Layout::with_state(size, &lib, false, false, false);
                                     let mut lib_frame = layout.frame(
                                         &lib,
                                         &font,
@@ -3019,7 +3036,13 @@ fn main() -> Result<()> {
                                             fullscreen: false,
                                         },
                                     );
-                                    presenter.present(&mut events, &mut lib_frame, rw, rh, last_dpr)?;
+                                    presenter.present(
+                                        &mut events,
+                                        &mut lib_frame,
+                                        rw,
+                                        rh,
+                                        last_dpr,
+                                    )?;
                                 }
                             }
                             break;
@@ -3336,7 +3359,7 @@ mod tests {
         assert_ne!(started.recv_timeout(timeout)?, window_thread);
         assert!(matches!(pending.rx.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(pending.loading_view().stage, "Preparing graphics…");
-        assert_eq!(pending.loading_view().fraction, Some(0.));
+        assert_eq!(pending.loading_view().fraction, Some(0.35));
         release.send(())?;
         let _ = pending.rx.recv_timeout(timeout)??;
         Ok(())

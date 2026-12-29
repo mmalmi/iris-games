@@ -34,15 +34,23 @@ pub struct LoadProgress {
     pub total_bytes: Option<u64>,
     pub files_done: usize,
     pub files_total: usize,
+    pub fraction_override: Option<f32>,
 }
 
 impl LoadProgress {
     pub fn fraction(&self) -> Option<f32> {
-        let total = self.total_bytes?;
-        if total == 0 {
-            return None;
+        if let Some(frac) = self.fraction_override {
+            return Some(frac.clamp(0.0, 1.0));
         }
-        Some((self.loaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32)
+        if let Some(total) = self.total_bytes
+            && total > 0
+        {
+            return Some((self.loaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32);
+        }
+        if self.files_total > 0 {
+            return Some((self.files_done as f64 / self.files_total as f64).clamp(0.0, 1.0) as f32);
+        }
+        None
     }
 
     pub fn summary(&self) -> String {
@@ -105,18 +113,36 @@ impl LoadControl {
             p.total_bytes = None;
             p.files_done = 0;
             p.files_total = 0;
+            p.fraction_override = None;
         }
     }
 
-    pub fn set_download_totals(&self, total_bytes: u64, files_total: usize) {
+    pub fn set_fraction(&self, stage: impl Into<String>, detail: impl Into<String>, fraction: f32) {
         if let Ok(mut p) = self.progress.lock() {
-            p.stage = "Downloading game…".into();
+            p.stage = stage.into();
+            p.detail = detail.into();
+            p.loaded_bytes = 0;
+            p.total_bytes = None;
+            p.files_done = 0;
+            p.files_total = 0;
+            p.fraction_override = Some(fraction.clamp(0.0, 1.0));
+        }
+    }
+
+    pub fn set_byte_totals(&self, stage: impl Into<String>, total_bytes: u64, files_total: usize) {
+        if let Ok(mut p) = self.progress.lock() {
+            p.stage = stage.into();
             p.detail.clear();
             p.loaded_bytes = 0;
             p.total_bytes = Some(total_bytes);
             p.files_done = 0;
             p.files_total = files_total;
+            p.fraction_override = None;
         }
+    }
+
+    pub fn set_download_totals(&self, total_bytes: u64, files_total: usize) {
+        self.set_byte_totals("Downloading game…", total_bytes, files_total);
     }
 
     pub fn add_bytes(&self, bytes: u64) {
@@ -307,13 +333,13 @@ pub fn resolve_with_progress(
     if let Some(c) = control.as_ref() {
         ensure!(!c.is_cancelled(), "Cancelled");
         if input == "#/activity" {
-            c.set_stage("Loading activity…", "Connecting to relays & peers");
+            c.set_fraction("Loading activity…", "Connecting to relays & peers", 0.08);
         } else if address.as_ref().is_some_and(|a| a.play) {
-            c.set_stage("Finding game…", "Connecting to relays & peers");
+            c.set_fraction("Finding game…", "Connecting to relays & peers", 0.05);
         } else if input.is_empty() {
-            c.set_stage("Loading store…", "Connecting to relays & peers");
+            c.set_fraction("Loading store…", "Connecting to relays & peers", 0.08);
         } else {
-            c.set_stage("Opening link…", "Connecting to relays & peers");
+            c.set_fraction("Opening link…", "Connecting to relays & peers", 0.08);
         }
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -339,9 +365,13 @@ pub fn resolve_with_progress(
                 catalog::resolve(&r, address, library, viewer, &discovery, control.as_ref()).await
             } else {
                 if let Some(c) = control.as_ref() {
-                    c.set_stage("Loading activity…", "Checking open sessions & live streams");
+                    c.set_fraction(
+                        "Loading activity…",
+                        "Checking open sessions & live streams",
+                        0.22,
+                    );
                 }
-                crate::activity::load(&r, viewer).await
+                crate::activity::load_with_progress(&r, viewer, control.as_ref()).await
             }
         })
         .await;
@@ -433,8 +463,19 @@ impl Player {
         package: Package,
         saves: &Path,
         mode: &str,
+        join: JoinOptions,
+        cancel: CancelToken,
+    ) -> Result<Self> {
+        Self::new_with_progress(package, saves, mode, join, cancel, None)
+    }
+
+    pub fn new_with_progress(
+        package: Package,
+        saves: &Path,
+        mode: &str,
         mut join: JoinOptions,
         cancel: CancelToken,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
     ) -> Result<Self> {
         let host_config = join.host_config.take();
         let watch_link = join.game_link.clone();
@@ -620,7 +661,7 @@ impl Player {
             mixer: Default::default(),
         };
         if player.network.is_none() {
-            player.start(seed, 0)?
+            player.start_with_progress(seed, 0, on_stage)?
         }
         Ok(player)
     }
@@ -757,6 +798,7 @@ impl Player {
         seed: u32,
         role: u32,
         cancel: CancelToken,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
     ) -> Result<StartedRuntime> {
         // A shared room must not receive the player's local single-player save.
         // Only a solo game reads the private save; a resumed host session reads
@@ -775,11 +817,28 @@ impl Player {
             None
         };
         let source = package.source();
-        let (assets, pending) = package.assets()?;
+        let asset_cb = |done: usize, total: usize| {
+            if let Some(cb) = on_stage
+                && total > 0
+            {
+                let frac = 0.04 + 0.16 * (done as f32 / total as f32);
+                cb(&format!("Decoding textures ({done}/{total})…"), frac);
+            }
+        };
+        let (assets, pending) = package.assets_with_progress(
+            on_stage
+                .is_some()
+                .then_some(&asset_cb as &(dyn Fn(usize, usize) + Sync)),
+        )?;
         let cache_dir = saves_dir
             .parent()
             .map(|root| root.join("Cache").join("wasm"));
-        let engine = Runtime::with_options(
+        let runtime_cb = |label: &str, frac: f32| {
+            if let Some(cb) = on_stage {
+                cb(label, 0.20 + frac.clamp(0.0, 1.0) * 0.80);
+            }
+        };
+        let engine = Runtime::with_progress(
             source,
             seed,
             &assets,
@@ -788,6 +847,7 @@ impl Player {
             package.manifest.memory_mib,
             cache_dir.as_deref(),
             cancel,
+            on_stage.map(|_| &runtime_cb as &(dyn Fn(&str, f32) + Sync)),
         )?;
         // The guest owns the loaded packs now. Keep only lazy assets and the running instance.
         let lazy_assets = package.into_lazy_assets();
@@ -797,7 +857,12 @@ impl Player {
             pending,
         })
     }
-    fn start(&mut self, seed: u32, role: u32) -> Result<()> {
+    fn start_with_progress(
+        &mut self,
+        seed: u32,
+        role: u32,
+        on_stage: Option<&(dyn Fn(&str, f32) + Sync)>,
+    ) -> Result<()> {
         let package = self.package.take().context("Game already started")?;
         if self.engine.take().is_some() {
             self.cancel = CancelToken::new();
@@ -812,6 +877,7 @@ impl Player {
             seed,
             role,
             self.cancel.clone(),
+            on_stage,
         )?;
         self.pending = started.pending;
         self.engine = Some(started.engine);
@@ -864,6 +930,7 @@ impl Player {
                     seed,
                     role,
                     cancel,
+                    None,
                 );
                 let _ = tx.send(res);
             })
@@ -1586,7 +1653,7 @@ mod tests {
         for role in [1, 2, 3] {
             assert!(player.package.is_none());
             player.package = Some(Package::from_files(files.clone())?);
-            player.start(42, role)?;
+            player.start_with_progress(42, role, None)?;
             assert_eq!(read(&mut player)?.unwrap(), [0; 4]);
         }
         assert_eq!(std::fs::read(file)?, b"solo");

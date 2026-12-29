@@ -138,25 +138,50 @@ fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> 
         .take(MAX_COVERS)
 }
 
-pub(crate) async fn load(
+pub(crate) async fn load_with_progress(
     reader: &Reader,
     covers: Vec<Option<Cid>>,
     featured: &[usize],
+    control: Option<&crate::app::LoadControl>,
 ) -> Vec<Option<String>> {
     let mut results = vec![None; covers.len()];
-    let mut requests =
-        stream::iter(cover_order(covers.len(), featured).map(|i| (i, covers[i].clone())))
-            .map(|(i, cid)| async move {
-                let cid = cid?;
-                let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
-                let data = reader.get(cid.hash, limit).await.ok()?;
-                Some((i, cover_thumbnail(&cid, &data)?))
-            })
-            .buffer_unordered(8);
+    let ordered: Vec<(usize, Option<Cid>)> = cover_order(covers.len(), featured)
+        .map(|i| (i, covers[i].clone()))
+        .collect();
+    let total = ordered.iter().filter(|(_, cid)| cid.is_some()).count();
+    let mut done = 0usize;
+    let mut requests = stream::iter(ordered)
+        .map(|(i, cid)| async move {
+            let cid = cid?;
+            let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
+            let data = reader
+                .get(cid.hash, limit)
+                .await
+                .ok()
+                .and_then(|bytes| cover_thumbnail(&cid, &bytes));
+            Some((i, data))
+        })
+        .buffer_unordered(8);
     let _ = tokio::time::timeout(Duration::from_secs(6), async {
         while let Some(row) = requests.next().await {
+            if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+                break;
+            }
             if let Some((i, data)) = row {
-                results[i] = Some(data);
+                if let Some(data) = data {
+                    results[i] = Some(data);
+                }
+                done += 1;
+                if let Some(c) = control
+                    && total > 0
+                {
+                    let frac = 0.30 + 0.60 * (done.min(total) as f32 / total as f32);
+                    c.set_fraction(
+                        "Loading artwork…",
+                        format!("{}/{total} covers", done.min(total)),
+                        frac,
+                    );
+                }
             }
         }
     })

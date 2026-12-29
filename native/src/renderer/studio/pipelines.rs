@@ -1098,7 +1098,8 @@ impl StudioPipelines {
             std::sync::Mutex::new((0..N_SLOTS).map(|_| None).collect());
         if workers <= 1 {
             while let Some((slot, job)) = queue.lock().unwrap().pop_front() {
-                if device_lost.load(Ordering::Acquire) {
+                if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire)
+                {
                     break;
                 }
                 let pipe = job();
@@ -1110,7 +1111,9 @@ impl StudioPipelines {
                 for _ in 0..workers {
                     s.spawn(|| {
                         loop {
-                            if device_lost.load(Ordering::Acquire) {
+                            if device_lost.load(Ordering::Acquire)
+                                || progress.cancelled.load(Ordering::Acquire)
+                            {
                                 break;
                             }
                             let next = queue.lock().unwrap().pop_front();
@@ -1123,7 +1126,7 @@ impl StudioPipelines {
                 }
             });
         }
-        if device_lost.load(Ordering::Acquire) {
+        if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
             return None;
         }
         let mut slots = results.into_inner().unwrap();
