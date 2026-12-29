@@ -245,14 +245,17 @@ export async function uploadFileToHashtree(
         return res
       },
     }
-    await stagedTree.push(cid, trackingRemote)
+    // push() reports blocks it could not store instead of throwing. Others need every block.
+    const pushed = await stagedTree.push(cid, trackingRemote, { signal: options.signal })
+    options.signal?.throwIfAborted()
+    if (pushed.failed > 0) throw pushed.errors[0]?.error ?? Error('Upload failed.')
     uploadedRemote = true
   } catch (err) {
     if (options.signal?.aborted) throw err
     remoteError = err instanceof Error ? err.message : 'Upload failed.'
   }
 
-  options.onProgress?.({ phase: 'done', completed: totalBlocks, total: totalBlocks })
+  if (uploadedRemote) options.onProgress?.({ phase: 'done', completed: totalBlocks, total: totalBlocks })
   const payload = encodeUploadFileResult({
     hash: cid.hash,
     key: cid.key,

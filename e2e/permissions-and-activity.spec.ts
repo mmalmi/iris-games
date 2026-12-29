@@ -130,6 +130,14 @@ function buildIoTestWasm(): Uint8Array {
       0x20, 2, ...i32Const(0), ...i32Store(12), // offset = 0
       0x20, 2, ...i32Const(16), 0x6a, 0x21, 2,
     0x0b,
+    // If KeyU pressed (keysPressedHi, mem[284] & 512): append IO_OP_UPLOAD_FILE (any file, default limit)
+    ...i32Const(284), ...i32Load(0), ...i32Const(512), 0x71,
+    0x04, 0x40,
+      0x20, 2, ...i32Const(5), ...i32Store(0), // reqId = 5
+      0x20, 2, ...i32Const(12), ...i32Store(4), // op = 12 (IO_OP_UPLOAD_FILE), flags = 0
+      0x20, 2, ...i32Const(0), ...i32Store(8), // len = 0
+      0x20, 2, ...i32Const(12), 0x6a, 0x21, 2,
+    0x0b,
     // header.io_out_len = $ioPtr - 4096
     ...i32Const(64), 0x20, 2, ...i32Const(4096), 0x6b, ...i32Store(120),
     ...i32Const(1), // STEP_RENDER
@@ -155,6 +163,7 @@ async function setupLazyGame(page: Page) {
       controls: [
         { action: 'Write data', key: 'KeyW' },
         { action: 'Social graph', key: 'KeyG' },
+        { action: 'Upload file', key: 'KeyU' },
       ],
     }
     const files = {
@@ -306,6 +315,38 @@ test('package-scoped lazy reads work without prompts; permissions default off; a
   await expect(page.getByTestId('settings-show-activity')).toBeChecked()
   await expect(page.getByText('Game permissions')).toBeVisible()
   await expect(page.getByRole('group', { name: 'Permissions for Lazy Vault' })).toBeVisible()
+})
+
+test('an upload that reaches no server offers a retry instead of closing as done', async ({ page }) => {
+  const { pin } = await setupLazyGame(page)
+  let online = false
+  let refused = 0
+  const stored: string[] = []
+  await page.route((url) => url.protocol === 'https:' && url.pathname === '/upload', async (r) => {
+    if (!online) {
+      refused++
+      return r.abort('namenotresolved')
+    }
+    const sha256 = r.request().headers()['x-sha-256']
+    stored.push(sha256)
+    return r.fulfill({ status: 201, json: { sha256 }, headers: { 'access-control-allow-origin': '*' } })
+  })
+  await page.goto(pin)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15000 })
+  await page.keyboard.press('u')
+  const dialog = page.getByTestId('upload-file-dialog')
+  await expect(dialog).toBeVisible()
+  await dialog.locator('input[type=file]').setInputFiles({
+    name: 'song.mp3', mimeType: 'audio/mpeg', buffer: Buffer.alloc(4096, 'song'),
+  })
+  await expect(dialog.getByRole('alert')).toHaveText('Could not reach upload servers. Retry or use on this device only.')
+  await expect(dialog.getByRole('button', { name: 'Use on this device only' })).toBeVisible()
+  expect(refused).toBeGreaterThan(0)
+
+  online = true
+  await dialog.getByRole('button', { name: 'Retry upload' }).click()
+  await expect(dialog).toBeHidden()
+  expect(stored.length).toBeGreaterThan(0)
 })
 
 test('touch viewport renders Activity Monitor and Permissions cleanly without overlap', async ({ browser, baseURL }) => {

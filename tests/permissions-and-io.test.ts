@@ -777,6 +777,71 @@ test('profile lookups are scoped to granted keys, bounded, polled and revocable'
   io.dispose()
 })
 
+test('a file counts as uploaded only when a server stored every block', async () => {
+  const { MemoryStore, toHex } = await import('@hashtree/core')
+  const { uploadFileToHashtree } = await import('../src/sandbox/file-upload.ts')
+  // Several distinct blocks plus the root that links them.
+  const bytes = new Uint8Array(5 * 1024 * 1024)
+  for (let i = 0; i < bytes.length; i += 4096) new DataView(bytes.buffer).setUint32(i, i + 1, true)
+  const upload = async (rejects: (attempt: number) => boolean, signal?: AbortSignal) => {
+    const stored = new MemoryStore()
+    const cache = new MemoryStore()
+    const progress: Array<{ phase: string; completed: number; total: number }> = []
+    let attempts = 0
+    const remote = {
+      get: (hash: Uint8Array) => stored.get(hash),
+      has: (hash: Uint8Array) => stored.has(hash),
+      delete: (hash: Uint8Array) => stored.delete(hash),
+      async put(hash: Uint8Array, data: Uint8Array) {
+        const attempt = ++attempts
+        if (rejects(attempt)) throw Error(`server refused block ${attempt}`)
+        return stored.put(hash, data)
+      },
+    }
+    const outcome = await uploadFileToHashtree(bytes, { name: 'song.mp3', mime: 'audio/mpeg' }, {
+      remote, cache, signal, onProgress: (p) => progress.push({ ...p }),
+    })
+    const uploading = progress.filter((p) => p.phase === 'uploading')
+    return { outcome, stored, cache, attempts, progress, uploading, last: uploading.at(-1)! }
+  }
+
+  const ok = await upload(() => false)
+  const total = ok.attempts
+  assert.ok(total >= 3, 'the sample must span several blocks')
+  assert.equal(ok.outcome.uploadedRemote, true)
+  assert.equal(ok.outcome.remoteError, undefined)
+  assert.deepEqual(ok.last, { phase: 'uploading', completed: total, total })
+  assert.equal(ok.progress.at(-1)!.phase, 'done')
+
+  const none = await upload(() => true)
+  assert.equal(none.attempts, total)
+  assert.equal(none.outcome.uploadedRemote, false)
+  assert.equal(none.outcome.remoteError, 'server refused block 1')
+  assert.deepEqual(none.uploading, [{ phase: 'uploading', completed: 0, total }])
+  assert.ok(none.progress.every((p) => p.phase !== 'done'))
+  // The same file still works on this device.
+  assert.deepEqual(none.outcome.payload, ok.outcome.payload)
+  for (const hash of ok.stored.keys()) assert.ok(await none.cache.has(hash), toHex(hash))
+
+  // One missing block makes the file unreadable for everyone else.
+  const some = await upload((attempt) => attempt === 2)
+  assert.equal(some.attempts, total)
+  assert.equal(some.outcome.uploadedRemote, false)
+  assert.equal(some.outcome.remoteError, 'server refused block 2')
+  assert.equal(some.last.completed, total - 1)
+  assert.ok(some.progress.every((p) => p.phase !== 'done'))
+
+  // Closing the dialog midway must not end as a finished upload.
+  const ctrl = new AbortController()
+  await assert.rejects(
+    upload((attempt) => {
+      if (attempt === 1) ctrl.abort()
+      return false
+    }, ctrl.signal),
+    { name: 'AbortError' },
+  )
+})
+
 test('generic file upload op validates accept filters, requires fresh input, and round-trips via storage read', async () => {
   const { MemoryStore } = await import('@hashtree/core')
   const {

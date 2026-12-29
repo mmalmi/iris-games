@@ -193,6 +193,10 @@ test('publish an original GLB as a verified free catalog listing only after remo
   await assert.rejects(send(' '), /title/)
   assert.equal(uploads, 0)
   await assert.rejects(send('Pine', { upload: async () => ({ uploadedRemote: false }) }), /Upload failed/)
+  const offline = { get: async () => null, has: async () => false, delete: async () => false, put: async () => { throw Error('offline') } }
+  await assert.rejects(send('Pine', {
+    upload: (bytes: Uint8Array) => uploadFileToHashtree(bytes, { name: 'item.glb' }, { remote: offline, cache: null }),
+  }), /Upload failed/)
   assert.equal(published, 0)
   await send('Pine')
   await assert.rejects(send('Pine', { publish: async () => ({ relayAccepted: false }) }), /No relay/)
