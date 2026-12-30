@@ -10,6 +10,7 @@ struct Preferences: Decodable {
   var selected: String?
   var account: GameProfile? { profiles.first { $0.npub == selected } }
   var show_presence = true
+  var show_on_lan = true
   var disable_message_notices = false
   var requests = "recent"
   var muted = false
@@ -38,18 +39,45 @@ final class GameSettings: ObservableObject {
   }
   private struct SocialState: Decodable {
     let threads: [Conversation]?
-    let connected: Bool?
+    let lan_peers: [LanPeer]?
+    let connected, lan_enabled, lan_visible, signed_in: Bool?
     let incoming, error: String?
   }
   @Published private(set) var conversations: [Conversation] = []
+  @Published private(set) var lanPeers: [LanPeer] = []
   @Published private(set) var connected = false
+  @Published private(set) var lanEnabled = true
+  @Published private(set) var lanVisible = true
+  @Published private(set) var signedIn = false
   @Published var socialError: String?
   var openFriends: ((String?) -> Void)?
   var onMessage: ((String) -> Void)?
   weak var updater: AppUpdater?
   private var polling: Timer?
+  private var friendsPanelOpen = false
   private var profilePoll: Timer?
   private var profilePollTicks = 0
+
+  private func syncPolling() {
+    let shouldPoll = friendsPanelOpen || prefs.selected != nil
+    if shouldPoll {
+      if polling == nil {
+        polling = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+          self?.social("poll")
+        }
+        polling?.tolerance = 0.1
+      }
+    } else {
+      polling?.invalidate()
+      polling = nil
+    }
+  }
+
+  func setFriendsOpen(_ open: Bool) {
+    friendsPanelOpen = open
+    social(open ? "browse:on" : "browse:off")
+    syncPolling()
+  }
 
   @discardableResult func social(_ command: String) -> Bool {
     guard let handle, let value = iris_friends_update(handle, command) else { return false }
@@ -61,6 +89,10 @@ final class GameSettings: ObservableObject {
     guard let threads = snapshot.threads else { return false }
     connected = snapshot.connected == true
     conversations = threads
+    if let peers = snapshot.lan_peers { lanPeers = peers }
+    if let enabled = snapshot.lan_enabled { lanEnabled = enabled }
+    if let visible = snapshot.lan_visible { lanVisible = visible }
+    if let signed = snapshot.signed_in { signedIn = signed }
     if let sender = snapshot.incoming { onMessage?(sender) }
     return true
   }
@@ -137,21 +169,16 @@ final class GameSettings: ObservableObject {
     error = state.warning
     let changed =
       self.prefs.selected != prefs.selected || self.prefs.show_presence != prefs.show_presence
+      || self.prefs.show_on_lan != prefs.show_on_lan
+      || self.prefs.disable_peers != prefs.disable_peers
       || self.prefs.requests != prefs.requests
     self.prefs = prefs
     if changed {
       if action.hasPrefix("import:") || action.hasPrefix("select:") {
         scheduleProfileNameRefresh()
       }
-      polling?.invalidate()
-      polling = nil
       social("read")
-      if prefs.show_presence {
-        polling = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-          self?.social("poll")
-        }
-        polling?.tolerance = 0.1
-      }
+      syncPolling()
     }
   }
 }
@@ -370,6 +397,16 @@ struct SettingsView: View {
               get: { settings.prefs.show_presence }, set: { _ in settings.update("presence") })
           )
           .disabled(settings.prefs.account == nil)
+          Toggle(
+            "Visible on local network",
+            isOn: Binding(
+              get: { settings.prefs.show_on_lan && !settings.prefs.disable_peers },
+              set: { _ in settings.update("lan_presence") })
+          )
+          .disabled(
+            settings.prefs.account == nil || !settings.prefs.show_presence
+              || settings.prefs.disable_peers
+          )
           Picker(
             "Friend requests",
             selection: Binding(
@@ -388,7 +425,7 @@ struct SettingsView: View {
           Text("Privacy")
         } footer: {
           Text(
-            "Only accepted friends see when you’re online. Turn off to appear invisible while still seeing online friends. Up to 20 pending friend requests, one per player per week."
+            "Only accepted friends see when you’re online. Turn off to appear invisible while still seeing online friends and nearby players. Visible on local network lets people on the same network find and add you."
           )
         }
         Section {

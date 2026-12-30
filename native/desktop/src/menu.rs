@@ -284,6 +284,7 @@ impl Line<'_> {
         self.card(rect, if hot { CARD_HOVER } else { CARD_BG }, 10);
         let on = match command {
             "presence" => prefs.show_presence,
+            "lan_presence" => prefs.show_on_lan && !prefs.disable_peers,
             "messages" => !prefs.disable_message_notices,
             "joins" => !prefs.disable_join_notices,
             "requests" => {

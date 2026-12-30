@@ -965,13 +965,14 @@ fn menu_event(
                     Some(Hit::Switch)
                 }
                 Key::D => Some(Hit::Tab(SettingsTab::Privacy)),
-                Key::_1 | Key::_2 | Key::_3 | Key::_4
+                Key::_1 | Key::_2 | Key::_3 | Key::_4 | Key::_5
                     if lib.settings_tab == SettingsTab::Privacy =>
                 {
-                    [Key::_1, Key::_2, Key::_3, Key::_4]
+                    [Key::_1, Key::_2, Key::_3, Key::_4, Key::_5]
                         .iter()
                         .position(|v| v == key)
-                        .map(|i| Hit::PrivacyOption(privacy::ROWS[i].1))
+                        .and_then(|i| privacy::ROWS.get(i))
+                        .map(|row| Hit::PrivacyOption(row.1))
                 }
                 Key::Tab => {
                     let tabs = SettingsTab::ALL;
@@ -1557,7 +1558,8 @@ fn main() -> Result<()> {
             }
         }
         panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
-        let poll_social = lib.settings.friends.enabled() || panel.pending();
+        let poll_social =
+            lib.settings.friends.active_transport() || chat.opened() || panel.pending();
         let watch_game_updating = game.as_ref().is_some_and(|g| g.update_install.is_some());
         let watch_active =
             lib.has_listing_watch() || game.as_ref().is_some_and(|g| !g.link.is_empty());
@@ -2318,6 +2320,7 @@ fn main() -> Result<()> {
             redraw = true;
         }
         redraw |= lib.settings.poll_profile_names();
+        lib.settings.friends.set_browsing(chat.opened());
         redraw |= lib.settings.friends.poll();
         if lib.poll_listing_watch() {
             redraw = true;

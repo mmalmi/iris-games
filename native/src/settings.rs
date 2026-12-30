@@ -86,6 +86,8 @@ pub struct Preferences {
     pub disable_message_notices: bool,
     #[serde(default = "default_true")]
     pub show_presence: bool,
+    #[serde(default = "default_true")]
+    pub show_on_lan: bool,
     pub requests: Requests,
     #[serde(default = "default_mouse_sensitivity")]
     pub mouse_sensitivity: f32,
@@ -129,6 +131,7 @@ impl Default for Preferences {
             disable_join_notices: false,
             disable_message_notices: false,
             show_presence: true,
+            show_on_lan: true,
             requests: Requests::default(),
             mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
             hud_chat: true,
@@ -401,31 +404,36 @@ impl Settings {
                 changed = true;
             }
         }
-        if changed
-            && std::fs::create_dir_all(&self.root).is_ok()
-            && let Ok(file) = tempfile::NamedTempFile::new_in(&self.root)
-            && serde_json::to_writer(&file, &self.prefs).is_ok()
-        {
-            let _ = file.persist(self.root.join("settings.json"));
+        if changed {
+            self.friends
+                .set_display_name(self.prefs.account().map(|a| a.name.clone()));
+            if std::fs::create_dir_all(&self.root).is_ok()
+                && let Ok(file) = tempfile::NamedTempFile::new_in(&self.root)
+                && serde_json::to_writer(&file, &self.prefs).is_ok()
+            {
+                let _ = file.persist(self.root.join("settings.json"));
+            }
         }
         changed
     }
 
     fn select_friends_account(&mut self) -> Result<()> {
+        let browsing = self.friends.browsing();
         self.friends = Friends::default();
         if let Some(key) = self.prefs.selected.as_deref() {
             self.friends
                 .set_account(PublicKey::from_bech32(key)?, &self.root);
         }
         self.friends.configure(&self.prefs);
+        self.friends.set_browsing(browsing);
         self.spawn_profile_name_lookup();
         Ok(())
     }
 
     fn start_friends(&mut self) -> Result<()> {
         let keys = self.signing_keys()?.context("Sign in first.")?;
-        self.friends.start(keys, self.prefs.show_presence)?;
         self.friends.configure(&self.prefs);
+        self.friends.start(keys, self.prefs.show_presence)?;
         self.spawn_profile_name_lookup();
         Ok(())
     }
@@ -466,6 +474,7 @@ impl Settings {
                 ensure!(next.selected.is_some(), "Sign in to change online status.");
                 next.show_presence = false;
             }
+            "lan_presence" => next.show_on_lan = !next.show_on_lan,
             "sound" => next.muted = !next.muted,
             "fps" => next.show_fps = !next.show_fps,
             "activity" => next.show_activity = !next.show_activity,
@@ -559,6 +568,7 @@ impl Settings {
             self.select_friends_account()?;
         }
         self.warning = None;
+        self.friends.configure(&self.prefs);
         if let Some(keys) = keys {
             self.friends.start(keys, self.prefs.show_presence)?;
         } else if self.prefs.selected.is_none() {
@@ -566,7 +576,6 @@ impl Settings {
         } else {
             self.friends.set_online(self.prefs.show_presence);
         }
-        self.friends.configure(&self.prefs);
         self.spawn_profile_name_lookup();
         Ok(())
     }
@@ -667,6 +676,9 @@ mod tests {
         assert!(!s.prefs.auto_install_updates);
         assert!(!s.prefs.launch_on_startup);
         assert!(s.prefs.start_minimized);
+        assert!(s.prefs.show_on_lan);
+        s.apply("lan_presence")?;
+        assert!(!s.prefs.show_on_lan);
         s.apply("show_players")?;
         s.apply("auto_mute_overmuted")?;
         s.apply("voice_compressor")?;

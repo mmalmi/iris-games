@@ -19,8 +19,15 @@ pub const FRIEND_SIGNAL_APP: &str = "iris-games";
 pub const FRIEND_WRAP_TTL_SEC: u64 = 30 * 24 * 3600;
 pub const FRIEND_WRAP_JITTER_SEC: u64 = 48 * 3600;
 
+pub const LAN_CARD_KIND: u16 = 24280;
+pub const LAN_CARD_TAG: &str = "iris-games-lan-v1";
+pub const LAN_CARD_TTL_SEC: u64 = 180;
+pub const LAN_SIGNAL_TAG: &str = "iris-games-lan-signal-v1";
+
 const MAX_PRESENCE_CIPHERTEXT: usize = 4096;
 const MAX_WRAP_CIPHERTEXT: usize = 16_384;
+const MAX_LAN_CARD_CONTENT: usize = 256;
+const MAX_LAN_SIGNAL_CIPHERTEXT: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +98,10 @@ fn is_lower_hex(value: &str, len: usize) -> bool {
 
 pub fn is_fips_peer(value: &str) -> bool {
     (value.starts_with("02") || value.starts_with("03")) && is_lower_hex(value, 66)
+}
+
+fn same_fips_peer(a: &str, b: &str) -> bool {
+    is_fips_peer(a) && is_fips_peer(b) && a[2..] == b[2..]
 }
 
 fn valid_package_name(value: &str) -> bool {
@@ -456,26 +467,24 @@ pub fn build_friend_wrap(
         Tag::parse(["p", &recipient.to_hex()])?,
         Tag::parse(["expiration", &(now_sec + FRIEND_WRAP_TTL_SEC).to_string()])?,
     ];
-    Ok(EventBuilder::new(Kind::from(FRIEND_WRAP_KIND), wrap_content)
-        .tags(wrap_tags)
-        .custom_created_at(Timestamp::from(now_sec.saturating_sub(wrap_jitter)))
-        .sign_with_keys(&wrap_keys)?)
+    Ok(
+        EventBuilder::new(Kind::from(FRIEND_WRAP_KIND), wrap_content)
+            .tags(wrap_tags)
+            .custom_created_at(Timestamp::from(now_sec.saturating_sub(wrap_jitter)))
+            .sign_with_keys(&wrap_keys)?,
+    )
 }
 
-pub fn open_friend_wrap(
-    recipient: &Keys,
-    wrap: &Event,
-    now_sec: u64,
-) -> Option<OpenedFriendWrap> {
+pub fn open_friend_wrap(recipient: &Keys, wrap: &Event, now_sec: u64) -> Option<OpenedFriendWrap> {
     let my_hex = recipient.public_key().to_hex();
     if wrap.kind.as_u16() != FRIEND_WRAP_KIND
         || wrap.content.is_empty()
         || wrap.content.len() > MAX_WRAP_CIPHERTEXT
         || wrap.tags.len() > 8
-        || !wrap
-            .tags
-            .iter()
-            .any(|t| t.as_slice().first().map(String::as_str) == Some("p") && t.content() == Some(my_hex.as_str()))
+        || !wrap.tags.iter().any(|t| {
+            t.as_slice().first().map(String::as_str) == Some("p")
+                && t.content() == Some(my_hex.as_str())
+        })
         || wrap.verify().is_err()
     {
         return None;
@@ -560,9 +569,222 @@ pub fn open_friend_wrap(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanCard {
+    pub pubkey: String,
+    pub name: String,
+    pub fips_peer: String,
+    pub updated_at: u64,
+    pub expires_at: u64,
+}
+
+/// Build an ephemeral signed LAN identity card bound to the sender's current FIPS peer key.
+/// Never published to Nostr relays; exchanged only directly over local-network FIPS links.
+pub fn build_lan_card(
+    keys: &Keys,
+    fips_peer: &str,
+    display_name: Option<&str>,
+    now_sec: u64,
+) -> Result<Event> {
+    ensure!(is_fips_peer(fips_peer), "Invalid FIPS peer");
+    let exp = now_sec.saturating_add(LAN_CARD_TTL_SEC);
+    let mut payload = json!({ "v": 1 });
+    if let Some(name) = display_name
+        .map(str::trim)
+        .filter(|n| crate::names::is_valid_display_name(n))
+    {
+        payload["name"] = json!(name);
+    }
+    let tags = vec![
+        Tag::parse(["t", LAN_CARD_TAG])?,
+        Tag::parse(["fips", fips_peer])?,
+        Tag::parse(["expiration", &exp.to_string()])?,
+    ];
+    Ok(
+        EventBuilder::new(Kind::from(LAN_CARD_KIND), payload.to_string())
+            .tags(tags)
+            .custom_created_at(Timestamp::from(now_sec))
+            .sign_with_keys(keys)?,
+    )
+}
+
+pub fn verify_lan_card(event: &Event, expected_fips_peer: &str, now_sec: u64) -> Option<LanCard> {
+    if !is_fips_peer(expected_fips_peer) {
+        return None;
+    }
+    let created = event.created_at.as_secs();
+    if event.kind.as_u16() != LAN_CARD_KIND
+        || event.tags.len() > 8
+        || event.content.len() > MAX_LAN_CARD_CONTENT
+        || single_tag(event, "t") != Some(LAN_CARD_TAG)
+        || !single_tag(event, "fips").is_some_and(|tag| same_fips_peer(tag, expected_fips_peer))
+        || created > now_sec.saturating_add(120)
+        || now_sec.saturating_sub(created) > LAN_CARD_TTL_SEC * 2
+        || event.verify().is_err()
+    {
+        return None;
+    }
+    let outer_exp = single_tag(event, "expiration").and_then(|s| s.parse::<u64>().ok());
+    if outer_exp.is_some_and(|exp| exp <= now_sec) {
+        return None;
+    }
+    let mut expires_at = created.saturating_add(LAN_CARD_TTL_SEC * 2);
+    if let Some(exp) = outer_exp {
+        expires_at = expires_at.min(exp);
+    }
+    if expires_at <= now_sec {
+        return None;
+    }
+    let data: Value = serde_json::from_str(&event.content).ok()?;
+    if data.get("v").and_then(Value::as_u64) != Some(1) {
+        return None;
+    }
+    let name = data
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| crate::names::is_valid_display_name(n))
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::names::fallback(event.pubkey));
+    Some(LanCard {
+        pubkey: event.pubkey.to_hex(),
+        name,
+        fips_peer: expected_fips_peer.to_owned(),
+        updated_at: created,
+        expires_at,
+    })
+}
+
+/// Build a compact NIP-44-encrypted friend signal for direct authenticated LAN FIPS delivery
+/// so friend requests and acceptances work offline without Nostr relays.
+pub fn build_direct_friend_signal(
+    sender: &Keys,
+    recipient: PublicKey,
+    fips_peer: &str,
+    signal: &FriendSignal,
+    now_sec: u64,
+) -> Result<Event> {
+    if sender.public_key() == recipient {
+        bail!("Cannot send friend signal to self");
+    }
+    ensure!(is_fips_peer(fips_peer), "Invalid FIPS peer");
+    let plaintext = serialize_signal(signal)?;
+    let ciphertext = nip44::encrypt(
+        sender.secret_key(),
+        &recipient,
+        plaintext,
+        nip44::Version::V2,
+    )?;
+    let tags = vec![
+        Tag::parse(["p", &recipient.to_hex()])?,
+        Tag::parse(["fips", fips_peer])?,
+        Tag::parse(["t", LAN_SIGNAL_TAG])?,
+    ];
+    Ok(
+        EventBuilder::new(Kind::from(FRIEND_SIGNAL_KIND), ciphertext)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(now_sec))
+            .sign_with_keys(sender)?,
+    )
+}
+
+pub fn open_direct_friend_signal(
+    recipient: &Keys,
+    event: &Event,
+    expected_fips_peer: &str,
+    now_sec: u64,
+) -> Option<OpenedFriendWrap> {
+    if !is_fips_peer(expected_fips_peer) {
+        return None;
+    }
+    let my_hex = recipient.public_key().to_hex();
+    let created = event.created_at.as_secs();
+    if event.kind.as_u16() != FRIEND_SIGNAL_KIND
+        || event.pubkey == recipient.public_key()
+        || event.tags.len() > 8
+        || event.content.is_empty()
+        || event.content.len() > MAX_LAN_SIGNAL_CIPHERTEXT
+        || single_tag(event, "p") != Some(my_hex.as_str())
+        || !single_tag(event, "fips").is_some_and(|tag| same_fips_peer(tag, expected_fips_peer))
+        || single_tag(event, "t") != Some(LAN_SIGNAL_TAG)
+        || created > now_sec.saturating_add(120)
+        || now_sec.saturating_sub(created) > 300
+        || event.verify().is_err()
+    {
+        return None;
+    }
+    let plaintext = nip44::decrypt(recipient.secret_key(), &event.pubkey, &event.content).ok()?;
+    let signal_val: Value = serde_json::from_str(&plaintext).ok()?;
+    let signal = parse_signal(&signal_val)?;
+    Some(OpenedFriendWrap {
+        wrap_id: event.id.to_hex(),
+        sender: event.pubkey.to_hex(),
+        created_at: created,
+        signal,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_card_and_direct_signal_verify_fips_binding_names_and_mtu_bounds() -> Result<()> {
+        let alice = Keys::generate();
+        let bob = Keys::generate();
+        let now_sec = 1_767_100_000;
+        let peer_a = format!("02{}", "a".repeat(64));
+        let peer_b = format!("03{}", "b".repeat(64));
+
+        let card = build_lan_card(&alice, &peer_a, Some("Sirius"), now_sec)?;
+        let packet_bytes = json!({"v": 1, "type": "lan_card", "card": card}).to_string();
+        assert!(
+            packet_bytes.len() < 1100,
+            "lan_card packet must fit comfortably inside a single UDP FIPS MTU ({} bytes)",
+            packet_bytes.len()
+        );
+        let parsed = verify_lan_card(&card, &peer_a, now_sec).unwrap();
+        assert_eq!(parsed.pubkey, alice.public_key().to_hex());
+        assert_eq!(parsed.name, "Sirius");
+        assert_eq!(parsed.fips_peer, peer_a);
+        // Same x-only FIPS peer with opposite parity prefix (03 vs 02) also verifies.
+        let peer_a_odd = format!("03{}", "a".repeat(64));
+        assert!(verify_lan_card(&card, &peer_a_odd, now_sec).is_some());
+        // Reject wrong FIPS source peer (prevents forwarding/spoofing) and expired cards.
+        assert!(verify_lan_card(&card, &peer_b, now_sec).is_none());
+        assert!(verify_lan_card(&card, &peer_a, now_sec + LAN_CARD_TTL_SEC).is_none());
+
+        // Unsafe or npub-looking names fall back to deterministic coolName.
+        let bad_name = build_lan_card(&alice, &peer_a, Some("npub1spoof"), now_sec)?;
+        let fallback = verify_lan_card(&bad_name, &peer_a, now_sec).unwrap();
+        assert_eq!(fallback.name, crate::names::fallback(alice.public_key()));
+
+        // Direct LAN friend signals (both FriendRequest and PresenceGrant) stay well under MTU.
+        let ch = PresenceChannel::generate(0, now_sec);
+        for signal in [
+            FriendSignal::FriendRequest,
+            FriendSignal::PresenceGrant {
+                channel_pk: ch.channel_pk.clone(),
+                read_sk: ch.read_sk.clone(),
+                epoch: ch.epoch,
+            },
+        ] {
+            let ev =
+                build_direct_friend_signal(&alice, bob.public_key(), &peer_a, &signal, now_sec)?;
+            let wire = json!({"v": 1, "type": "signal", "event": ev}).to_string();
+            assert!(
+                wire.len() < 1100,
+                "direct friend signal must fit in one UDP FIPS datagram ({} bytes)",
+                wire.len()
+            );
+            let opened = open_direct_friend_signal(&bob, &ev, &peer_a, now_sec).unwrap();
+            assert_eq!(opened.sender, alice.public_key().to_hex());
+            assert_eq!(opened.signal, signal);
+            assert!(open_direct_friend_signal(&bob, &ev, &peer_b, now_sec).is_none());
+            assert!(open_direct_friend_signal(&alice, &ev, &peer_a, now_sec).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn web_encrypted_presence_and_friend_wrap_parity_vectors() -> Result<()> {
