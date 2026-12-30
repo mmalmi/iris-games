@@ -219,7 +219,7 @@ export function classifyRoute(loc: LocationLike): ClassifiedRoute {
     }
   }
 
-  if (search === '?sandbox') {
+  if (search === '?sandbox' || new URLSearchParams(search).has('sandbox')) {
     return { kind: 'sandbox-dev', key: 'sandbox-dev', url, hash }
   }
 

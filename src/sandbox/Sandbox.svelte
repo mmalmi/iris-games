@@ -1146,8 +1146,10 @@
     clearTimeout(profileRetryTimer)
     profileLifetime.abort()
     closeProfiles?.()
-    if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__irisGpuStats) {
-      delete (window as unknown as Record<string, unknown>).__irisGpuStats
+    if (typeof window !== 'undefined') {
+      const w = window as unknown as Record<string, unknown>
+      delete w.__irisGpuStats
+      delete w.__irisGpuProfile
     }
   })
 
@@ -5158,7 +5160,9 @@
           renderer = new Renderer(glCanvas, hudCanvas)
           if (showActivity || gpuProfileRequested) renderer.setProfiling(true)
           if (typeof window !== 'undefined') {
-            ;(window as unknown as Record<string, unknown>).__irisGpuStats = () => renderer?.getStats()
+            const w = window as unknown as Record<string, unknown>
+            w.__irisGpuStats = () => renderer?.getStats()
+            w.__irisGpuProfile = (on: boolean) => renderer?.setProfiling(Boolean(on))
           }
           let bitmaps: Array<{ slot: number; bitmap: ImageBitmap } | null>
           try {
