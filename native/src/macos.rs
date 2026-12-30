@@ -185,7 +185,8 @@ unsafe extern "C" fn iris_frame(
     error(guard(|| {
         let win = unsafe { &mut *window };
         let mut inp = unsafe { *input };
-        let f = u32::from_le_bytes(inp[12..16].try_into().unwrap()) | win.renderer.gpu_input_flags();
+        let f =
+            u32::from_le_bytes(inp[12..16].try_into().unwrap()) | win.renderer.gpu_input_flags();
         inp[12..16].copy_from_slice(&f.to_le_bytes());
         win.player.step_into(&inp, dt, &mut win.frame)?;
         unsafe {
@@ -595,6 +596,7 @@ unsafe extern "C" fn iris_settings_update(handle: *mut Settings, command: *const
         Ok(json!({
             "prefs": settings.prefs,
             "warning": settings.warning,
+            "profile_edit": settings.profile_edit,
         }))
     });
     owned(
@@ -602,6 +604,20 @@ unsafe extern "C" fn iris_settings_update(handle: *mut Settings, command: *const
             .unwrap_or_else(|e| json!({"error":e.to_string()}))
             .to_string(),
     )
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn iris_player_apply_profile(window: *mut Window, handle: *mut Settings) -> bool {
+    if window.is_null() || handle.is_null() {
+        return false;
+    }
+    let win = unsafe { &*window };
+    let settings = unsafe { &mut *handle };
+    if let Some((event, avatar)) = settings.take_saved_profile() {
+        win.player.apply_local_profile(event, avatar);
+        return true;
+    }
+    false
 }
 
 #[unsafe(no_mangle)]

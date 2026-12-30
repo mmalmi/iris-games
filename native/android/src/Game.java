@@ -6,12 +6,16 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.view.inputmethod.InputMethodManager;
 import android.os.*;
 import android.view.*;
 import android.widget.*;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -20,6 +24,10 @@ import static to.iris.games.Ui.*;
 
 public final class Game extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
     private static final int REQ_MIC = 11;
+    private static final int PICK_PROFILE_IMAGE = 74;
+    private static final int MAX_PROFILE_IMAGE_BYTES = 10 * 1024 * 1024;
+    String pickedProfileImagePath;
+    String pickedProfileImageName;
     private Ui ui;
     private Controls controls;
     private TextView status;
@@ -611,6 +619,71 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
         menuButton.setTextColor(WHITE);
         if (action != null) action.run();
         else Friends.open(this);
+    }
+    JSONObject profileRequest(String input) {
+        try {
+            byte[] raw = Native.request(getFilesDir().getAbsolutePath(), "profile", input);
+            return new JSONObject(new String(raw, StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            JSONObject err = new JSONObject();
+            try { err.put("error", "Profile unavailable."); } catch (JSONException ignored) {}
+            return err;
+        }
+    }
+    void pickProfileImage() {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(intent, PICK_PROFILE_IMAGE);
+        } catch (Exception e) {
+            ui.toast("Could not open photo picker.");
+        }
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != PICK_PROFILE_IMAGE || result != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        if (uri == null) return;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) {
+                ui.toast("Could not read selected image.");
+                return;
+            }
+            String mime = getContentResolver().getType(uri);
+            String ext = ".png";
+            if ("image/jpeg".equalsIgnoreCase(mime)) ext = ".jpg";
+            else if ("image/webp".equalsIgnoreCase(mime)) ext = ".webp";
+            else if ("image/gif".equalsIgnoreCase(mime)) ext = ".gif";
+            else if ("image/avif".equalsIgnoreCase(mime)) ext = ".avif";
+            File outFile = new File(getCacheDir(), "iris-profile-upload" + ext);
+            byte[] buf = new byte[16384];
+            int total = 0;
+            try (FileOutputStream out = new FileOutputStream(outFile)) {
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    total += n;
+                    if (total > MAX_PROFILE_IMAGE_BYTES) {
+                        out.close();
+                        outFile.delete();
+                        ui.toast("Image must be 10 MB or smaller.");
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
+            if (total == 0) {
+                outFile.delete();
+                ui.toast("Selected image file is empty.");
+                return;
+            }
+            pickedProfileImagePath = outFile.getAbsolutePath();
+            String last = uri.getLastPathSegment();
+            pickedProfileImageName = (last != null && !last.trim().isEmpty()) ? last.trim() : ("photo" + ext);
+            if (overlay != null) overlay.render();
+        } catch (Exception e) {
+            ui.toast("Could not load selected image.");
+        }
     }
 
     // All network transitions originate in an explicit user action. The player

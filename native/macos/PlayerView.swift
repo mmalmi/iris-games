@@ -431,6 +431,13 @@ final class PlayerView: NSView {
     }
     return (reply.message, reply.error)
   }
+  func applyProfile(_ settings: GameSettings) {
+    guard let player, let handle = settings.rawHandle else { return }
+    if iris_player_apply_profile(player, handle) {
+      nextStatus = 0
+      if let status = currentStatus() { onStatus?(status) }
+    }
+  }
   func setVoiceState(listen: Bool, speakArmed: Bool) {
     guard let player, online else { return }
     iris_set_voice_state(player, listen, speakArmed)

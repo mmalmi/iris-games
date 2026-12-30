@@ -1,8 +1,16 @@
 import AppKit
 import SwiftUI
 
-struct GameProfile: Decodable {
+struct GameProfile: Decodable, Equatable {
   let name, npub: String
+  let picture: String?
+}
+
+struct ProfileEditState: Decodable, Equatable {
+  var saving = false
+  var status: String?
+  var error: String?
+  var revision: UInt64 = 0
 }
 
 struct Preferences: Decodable {
@@ -36,6 +44,7 @@ final class GameSettings: ObservableObject {
   private struct State: Decodable {
     let prefs: Preferences?
     let warning, error: String?
+    let profile_edit: ProfileEditState?
   }
   private struct SocialState: Decodable {
     let threads: [Conversation]?
@@ -49,14 +58,17 @@ final class GameSettings: ObservableObject {
   @Published private(set) var lanEnabled = true
   @Published private(set) var lanVisible = true
   @Published private(set) var signedIn = false
+  @Published private(set) var profileEdit = ProfileEditState()
   @Published var socialError: String?
   var openFriends: ((String?) -> Void)?
   var onMessage: ((String) -> Void)?
+  var onProfileSaved: (() -> Void)?
   weak var updater: AppUpdater?
   private var polling: Timer?
   private var friendsPanelOpen = false
   private var profilePoll: Timer?
   private var profilePollTicks = 0
+  private var profileSavePoll: Timer?
 
   private func syncPolling() {
     let shouldPoll = friendsPanelOpen || prefs.selected != nil
@@ -130,6 +142,7 @@ final class GameSettings: ObservableObject {
   deinit {
     polling?.invalidate()
     profilePoll?.invalidate()
+    profileSavePoll?.invalidate()
     if let handle { iris_settings_close(handle) }
   }
 
@@ -158,6 +171,35 @@ final class GameSettings: ObservableObject {
 
   func lobby() -> UnsafeMutableRawPointer? { iris_lobby_open(handle) }
 
+  private func syncProfileSavePolling() {
+    if profileEdit.saving {
+      if profileSavePoll == nil {
+        profileSavePoll = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
+          [weak self] _ in
+          self?.update("")
+        }
+        profileSavePoll?.tolerance = 0.08
+      }
+    } else {
+      profileSavePoll?.invalidate()
+      profileSavePoll = nil
+    }
+  }
+
+  func saveProfile(name: String, picture: String, imagePath: String?) {
+    var payload: [String: String] = ["name": name, "picture": picture]
+    if let imagePath, !imagePath.isEmpty {
+      payload["image_path"] = imagePath
+    }
+    guard let data = try? JSONEncoder().encode(payload),
+      let json = String(data: data, encoding: .utf8)
+    else {
+      error = "Could not encode profile update."
+      return
+    }
+    update("edit_profile:" + json)
+  }
+
   func update(_ action: String) {
     guard let handle else { return }
     let raw = takeString(iris_settings_update(handle, action))
@@ -167,6 +209,14 @@ final class GameSettings: ObservableObject {
       return
     }
     error = state.warning
+    let prevEdit = self.profileEdit
+    if let edit = state.profile_edit {
+      self.profileEdit = edit
+      syncProfileSavePolling()
+      if edit.revision != prevEdit.revision && !edit.saving && edit.error == nil {
+        onProfileSaved?()
+      }
+    }
     let changed =
       self.prefs.selected != prefs.selected || self.prefs.show_presence != prefs.show_presence
       || self.prefs.show_on_lan != prefs.show_on_lan

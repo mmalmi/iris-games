@@ -20,6 +20,7 @@ mod macos;
 mod names;
 pub mod net;
 pub mod package;
+pub mod profile_edit;
 pub mod renderer;
 pub mod runtime;
 pub mod settings;

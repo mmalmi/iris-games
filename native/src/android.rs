@@ -118,6 +118,7 @@ unsafe extern "C" fn ig_request(
         let (root, op, input) = unsafe { (Path::new(string(root)?), string(op)?, string(input)?) };
         match op {
             "friends" => crate::android_friends::command(root, input),
+            "profile" => crate::android_friends::profile_command(root, input),
             "library" => library(root),
             "autostart" => {
                 let id = crate::net::host_session::take_autostart_matching(
@@ -345,6 +346,9 @@ unsafe extern "C" fn ig_mix(game: *mut Game, samples: *mut f32, frames: usize) {
 unsafe extern "C" fn ig_status(game: *mut Game, players: bool) -> Text {
     let status = guard(|| {
         let game = unsafe { &*game };
+        if let Some((event, avatar)) = crate::android_friends::take_saved_profile() {
+            game.player.apply_local_profile(event, avatar);
+        }
         let game_update = game.player.game_update();
         Ok(match game.player.status() {
             Some(s) => {

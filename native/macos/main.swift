@@ -42,6 +42,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard let self else { return }
       self.friends.show(self.settings, key: key)
     }
+    settings.onProfileSaved = { [weak self] in
+      guard let self else { return }
+      self.player?.applyProfile(self.settings)
+    }
     prefsSub = settings.$prefs.sink { [weak self] prefs in
       DispatchQueue.main.async {
         self?.syncVoice()

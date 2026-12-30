@@ -1415,6 +1415,15 @@ impl Player {
             .map(|net| net.roster.rows_capped(&net.status(), max_peers))
             .unwrap_or_default()
     }
+    pub fn apply_local_profile(
+        &self,
+        event: nostr::Event,
+        avatar: Option<std::sync::Arc<crate::net::roster::Avatar>>,
+    ) {
+        if let Some(net) = &self.network {
+            net.roster.apply_local_profile(event, avatar);
+        }
+    }
     pub fn status(&self) -> Option<Status> {
         self.network.as_ref().map(Session::status)
     }

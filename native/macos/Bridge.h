@@ -44,6 +44,7 @@ void iris_voice_dsp_free(void *dsp);
 // Main-thread only. One owner per application session.
 void *iris_settings_open(const char *root, char **error);
 char *iris_settings_update(void *settings, const char *command);
+bool iris_player_apply_profile(void *player, void *settings);
 void iris_settings_close(void *settings);
 
 void *iris_lobby_open(const void *settings);

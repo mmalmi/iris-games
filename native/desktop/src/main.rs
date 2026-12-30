@@ -371,7 +371,8 @@ impl PortraitSlots {
         if let Some(av) = avatar {
             let slot = self.avatars.len() as u32;
             self.avatars.push(Some(av));
-            self.textures.insert(key.to_owned(), PLAYER_FACE_BASE + slot);
+            self.textures
+                .insert(key.to_owned(), PLAYER_FACE_BASE + slot);
         }
     }
 }
@@ -391,7 +392,11 @@ fn collect_portraits(
     if chat_open {
         for row in &lib.settings.friends.threads {
             fetch_keys.push(&row.key);
-            slots.insert(&row.key, cache.avatar_for(&row.key), cache.name_for(&row.key));
+            slots.insert(
+                &row.key,
+                cache.avatar_for(&row.key),
+                cache.name_for(&row.key),
+            );
         }
         for peer in &lib.settings.friends.lan_peers {
             fetch_keys.push(&peer.key);
@@ -415,13 +420,13 @@ fn collect_portraits(
             }
         }
     }
-    if include_launcher {
-        if let Some(acct) = lib.settings.prefs.account() {
-            fetch_keys.push(&acct.npub);
-            if let Some(hex) = pubkey_hex(&acct.npub) {
-                slots.insert(&hex, cache.avatar_for(&acct.npub), None);
-            }
+    if let Some(acct) = lib.settings.prefs.account() {
+        fetch_keys.push(&acct.npub);
+        if let Some(hex) = pubkey_hex(&acct.npub) {
+            slots.insert(&hex, cache.avatar_for(&acct.npub), None);
         }
+    }
+    if include_launcher {
         if lib.options && lib.settings_tab == SettingsTab::Profiles {
             for prof in &lib.settings.prefs.profiles {
                 fetch_keys.push(&prof.npub);
@@ -1634,6 +1639,7 @@ fn main() -> Result<()> {
     let mut game: Option<Game> = None;
     let mut pending_start: Option<PendingStart> = None;
     let mut folder_rx: Option<Receiver<PathBuf>> = None;
+    let mut profile_image_rx: Option<Receiver<PathBuf>> = None;
     let mut cover_cache = CoverCache::default();
     let avatars_cache = ProfileCache::new(smoke);
     let mut avatar_revision = avatars_cache.revision();
@@ -2053,9 +2059,12 @@ fn main() -> Result<()> {
                                 }
                                 Action::Page(page) => {
                                     voice.set_ptt_held(false);
+                                    if page == Page::Profile {
+                                        g.ui.sync_profile_draft(&lib.settings.prefs, false);
+                                    }
                                     g.overlay(page);
                                     mouse.set_relative_mouse_mode(&window, false);
-                                    if page == Page::Chat {
+                                    if matches!(page, Page::Chat | Page::Profile) {
                                         text.start(&window);
                                     }
                                 }
@@ -2120,6 +2129,29 @@ fn main() -> Result<()> {
                             }
                             Action::Fullscreen => window
                                 .set_fullscreen(window.fullscreen_state() == FullscreenType::Off)?,
+                            Action::ProfileChooseImage => {
+                                let (tx, rx) = mpsc::channel();
+                                let filters = [sdl3::dialog::DialogFileFilter {
+                                    name: "Images",
+                                    pattern: "png;jpg;jpeg;webp;gif;avif",
+                                }];
+                                match sdl3::dialog::show_open_file_dialog(
+                                    &filters,
+                                    None::<PathBuf>,
+                                    false,
+                                    &window,
+                                    Box::new(move |res, _| {
+                                        if let Ok(paths) = res
+                                            && let Some(first) = paths.into_iter().next()
+                                        {
+                                            let _ = tx.send(first);
+                                        }
+                                    }),
+                                ) {
+                                    Ok(()) => profile_image_rx = Some(rx),
+                                    Err(err) => g.ui.toast(format!("Could not open picker: {err}")),
+                                }
+                            }
                             Action::CycleMic => {
                                 if let Err(err) = cycle_mic(&sdl, &mut lib, &mut voice) {
                                     g.ui.toast(err.to_string());
@@ -2175,7 +2207,7 @@ fn main() -> Result<()> {
                         if g.ui.open() {
                             voice.set_ptt_held(false);
                             mouse.set_relative_mouse_mode(&window, false);
-                            if g.ui.page == Page::Chat {
+                            if matches!(g.ui.page, Page::Chat | Page::Profile) {
                                 text.start(&window);
                             } else if !chat.opened() {
                                 text.stop(&window);
@@ -2456,6 +2488,29 @@ fn main() -> Result<()> {
             redraw = true;
         }
         redraw |= lib.settings.poll_profile_names();
+        if let Some((event, avatar)) = lib.settings.take_saved_profile() {
+            avatars_cache.apply_profile_event(event.clone(), avatar.clone());
+            if let Some(g) = game.as_mut() {
+                g.player.apply_local_profile(event, avatar);
+                g.ui.sync_profile_draft(&lib.settings.prefs, true);
+            }
+            redraw = true;
+        }
+        if let Some(rx) = profile_image_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(path) => {
+                    profile_image_rx = None;
+                    if let Some(g) = game.as_mut() {
+                        g.ui.set_profile_image_path(path);
+                    }
+                    redraw = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    profile_image_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         lib.settings.friends.set_browsing(chat.opened());
         redraw |= lib.settings.friends.poll();
         let next_avatar_revision = avatars_cache.revision();
@@ -3319,13 +3374,8 @@ fn main() -> Result<()> {
                     }
                     continue;
                 }
-                let portraits = collect_portraits(
-                    &lib,
-                    &avatars_cache,
-                    chat.opened(),
-                    &[],
-                    !chat.opened(),
-                );
+                let portraits =
+                    collect_portraits(&lib, &avatars_cache, chat.opened(), &[], !chat.opened());
                 presenter.renderer().set_avatars(&portraits.avatars);
                 let mut frame = if chat.opened() {
                     chat.frame(&lib, size, &font, &portraits.textures, &portraits.names)

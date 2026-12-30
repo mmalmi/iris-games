@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 let overlayAccent = Color(red: 0.84, green: 1, blue: 0.47)
 let latencyGood = Color(red: 0.66, green: 0.96, blue: 0.64)
@@ -66,7 +67,7 @@ struct SpeakingBadge: View {
 }
 
 final class GameSession: ObservableObject {
-  enum Page { case menu, controls, multiplayer, chat }
+  enum Page { case menu, controls, multiplayer, chat, profile }
   enum Action: CaseIterable {
     case resume, chat, invite, multiplayer, controls, browser, library, quit
   }
@@ -580,6 +581,301 @@ struct OverlayButton: ButtonStyle {
   }
 }
 
+private struct ProfileOverlayView: View {
+  @ObservedObject var session: GameSession
+  @ObservedObject var settings: GameSettings
+  @State private var nameDraft = ""
+  @State private var pictureDraft = ""
+  @State private var pickedPath: String?
+  @State private var pickedPreview: NSImage?
+  @State private var loadedAccountKey = ""
+  @State private var signingInWithKey = false
+  @State private var secretKey = ""
+
+  private var selfSessionAvatar: NSImage? {
+    guard let encoded = session.status?.playerRows?.first(where: { $0.isSelf })?.avatar,
+      let data = Data(base64Encoded: encoded)
+    else { return nil }
+    return NSImage(data: data)
+  }
+
+  private func syncDraft(force: Bool = false) {
+    guard let account = settings.prefs.account else {
+      loadedAccountKey = ""
+      nameDraft = ""
+      pictureDraft = ""
+      pickedPath = nil
+      pickedPreview = nil
+      return
+    }
+    if force || loadedAccountKey != account.npub {
+      loadedAccountKey = account.npub
+      nameDraft = account.name
+      pictureDraft = account.picture ?? ""
+      pickedPath = nil
+      pickedPreview = nil
+    }
+  }
+
+  private var hasChanges: Bool {
+    guard let account = settings.prefs.account else { return false }
+    if pickedPath != nil { return true }
+    if nameDraft.trimmingCharacters(in: .whitespacesAndNewlines) != account.name { return true }
+    return pictureDraft.trimmingCharacters(in: .whitespacesAndNewlines) != (account.picture ?? "")
+  }
+
+  private func chooseImage() {
+    let panel = NSOpenPanel()
+    panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.message = "Choose a profile picture (up to 10 MB)"
+    guard panel.runModal() == .OK, let url = panel.url else { return }
+    pickedPath = url.path
+    pickedPreview = NSImage(contentsOf: url)
+    settings.error = nil
+  }
+
+  private func submitProfile() {
+    guard !settings.profileEdit.saving, hasChanges else { return }
+    settings.saveProfile(name: nameDraft, picture: pictureDraft, imagePath: pickedPath)
+  }
+
+  private func submitImport() {
+    let key = secretKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return }
+    settings.update("import:" + key)
+    if settings.error == nil {
+      secretKey = ""
+      signingInWithKey = false
+      syncDraft(force: true)
+    }
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        Text(settings.prefs.account == nil ? "Profile" : "Edit profile")
+          .font(.system(size: 20, weight: .bold, design: .rounded))
+        Spacer()
+        if settings.profileEdit.saving {
+          ProgressView().controlSize(.small)
+        }
+      }
+
+      if let account = settings.prefs.account {
+        HStack(spacing: 14) {
+          Group {
+            if let img = pickedPreview ?? selfSessionAvatar {
+              Image(nsImage: img)
+                .resizable()
+                .scaledToFill()
+                .clipShape(Circle())
+            } else if let url = URL(string: pictureDraft.trimmingCharacters(in: .whitespacesAndNewlines)),
+              url.scheme == "https"
+            {
+              AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                  image.resizable().scaledToFill().clipShape(Circle())
+                } else {
+                  Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .foregroundStyle(.white.opacity(0.6))
+                }
+              }
+            } else {
+              Image(systemName: "person.crop.circle.fill")
+                .resizable()
+                .foregroundStyle(.white.opacity(0.6))
+            }
+          }
+          .frame(width: 56, height: 56)
+          .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+
+          VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 8) {
+              Button {
+                chooseImage()
+              } label: {
+                Label(
+                  pickedPath == nil ? "Choose image…" : "Change image…",
+                  systemImage: "photo.fill"
+                )
+                .font(.system(size: 12.5, weight: .semibold))
+                .padding(.horizontal, 11).padding(.vertical, 6)
+              }
+              .buttonStyle(OverlayButton(round: true))
+              .disabled(settings.profileEdit.saving)
+
+              if pickedPath != nil || !pictureDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Button("Remove") {
+                  pickedPath = nil
+                  pickedPreview = nil
+                  pictureDraft = ""
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .disabled(settings.profileEdit.saving)
+              }
+            }
+            if let pickedPath {
+              Text(URL(fileURLWithPath: pickedPath).lastPathComponent)
+                .font(.caption)
+                .foregroundStyle(overlayAccent)
+                .lineLimit(1)
+            } else {
+              Text("PNG, JPEG, WebP, or GIF")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+
+        VStack(alignment: .leading, spacing: 5) {
+          Text("Display name")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          TextField("Display name", text: $nameDraft)
+            .textFieldStyle(.roundedBorder)
+            .disabled(settings.profileEdit.saving)
+            .onSubmit(submitProfile)
+        }
+
+        VStack(alignment: .leading, spacing: 5) {
+          Text("Picture URL")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          TextField("https://…", text: $pictureDraft)
+            .textFieldStyle(.roundedBorder)
+            .disabled(settings.profileEdit.saving)
+            .onChange(of: pictureDraft) { _, newValue in
+              if !newValue.isEmpty && pickedPath != nil {
+                pickedPath = nil
+                pickedPreview = nil
+              }
+            }
+            .onSubmit(submitProfile)
+        }
+
+        HStack(spacing: 10) {
+          Button(action: submitProfile) {
+            Text(settings.profileEdit.saving ? "Saving…" : "Save profile")
+              .font(.system(size: 13.5, weight: .bold, design: .rounded))
+              .padding(.horizontal, 16)
+              .padding(.vertical, 8)
+          }
+          .buttonStyle(OverlayButton(emphasized: true, round: true))
+          .disabled(settings.profileEdit.saving || !hasChanges)
+
+          if let err = settings.profileEdit.error ?? settings.error {
+            Text(err)
+              .font(.caption)
+              .foregroundStyle(latencyBad)
+              .fixedSize(horizontal: false, vertical: true)
+          } else if let status = settings.profileEdit.status {
+            Text(status)
+              .font(.caption)
+              .foregroundStyle(overlayAccent)
+          }
+        }
+
+        Divider().padding(.top, 2)
+
+        HStack(spacing: 10) {
+          if settings.prefs.profiles.count > 1 {
+            Menu("Switch profile") {
+              ForEach(settings.prefs.profiles, id: \.npub) { item in
+                Button {
+                  settings.update("select:" + item.npub)
+                } label: {
+                  if item.npub == account.npub {
+                    Label(item.name, systemImage: "checkmark")
+                  } else {
+                    Text(item.name)
+                  }
+                }
+              }
+            }
+            .controlSize(.small)
+          }
+          Spacer()
+          Button("Sign out") {
+            settings.update("signout")
+          }
+          .buttonStyle(.plain)
+          .font(.system(size: 12.5, weight: .medium))
+          .foregroundStyle(.secondary)
+          .disabled(settings.profileEdit.saving)
+        }
+      } else {
+        Text("Create a profile or sign in to set your display name and picture across games.")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+
+        if signingInWithKey {
+          SecureField("Secret key (nsec1…)", text: $secretKey)
+            .textFieldStyle(.roundedBorder)
+            .onSubmit(submitImport)
+          HStack(spacing: 8) {
+            Button(action: submitImport) {
+              Text("Sign in")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+            }
+            .buttonStyle(OverlayButton(emphasized: true, round: true))
+            .disabled(secretKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            Button("Cancel") {
+              secretKey = ""
+              signingInWithKey = false
+              settings.error = nil
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.secondary)
+          }
+        } else {
+          HStack(spacing: 8) {
+            Button {
+              settings.update("create")
+              syncDraft(force: true)
+            } label: {
+              Text("Create profile")
+                .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                .padding(.horizontal, 15).padding(.vertical, 8)
+            }
+            .buttonStyle(OverlayButton(emphasized: true, round: true))
+
+            Button {
+              signingInWithKey = true
+            } label: {
+              Text("Sign in with a key")
+                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .padding(.horizontal, 13).padding(.vertical, 8)
+            }
+            .buttonStyle(OverlayButton(round: true))
+          }
+        }
+
+        if let err = settings.error {
+          Text(err).font(.caption).foregroundStyle(latencyBad)
+        }
+      }
+    }
+    .padding(20)
+    .onAppear { syncDraft() }
+    .onChange(of: settings.prefs.selected) { _, _ in syncDraft(force: true) }
+    .onChange(of: settings.profileEdit.revision) { _, _ in
+      if !settings.profileEdit.saving && settings.profileEdit.error == nil {
+        pickedPath = nil
+        syncDraft(force: true)
+      }
+    }
+  }
+}
+
 struct GameOverlay: View {
   @ObservedObject var session: GameSession
   @ObservedObject var settings: GameSettings
@@ -666,6 +962,38 @@ struct GameOverlay: View {
             IrisGamesMark(size: 24)
             Text("Iris Games").font(.system(size: 17, weight: .bold, design: .rounded))
             Spacer()
+            Button {
+              session.page = session.page == .profile ? .menu : .profile
+            } label: {
+              HStack(spacing: 6) {
+                if let encoded = session.status?.playerRows?.first(where: { $0.isSelf })?.avatar,
+                  let data = Data(base64Encoded: encoded), let img = NSImage(data: data)
+                {
+                  Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 20, height: 20)
+                    .clipShape(Circle())
+                } else {
+                  Image(systemName: "person.crop.circle.fill")
+                    .font(.system(size: 16, weight: .semibold))
+                }
+                Text(settings.prefs.account?.name ?? "Profile")
+                  .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                  .lineLimit(1)
+                  .frame(maxWidth: 110)
+                if settings.prefs.account != nil {
+                  Image(systemName: "pencil")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.75)
+                }
+              }
+              .padding(.horizontal, 10)
+              .frame(height: 36)
+            }
+            .buttonStyle(OverlayButton(selected: session.page == .profile, round: true))
+            .accessibilityLabel(settings.prefs.account == nil ? "Sign in or create profile" : "Edit profile")
+            .help(settings.prefs.account == nil ? "Sign in or create profile" : "Edit profile")
             tool("Friends & messages", "bubble.left.and.bubble.right.fill") {
               settings.openFriends?(nil)
             }
@@ -809,6 +1137,8 @@ struct GameOverlay: View {
                       voice: session.voice,
                       onSend: sendChat,
                       onToggleMic: toggleMic)
+                  } else if session.page == .profile {
+                    ProfileOverlayView(session: session, settings: settings)
                   } else {
                     multiplayer.controlSize(height < 420 ? .small : .regular)
                   }

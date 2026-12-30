@@ -90,6 +90,7 @@ pub enum Page {
     Controls,
     Multiplayer,
     Sessions,
+    Profile,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +135,15 @@ pub enum Action {
     WaitSlow,
     ApplyUpdate,
     DismissUpdate,
+    ProfileField(u8),
+    ProfileChooseImage,
+    ProfileClearPicture,
+    ProfileSave,
+    ProfilePasteField,
+    ProfileCreate,
+    ProfilePasteKey,
+    ProfileSwitch,
+    ProfileSignOut,
 }
 
 pub struct Overlay {
@@ -146,6 +156,11 @@ pub struct Overlay {
     pub chat_seq: u64,
     pub chat_unread: usize,
     pub chat_draft: String,
+    pub profile_loaded_npub: Option<String>,
+    pub profile_name_draft: String,
+    pub profile_picture_draft: String,
+    pub profile_image_path: Option<std::path::PathBuf>,
+    pub profile_field: u8,
     pub muted_peers: std::collections::HashSet<u16>,
     pub muted_pubkeys: std::collections::HashSet<String>,
     pub unmuted_peers: std::collections::HashSet<u16>,
@@ -226,6 +241,11 @@ impl Overlay {
             chat_seq: 0,
             chat_unread: 0,
             chat_draft: String::new(),
+            profile_loaded_npub: None,
+            profile_name_draft: String::new(),
+            profile_picture_draft: String::new(),
+            profile_image_path: None,
+            profile_field: 0,
             muted_peers: std::collections::HashSet::new(),
             muted_pubkeys: std::collections::HashSet::new(),
             unmuted_peers: std::collections::HashSet::new(),
@@ -242,6 +262,42 @@ impl Overlay {
             toast: None,
             slow_snooze_until: None,
             slow_banner_visible: false,
+        }
+    }
+
+    pub fn sync_profile_draft(&mut self, prefs: &iris_games::settings::Preferences, force: bool) {
+        let Some(acct) = prefs.account() else {
+            self.profile_loaded_npub = None;
+            self.profile_name_draft.clear();
+            self.profile_picture_draft.clear();
+            self.profile_image_path = None;
+            self.profile_field = 0;
+            return;
+        };
+        if force || self.profile_loaded_npub.as_deref() != Some(acct.npub.as_str()) {
+            self.profile_loaded_npub = Some(acct.npub.clone());
+            self.profile_name_draft = acct.name.clone();
+            self.profile_picture_draft = acct.picture.clone();
+            self.profile_image_path = None;
+        }
+    }
+
+    pub fn set_profile_image_path(&mut self, path: std::path::PathBuf) {
+        self.profile_image_path = Some(path);
+    }
+
+    pub fn paste_into_profile_field(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if self.profile_field == 0 {
+            let rem = iris_games::profile_edit::MAX_PROFILE_NAME_LENGTH
+                .saturating_sub(self.profile_name_draft.chars().count());
+            self.profile_name_draft.extend(clean.chars().take(rem));
+        } else {
+            let rem = 2048usize.saturating_sub(self.profile_picture_draft.chars().count());
+            if !clean.is_empty() {
+                self.profile_image_path = None;
+            }
+            self.profile_picture_draft.extend(clean.chars().take(rem));
         }
     }
 
@@ -451,10 +507,49 @@ impl Overlay {
                 return None;
             }
             Event::KeyDown {
+                scancode: Some(Key::Backspace),
+                ..
+            } if self.page == self::Page::Profile => {
+                if self.profile_field == 0 {
+                    self.profile_name_draft.pop();
+                } else {
+                    self.profile_picture_draft.pop();
+                    self.profile_image_path = None;
+                }
+                return None;
+            }
+            Event::KeyDown {
+                scancode: Some(Key::Tab),
+                keymod,
+                repeat: false,
+                ..
+            } if self.page == self::Page::Profile
+                && !keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) =>
+            {
+                self.profile_field = if self.profile_field == 0 { 1 } else { 0 };
+                return None;
+            }
+            Event::KeyDown {
+                scancode: Some(Key::V),
+                keymod,
+                repeat: false,
+                ..
+            } if self.page == self::Page::Profile
+                && keymod
+                    .intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD) =>
+            {
+                return Some(ProfilePasteField);
+            }
+            Event::KeyDown {
                 scancode: Some(Key::Return | Key::KpEnter),
                 repeat: false,
                 ..
             } if self.page == self::Page::Chat => return Some(ChatSend),
+            Event::KeyDown {
+                scancode: Some(Key::Return | Key::KpEnter),
+                repeat: false,
+                ..
+            } if self.page == self::Page::Profile => return Some(ProfileSave),
             Event::TextInput { text, .. } if self.page == self::Page::Chat => {
                 for ch in text.chars() {
                     if !ch.is_control() && self.chat_draft.chars().count() < 240 {
@@ -463,16 +558,20 @@ impl Overlay {
                 }
                 return None;
             }
+            Event::TextInput { text, .. } if self.page == self::Page::Profile => {
+                self.paste_into_profile_field(text);
+                return None;
+            }
             Event::KeyDown {
                 scancode: Some(Key::Space),
                 ..
-            } if self.page == self::Page::Chat => return None,
+            } if matches!(self.page, self::Page::Chat | self::Page::Profile) => return None,
             Event::KeyDown {
                 scancode: Some(Key::C),
                 keymod,
                 repeat: false,
                 ..
-            } if self.page != self::Page::Chat
+            } if !matches!(self.page, self::Page::Chat | self::Page::Profile)
                 && !keymod.intersects(
                     Mod::LCTRLMOD
                         | Mod::RCTRLMOD
@@ -502,7 +601,7 @@ impl Overlay {
             Event::KeyDown {
                 scancode: Some(Key::Up | Key::Left),
                 ..
-            } if self.page != self::Page::Chat => -1,
+            } if !matches!(self.page, self::Page::Chat | self::Page::Profile) => -1,
             Event::GamepadButtonDown {
                 button: Button::DPadUp | Button::DPadLeft,
                 ..
@@ -510,7 +609,7 @@ impl Overlay {
             Event::KeyDown {
                 scancode: Some(Key::Down | Key::Right | Key::Tab),
                 ..
-            } if self.page != self::Page::Chat => 1,
+            } if !matches!(self.page, self::Page::Chat | self::Page::Profile) => 1,
             Event::GamepadButtonDown {
                 button: Button::DPadDown | Button::DPadRight,
                 ..
@@ -811,7 +910,8 @@ impl Painter<'_, '_> {
         let [x, y, w, h] = rect;
         self.ui.hits.push((id, rect));
         let selected = id == self.ui.selected;
-        self.p.pill(rect, if selected { 0x66544f80 } else { 0x19ffffff });
+        self.p
+            .pill(rect, if selected { 0x66544f80 } else { 0x19ffffff });
         if selected {
             self.p.pill([x + 4., y + 7., 4., (h - 14.).max(8.)], LIME);
         }
@@ -1137,6 +1237,214 @@ impl Painter<'_, '_> {
         );
     }
 
+    fn profile(&mut self, [x, y, w, _h]: [f32; 4], lib: &Library, avatars: &HashMap<String, u32>) {
+        use Action::*;
+        let Some(acct) = lib.settings.prefs.account() else {
+            self.p.strong(x, y, 22., WHITE, "Profile", w);
+            self.p.wrap_text(
+                x,
+                y + 38.,
+                14.,
+                20.,
+                MUTED,
+                "Create a profile or sign in with a secret key to set your display name and picture across games.",
+                w,
+                3,
+            );
+            self.button(
+                ProfileCreate,
+                [x, y + 106., 158., 38.],
+                "Create profile",
+                "",
+                true,
+            );
+            self.button(
+                ProfilePasteKey,
+                [x + 168., y + 106., 178., 38.],
+                "Paste secret key",
+                "",
+                false,
+            );
+            return;
+        };
+
+        let mut header_right = x + w;
+        self.panel_button(
+            ProfileSignOut,
+            [header_right - 84., y - 3., 84., 30.],
+            "Sign out",
+            "",
+            None,
+            ButtonTone::Normal,
+        );
+        header_right -= 92.;
+        if lib.settings.prefs.profiles.len() > 1 {
+            self.panel_button(
+                ProfileSwitch,
+                [header_right - 78., y - 3., 78., 30.],
+                "Switch",
+                "",
+                None,
+                ButtonTone::Normal,
+            );
+            header_right -= 86.;
+        }
+        self.p.strong(
+            x,
+            y,
+            21.,
+            WHITE,
+            "Edit profile",
+            (header_right - x).max(80.),
+        );
+
+        let self_tex = iris_games::net::roster::pubkey_hex(&acct.npub)
+            .and_then(|hex| avatars.get(&hex).copied());
+        let row_y = y + 38.;
+        self.p.avatar(self_tex, x, row_y, 44., false);
+        let choose_label = if self.ui.profile_image_path.is_some() {
+            "Change image…"
+        } else {
+            "Choose image…"
+        };
+        let choose_w = 140.;
+        self.button(
+            ProfileChooseImage,
+            [x + 56., row_y + 1., choose_w, 30.],
+            choose_label,
+            "",
+            false,
+        );
+        let has_pic = self.ui.profile_image_path.is_some()
+            || !self.ui.profile_picture_draft.trim().is_empty();
+        if has_pic {
+            self.panel_button(
+                ProfileClearPicture,
+                [x + 56. + choose_w + 8., row_y + 1., 68., 30.],
+                "Clear",
+                "",
+                None,
+                ButtonTone::Normal,
+            );
+        }
+        let pic_hint = self
+            .ui
+            .profile_image_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|n| format!("Selected: {n}"))
+            .unwrap_or_else(|| "PNG, JPEG, WebP, or GIF".to_owned());
+        self.p.text(
+            x + 56.,
+            row_y + 36.,
+            12.,
+            if self.ui.profile_image_path.is_some() {
+                LIME
+            } else {
+                MUTED
+            },
+            &pic_hint,
+            (w - 56.).max(80.),
+        );
+
+        let name_y = y + 98.;
+        self.p.strong(x, name_y, 13., MUTED, "Display name", w);
+        let name_rect = [x, name_y + 20., w, 34.];
+        self.ui.hits.push((ProfileField(0), name_rect));
+        self.p.pill(
+            name_rect,
+            if self.ui.profile_field == 0 {
+                0x55393055
+            } else {
+                0x44000000
+            },
+        );
+        if self.ui.profile_field == 0 {
+            self.p.round_outline(name_rect, 0x9978ffd5, 17);
+        }
+        let name_text = if self.ui.profile_name_draft.is_empty() {
+            "Display name"
+        } else {
+            &self.ui.profile_name_draft
+        };
+        self.p.text(
+            x + 14.,
+            name_y + 29.,
+            14.,
+            if self.ui.profile_name_draft.is_empty() {
+                MUTED
+            } else {
+                WHITE
+            },
+            name_text,
+            (w - 28.).max(60.),
+        );
+
+        let pic_y = y + 164.;
+        self.p.strong(x, pic_y, 13., MUTED, "Picture URL", w);
+        let pic_rect = [x, pic_y + 20., w, 34.];
+        self.ui.hits.push((ProfileField(1), pic_rect));
+        self.p.pill(
+            pic_rect,
+            if self.ui.profile_field == 1 {
+                0x55393055
+            } else {
+                0x44000000
+            },
+        );
+        if self.ui.profile_field == 1 {
+            self.p.round_outline(pic_rect, 0x9978ffd5, 17);
+        }
+        let pic_text = if self.ui.profile_picture_draft.is_empty() {
+            "https://…   (Ctrl+V to paste)"
+        } else {
+            &self.ui.profile_picture_draft
+        };
+        self.p.text(
+            x + 14.,
+            pic_y + 29.,
+            13.5,
+            if self.ui.profile_picture_draft.is_empty() {
+                MUTED
+            } else {
+                WHITE
+            },
+            pic_text,
+            (w - 28.).max(60.),
+        );
+
+        let save_y = y + 232.;
+        let edit = &lib.settings.profile_edit;
+        let dirty = self.ui.profile_image_path.is_some()
+            || self.ui.profile_name_draft.trim() != acct.name
+            || self.ui.profile_picture_draft.trim() != acct.picture;
+        self.button(
+            ProfileSave,
+            [x, save_y, 140., 36.],
+            if edit.saving {
+                "Saving…"
+            } else {
+                "Save profile"
+            },
+            "",
+            !edit.saving && dirty,
+        );
+        if let Some(err) = edit.error.as_deref() {
+            self.p
+                .text(x + 152., save_y + 10., 13., BAD, err, (w - 152.).max(60.));
+        } else if let Some(status) = edit.status.as_deref() {
+            self.p.text(
+                x + 152.,
+                save_y + 10.,
+                13.,
+                LIME,
+                status,
+                (w - 152.).max(60.),
+            );
+        }
+    }
+
     fn multiplayer(
         &mut self,
         [x, y, w, h]: [f32; 4],
@@ -1182,7 +1490,8 @@ impl Painter<'_, '_> {
                         let id = Session(i);
                         self.ui.hits.push((id, rect));
                         let selected = id == self.ui.selected;
-                        self.p.card(rect, if selected { 0x66544f80 } else { 0x19ffffff }, 12);
+                        self.p
+                            .card(rect, if selected { 0x66544f80 } else { 0x19ffffff }, 12);
                         if selected {
                             self.p.pill([x + 4., top + 8., 4., 34.], LIME);
                         }
@@ -1190,21 +1499,10 @@ impl Painter<'_, '_> {
                             .host_pubkey
                             .as_deref()
                             .and_then(|pk| avatars.get(pk).copied());
-                        self.p.avatar(
-                            host_tex,
-                            x + 12.,
-                            top + 12.,
-                            26.,
-                            s.host_badge.is_some(),
-                        );
-                        self.p.strong(
-                            x + 48.,
-                            top + 8.,
-                            14.5,
-                            WHITE,
-                            &s.host,
-                            (w - 140.).max(60.),
-                        );
+                        self.p
+                            .avatar(host_tex, x + 12., top + 12., 26., s.host_badge.is_some());
+                        self.p
+                            .strong(x + 48., top + 8., 14.5, WHITE, &s.host, (w - 140.).max(60.));
                         self.p.text(
                             x + 48.,
                             top + 28.,
@@ -1721,6 +2019,47 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             );
         }
         let right = w - margin;
+        let acct = lib.settings.prefs.account();
+        let profile_label = acct.map_or("Profile", |a| a.name.as_str());
+        let profile_text_w = painter.p.measure(13.5, profile_label).min(116.);
+        let max_profile_w = (right - 344. - 8. - (margin + 132.)).max(44.);
+        let profile_w = (profile_text_w + 46.).clamp(88., 174.).min(max_profile_w);
+        let profile_x = right - 344. - profile_w - 8.;
+        if profile_x > margin + 126. {
+            let rect = [profile_x, header, profile_w, 35.];
+            painter.ui.hits.push((Action::Page(Page::Profile), rect));
+            let active = painter.ui.page == Page::Profile;
+            let selected = painter.ui.selected == Action::Page(Page::Profile);
+            painter.p.pill(
+                rect,
+                if active {
+                    0x4478ffd5
+                } else if selected {
+                    0x66544f80
+                } else {
+                    0x19ffffff
+                },
+            );
+            if active {
+                painter.p.round_outline(rect, 0x8878ffd5, 17);
+            }
+            let self_tex = acct
+                .and_then(|a| iris_games::net::roster::pubkey_hex(&a.npub))
+                .and_then(|hex| ctx.avatars.get(&hex).copied());
+            painter
+                .p
+                .avatar(self_tex, profile_x + 7., header + 6.5, 22., false);
+            if profile_w >= 64. {
+                painter.p.strong(
+                    profile_x + 35.,
+                    painter.p.text_top(header + 17.5, 13.5),
+                    13.5,
+                    if active { LIME } else { WHITE },
+                    profile_label,
+                    (profile_w - 44.).max(20.),
+                );
+            }
+        }
         let share = iris_games::store::bandwidth::sharing_snapshot();
         if share.high_bandwidth || share.paused || share.total_bps > 0 {
             let share_label = if share.paused {
@@ -1737,7 +2076,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 .sum::<f32>()
                 + 28.)
                 .clamp(148., 250.);
-            let share_x = right - 344. - share_w - 8.;
+            let share_x = profile_x - share_w - 8.;
             if share_x > margin + side + 12. {
                 painter.button(
                     Action::ToggleSharingPause,
@@ -1787,6 +2126,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             let left = right - width;
             let height = match page {
                 Page::Chat => 400.,
+                Page::Profile => 328.,
                 Page::Controls => {
                     let columns = if width - 32. >= 475. { 2 } else { 1 };
                     125. + (painter.ui.controls.len().div_ceil(columns) as f32) * 30.
@@ -1810,6 +2150,8 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 );
             } else if page == Page::Chat {
                 painter.session_chat(area, lib, ctx.voice, ctx.voice_error);
+            } else if page == Page::Profile {
+                painter.profile(area, lib, ctx.avatars);
             } else {
                 painter.multiplayer(area, status, lib, ctx.voice.local_talking, ctx.avatars);
             }
@@ -2357,6 +2699,9 @@ impl Game {
                         String::new(),
                     );
                 }
+                if page == Page::Profile {
+                    self.ui.sync_profile_draft(&lib.settings.prefs, false);
+                }
                 self.ui.show(if self.ui.page == page {
                     Page::Menu
                 } else {
@@ -2457,7 +2802,58 @@ impl Game {
                     }
                 }
             }
-            Action::CycleMic | Action::ClickToPlay => {
+            Action::ProfileField(field) => {
+                self.ui.profile_field = field;
+            }
+            Action::ProfileClearPicture => {
+                self.ui.profile_image_path = None;
+                self.ui.profile_picture_draft.clear();
+            }
+            Action::ProfilePasteField => {
+                if let Ok(clip) = video.clipboard().clipboard_text() {
+                    self.ui.paste_into_profile_field(&clip);
+                }
+            }
+            Action::ProfileCreate => {
+                lib.settings.apply("create")?;
+                self.ui.sync_profile_draft(&lib.settings.prefs, true);
+            }
+            Action::ProfilePasteKey => {
+                let raw = video.clipboard().clipboard_text()?;
+                lib.settings.apply(&format!("import:{raw}"))?;
+                self.ui.sync_profile_draft(&lib.settings.prefs, true);
+            }
+            Action::ProfileSwitch => {
+                let prefs = &lib.settings.prefs;
+                if prefs.profiles.len() > 1 {
+                    let at = prefs
+                        .selected
+                        .as_deref()
+                        .and_then(|s| prefs.profiles.iter().position(|p| p.npub == s));
+                    let next_npub = prefs.profiles
+                        [at.map_or(0, |i| (i + 1) % prefs.profiles.len())]
+                    .npub
+                    .clone();
+                    lib.settings.apply(&format!("select:{next_npub}"))?;
+                    self.ui.sync_profile_draft(&lib.settings.prefs, true);
+                }
+            }
+            Action::ProfileSignOut => {
+                lib.settings.apply("signout")?;
+                self.ui.sync_profile_draft(&lib.settings.prefs, true);
+            }
+            Action::ProfileSave => {
+                if lib.settings.prefs.account().is_none() {
+                    return Ok(None);
+                }
+                let payload = serde_json::json!({
+                    "name": self.ui.profile_name_draft,
+                    "picture": self.ui.profile_picture_draft,
+                    "image_path": self.ui.profile_image_path.as_ref().and_then(|p| p.to_str()),
+                });
+                lib.settings.apply(&format!("edit_profile:{payload}"))?;
+            }
+            Action::CycleMic | Action::ClickToPlay | Action::ProfileChooseImage => {
                 unreachable!("window command")
             }
             Action::Scroll(delta) => self.ui.scroll(delta),
@@ -3119,6 +3515,70 @@ mod tests {
                         x >= a + c || y >= b + d || x + w <= a || y + h <= b,
                         "{id:?} overlaps {other:?}"
                     );
+                }
+            }
+        }
+
+        // Page::Profile renders cleanly (guest & signed-in) without overlaps and saves edits.
+        for signed_in in [false, true] {
+            if signed_in {
+                lib.settings.apply("create")?;
+                game.ui.sync_profile_draft(&lib.settings.prefs, true);
+            }
+            for size in [(680, 460), (1024, 680)] {
+                game.overlay(Page::Profile);
+                game.frame.clear();
+                draw(
+                    &mut game,
+                    &lib,
+                    size,
+                    &font,
+                    HudContext {
+                        status: None,
+                        fullscreen: false,
+                        focused: true,
+                        locked: false,
+                        slow_banner: false,
+                        voice: VoiceSnapshot::default(),
+                        voice_error: None,
+                        update: None,
+                        show_floating_update: false,
+                        updating: false,
+                        avatars: &avatars,
+                    },
+                );
+                if signed_in {
+                    assert!(
+                        game.ui
+                            .hits
+                            .iter()
+                            .any(|(id, _)| *id == Action::ProfileSave)
+                    );
+                    assert!(
+                        game.ui
+                            .hits
+                            .iter()
+                            .any(|(id, _)| *id == Action::ProfileChooseImage)
+                    );
+                } else {
+                    assert!(
+                        game.ui
+                            .hits
+                            .iter()
+                            .any(|(id, _)| *id == Action::ProfileCreate)
+                    );
+                }
+                for (i, &(id, [x, y, w, h])) in game.ui.hits.iter().enumerate() {
+                    assert!(
+                        x >= 0. && y >= 0. && x + w <= size.0 as f32 && y + h <= size.1 as f32,
+                        "{id:?} outside {size:?} (signed_in={signed_in})"
+                    );
+                    for &(other, [a, b, c, d]) in &game.ui.hits[..i] {
+                        assert!(
+                            x >= a + c || y >= b + d || x + w <= a || y + h <= b,
+                            "{id:?} overlaps {other:?} (signed_in={signed_in})"
+                        );
+                    }
                 }
             }
         }

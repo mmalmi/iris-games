@@ -21,7 +21,7 @@ import static to.iris.games.Ui.*;
 
 // Owned by the Activity. Only mounted while the overlay is open.
 final class GameOverlay extends FrameLayout {
-    enum Page { MENU, CHAT, CONTROLS, MULTIPLAYER }
+    enum Page { MENU, CHAT, CONTROLS, MULTIPLAYER, PROFILE }
     private final Game game;
     private final Ui ui;
     private final JSONObject spec;
@@ -32,11 +32,18 @@ final class GameOverlay extends FrameLayout {
     private Button resume;
     private Button updateButton;
     private EditText code;
+    private EditText profileNameInput;
+    private EditText profilePictureInput;
+    private String profileNameDraft;
+    private String profilePictureDraft;
     private LinearLayout chatLog;
     private ScrollView chatScroll;
     private ProgressBar micMeter;
     private TextView micWarn;
     private TextView micErr;
+    private final Runnable profilePoll = () -> {
+        if (page == Page.PROFILE && isAttachedToWindow()) render();
+    };
 
     static SharedPreferences prefs(Context app) {
         return app.getSharedPreferences("Game", Context.MODE_PRIVATE);
@@ -119,11 +126,16 @@ final class GameOverlay extends FrameLayout {
     void render() {
         game.showingPlayers = page == Page.MULTIPLAYER;
         if (page == Page.CHAT) game.clearChatUnread();
+        removeCallbacks(profilePoll);
+        if (profileNameInput != null) profileNameDraft = profileNameInput.getText().toString();
+        if (profilePictureInput != null) profilePictureDraft = profilePictureInput.getText().toString();
         removeAllViews();
         roster = null;
         resume = null;
         updateButton = null;
         code = null;
+        profileNameInput = null;
+        profilePictureInput = null;
         chatLog = null;
         chatScroll = null;
         micMeter = null;
@@ -142,6 +154,8 @@ final class GameOverlay extends FrameLayout {
         header.addView(mark,ui.dp(34),ui.dp(34));
         ui.gap(header,4);
         header.addView(ui.label("Iris Games", 16, WHITE, true), stretch());
+        header.addView(ui.button("Profile", page == Page.PROFILE, () -> go(Page.PROFILE)));
+        ui.gap(header, 6);
         header.addView(ui.button("Friends",false,game::openFriends));
         icon(header, game.muted ? android.R.drawable.ic_lock_silent_mode : android.R.drawable.ic_lock_silent_mode_off,
             game.muted ? "Turn sound on" : "Mute sound", () -> {
@@ -180,13 +194,16 @@ final class GameOverlay extends FrameLayout {
             panel.setGravity(Gravity.TOP);
             panel.setPadding(ui.dp(16),ui.dp(14),ui.dp(16),ui.dp(14));
             LinearLayout bar = ui.box(true);
-            String heading = page == Page.CONTROLS ? "Controls" : (page == Page.CHAT ? "Session chat" : "Multiplayer");
+            String heading = page == Page.CONTROLS ? "Controls"
+                : (page == Page.CHAT ? "Session chat"
+                : (page == Page.PROFILE ? "Edit profile" : "Multiplayer"));
             bar.addView(ui.label(heading,21,WHITE,true),stretch());
             if (!wide) bar.addView(ui.button("Back",false,this::back));
             panel.addView(bar,MATCH,WRAP);
             ui.gap(panel, 12);
             if (page == Page.CONTROLS) controls(panel);
             else if (page == Page.CHAT) chat(panel);
+            else if (page == Page.PROFILE) profile(panel);
             else multiplayer(panel);
             ScrollView detail = scroll(panel);
             detail.setBackground(ui.background(0xf618192d,20));
@@ -684,6 +701,109 @@ final class GameOverlay extends FrameLayout {
         }
         ui.gap(box, 10);
         box.addView(joinAlerts(ui), MATCH, WRAP);
+    }
+
+    private void profile(LinearLayout box) {
+        JSONObject state = game.profileRequest("poll");
+        boolean saving = state.optBoolean("saving");
+        String currentName = state.optString("name", "");
+        String currentPicture = state.optString("picture", "");
+        if (profileNameDraft == null) profileNameDraft = currentName;
+        if (profilePictureDraft == null) profilePictureDraft = currentPicture;
+
+        box.addView(ui.label(
+            "Set your display name and picture for multiplayer games and chat.",
+            13, DIM, false));
+        ui.gap(box, 10);
+
+        LinearLayout picActions = ui.box(true);
+        Button choose = ui.button(
+            game.pickedProfileImagePath == null ? "Choose photo" : "Change photo",
+            false, game::pickProfileImage);
+        choose.setEnabled(!saving);
+        picActions.addView(choose);
+        if (game.pickedProfileImagePath != null || !profilePictureDraft.trim().isEmpty()) {
+            ui.gap(picActions, 8);
+            Button clear = ui.button("Clear", false, () -> {
+                game.pickedProfileImagePath = null;
+                game.pickedProfileImageName = null;
+                profilePictureDraft = "";
+                if (profilePictureInput != null) profilePictureInput.setText("");
+                render();
+            });
+            clear.setEnabled(!saving);
+            picActions.addView(clear);
+        }
+        box.addView(picActions, MATCH, WRAP);
+        if (game.pickedProfileImageName != null) {
+            ui.gap(box, 4);
+            box.addView(ui.label("Selected: " + game.pickedProfileImageName, 12, MINT, false));
+        }
+
+        ui.gap(box, 12);
+        box.addView(ui.label("Display name", 13, DIM, true));
+        profileNameInput = new EditText(game);
+        profileNameInput.setSingleLine(true);
+        profileNameInput.setHint("Display name");
+        profileNameInput.setText(profileNameDraft);
+        profileNameInput.setSelection(profileNameDraft.length());
+        profileNameInput.setEnabled(!saving);
+        profileNameInput.setFilters(new InputFilter[] { new InputFilter.LengthFilter(64) });
+        profileNameInput.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        box.addView(profileNameInput, MATCH, ui.dp(48));
+
+        ui.gap(box, 8);
+        box.addView(ui.label("Picture URL", 13, DIM, true));
+        profilePictureInput = new EditText(game);
+        profilePictureInput.setSingleLine(true);
+        profilePictureInput.setHint("https://…");
+        profilePictureInput.setText(profilePictureDraft);
+        profilePictureInput.setSelection(profilePictureDraft.length());
+        profilePictureInput.setEnabled(!saving);
+        profilePictureInput.setFilters(new InputFilter[] { new InputFilter.LengthFilter(2048) });
+        profilePictureInput.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        box.addView(profilePictureInput, MATCH, ui.dp(48));
+
+        ui.gap(box, 12);
+        Button save = ui.button(saving ? "Saving…" : "Save profile", true, () -> {
+            String nextName = profileNameInput != null ? profileNameInput.getText().toString() : "";
+            String nextPic = profilePictureInput != null ? profilePictureInput.getText().toString() : "";
+            profileNameDraft = nextName;
+            profilePictureDraft = nextPic;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("name", nextName);
+                payload.put("picture", nextPic);
+                if (game.pickedProfileImagePath != null) {
+                    payload.put("image_path", game.pickedProfileImagePath);
+                }
+                JSONObject reply = game.profileRequest("save:" + payload);
+                if (reply.isNull("error") || reply.optString("error").isEmpty()) {
+                    game.pickedProfileImagePath = null;
+                    game.pickedProfileImageName = null;
+                    if (!reply.optBoolean("saving")) {
+                        profileNameDraft = reply.optString("name", nextName);
+                        profilePictureDraft = reply.optString("picture", nextPic);
+                    }
+                }
+            } catch (JSONException ignored) {}
+            render();
+        });
+        save.setEnabled(!saving);
+        box.addView(save, MATCH, WRAP);
+
+        String err = state.optString("error", "");
+        String msg = state.optString("status", "");
+        if (!err.isEmpty()) {
+            ui.gap(box, 8);
+            box.addView(ui.label(err, 13, 0xfffca5a5, false));
+        } else if (!msg.isEmpty()) {
+            ui.gap(box, 8);
+            box.addView(ui.label(msg, 13, MINT, false));
+        }
+        if (saving) {
+            postDelayed(profilePoll, 300);
+        }
     }
 
     private void join() {

@@ -39,6 +39,22 @@ impl Avatar {
         }
         decode(&bytes)
     }
+
+    pub fn from_image_bytes(data: &[u8]) -> Option<Self> {
+        if data.is_empty() || data.len() > crate::profile_edit::MAX_AVATAR_UPLOAD_BYTES {
+            return None;
+        }
+        let mut reader = ImageReader::new(Cursor::new(data))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        encode_avatar(decoded)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -136,6 +152,34 @@ impl Cache {
             );
         }
     }
+
+    fn apply_local(&mut self, event: nostr::Event, override_avatar: Option<Arc<Avatar>>) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&event.content) else {
+            return;
+        };
+        let version = (event.created_at, std::cmp::Reverse(event.id));
+        let source = value["picture"]
+            .as_str()
+            .or_else(|| value["image"].as_str())
+            .and_then(proxy_url);
+        let avatar = override_avatar.or_else(|| {
+            self.profiles
+                .get(&event.pubkey)
+                .filter(|p| p.source == source)
+                .and_then(|p| p.avatar.clone())
+        });
+        let name = names::display(&value);
+        self.profiles.insert(
+            event.pubkey,
+            Profile {
+                version,
+                name,
+                source,
+                avatar,
+            },
+        );
+        self.revision = self.revision.saturating_add(1);
+    }
 }
 
 pub(crate) struct Roster {
@@ -150,6 +194,25 @@ impl Roster {
             own,
             runtime,
             cache: Default::default(),
+        }
+    }
+
+    pub(crate) fn apply_local_profile(&self, event: nostr::Event, avatar: Option<Arc<Avatar>>) {
+        let key = event.pubkey;
+        let url = {
+            let mut cache = self.cache.lock().unwrap();
+            cache.apply_local(event, avatar);
+            cache
+                .profiles
+                .get(&key)
+                .filter(|p| p.avatar.is_none())
+                .and_then(|p| p.source.clone())
+        };
+        if let Some(url) = url {
+            let shared = self.cache.clone();
+            self.runtime.spawn(async move {
+                fetch_single_avatar(&shared, key, url).await;
+            });
         }
     }
 
@@ -599,6 +662,39 @@ impl ProfileCache {
         cache.revision = cache.revision.saturating_add(1);
     }
 
+    pub fn apply_profile_event(&self, event: nostr::Event, avatar: Option<Arc<Avatar>>) {
+        let key = event.pubkey;
+        if let Ok(mut failed) = self.failed_sources.lock() {
+            failed.remove(&key);
+        }
+        let url = {
+            let mut cache = self.cache.lock().unwrap();
+            cache.apply_local(event, avatar);
+            (!self.offline)
+                .then(|| {
+                    cache
+                        .profiles
+                        .get(&key)
+                        .filter(|p| p.avatar.is_none())
+                        .and_then(|p| p.source.clone())
+                })
+                .flatten()
+        };
+        if let Some(url) = url {
+            let shared = self.cache.clone();
+            let _ = std::thread::Builder::new()
+                .name("iris-avatar-self".into())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(fetch_single_avatar(&shared, key, url));
+                    }
+                });
+        }
+    }
+
     pub fn ensure_pubkeys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let parsed: Vec<PublicKey> = keys.into_iter().filter_map(parse_pubkey).collect();
         self.ensure_keys(parsed);
@@ -771,6 +867,23 @@ async fn refresh_profile_cache(
     let _ = tokio::time::timeout(Duration::from_secs(12), work).await;
 }
 
+async fn fetch_single_avatar(shared: &Mutex<Cache>, key: PublicKey, url: String) {
+    let Some(client) = avatar_http_client() else {
+        return;
+    };
+    if let Ok(Some(avatar)) =
+        tokio::time::timeout(Duration::from_secs(10), download_avatar(&client, &url)).await
+    {
+        let mut guard = shared.lock().unwrap();
+        if let Some(p) = guard.profiles.get_mut(&key)
+            && p.source.as_deref() == Some(url.as_str())
+        {
+            p.avatar = Some(Arc::new(avatar));
+            guard.revision = guard.revision.saturating_add(1);
+        }
+    }
+}
+
 async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
     let events = query_social_lists(authors, &[0]).await;
     let pending = {
@@ -860,9 +973,11 @@ fn decode(data: &[u8]) -> Option<Avatar> {
     limits.max_image_height = Some(SIDE);
     limits.max_alloc = Some(1024 * 1024);
     reader.limits(limits);
-    let mut image = reader
-        .decode()
-        .ok()?
+    encode_avatar(reader.decode().ok()?)
+}
+
+fn encode_avatar(decoded: image::DynamicImage) -> Option<Avatar> {
+    let mut image = decoded
         .resize_to_fill(SIDE, SIDE, image::imageops::FilterType::Triangle)
         .into_rgba8();
     for (x, y, p) in image.enumerate_pixels_mut() {
@@ -1103,7 +1218,9 @@ mod tests {
                 color: 0xffffffff,
                 align: 0,
                 flags: 3,
-                text: "\x1e11:Guest 11\x1f chewed on \x1e0:Host\x1f's boomstick (\x1e4:Guest 4\x1f)".into(),
+                text:
+                    "\x1e11:Guest 11\x1f chewed on \x1e0:Host\x1f's boomstick (\x1e4:Guest 4\x1f)"
+                        .into(),
             },
         ];
         roster.resolve_hud(&status, &mut hud);
@@ -1174,7 +1291,9 @@ mod tests {
         );
         let rows = roster.rows(&status_with_cool);
         assert_eq!(
-            rows.iter().find(|r| r.peer_id == 7).map(|r| r.name.as_str()),
+            rows.iter()
+                .find(|r| r.peer_id == 7)
+                .map(|r| r.name.as_str()),
             Some(cool_expected.as_str())
         );
 
