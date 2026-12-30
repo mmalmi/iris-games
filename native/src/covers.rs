@@ -86,9 +86,14 @@ pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
         }
         return Some(Cid::encrypted(decoded.hash, key));
     }
-    let path = url.strip_prefix("https://cdn.iris.to/")?;
-    let (name, suffix) = path.split_once('.')?;
-    if !matches!(suffix, "webp" | "png")
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if !matches!(host, "cdn.iris.to" | "upload.iris.to" | "cdn.zapstore.dev") {
+        return None;
+    }
+    let (name, suffix) = path
+        .split_once('.')
+        .map_or((path, None), |(n, s)| (n, Some(s)));
+    if !matches!(suffix, None | Some("webp" | "png" | "jpg" | "jpeg"))
         || name.len() != 64
         || name.bytes().any(|c| c.is_ascii_uppercase())
     {
@@ -103,14 +108,14 @@ pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
 }
 
 // Reader verifies the digest before handing us the object, including cached and peer reads.
-fn cover_thumbnail(cid: &Cid, data: &[u8]) -> Option<String> {
+fn cover_thumbnail(cid: &Cid, data: &[u8], size: (u32, u32)) -> Option<String> {
     match cid.key {
-        Some(key) => thumbnail(&decrypt_object(data, &key).ok()?),
-        None => thumbnail(data),
+        Some(key) => thumbnail(&decrypt_object(data, &key).ok()?, size),
+        None => thumbnail(data, size),
     }
 }
 
-fn thumbnail(data: &[u8]) -> Option<String> {
+fn thumbnail(data: &[u8], size: (u32, u32)) -> Option<String> {
     let mut decoder = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -119,10 +124,41 @@ fn thumbnail(data: &[u8]) -> Option<String> {
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     decoder.limits(limits);
-    let image = decoder.decode().ok()?.thumbnail(512, 320);
+    let image = decoder.decode().ok()?.thumbnail(size.0, size.1);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).ok()?;
     Some(STANDARD.encode(png.into_inner()))
+}
+
+pub(crate) const MAX_IMAGES: usize = 16;
+
+// Only the active detail view requests previews. Revalidate at the platform boundary
+// and use the same verified block store and peer settings as catalog reads.
+pub fn gallery(library: &std::path::Path, urls: &[String]) -> Result<Vec<Option<String>>> {
+    anyhow::ensure!(urls.len() <= MAX_IMAGES, "Too many screenshots");
+    let art: Vec<_> = urls.iter().map(|s| artwork_cid(s)).collect();
+    if art.iter().all(Option::is_none) {
+        return Ok(vec![]);
+    }
+    let root = library
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing data folder"))?;
+    let prefs = crate::settings::Preferences::load(root)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let reader = Reader::open(&root.join("Discovery"), !prefs.disable_peers).await?;
+            let results = load_with_progress(&reader, (960, 600), art, &[], None).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), reader.close()).await;
+            Ok(results)
+        })
+}
+
+#[cfg(any(target_os = "macos", target_os = "android"))]
+pub(crate) fn gallery_request(library: &std::path::Path, input: &str) -> Result<serde_json::Value> {
+    let urls: Vec<String> = serde_json::from_str(input)?;
+    Ok(serde_json::json!({"screenshots": gallery(library, &urls)?}))
 }
 
 const MAX_COVERS: usize = 40;
@@ -140,6 +176,7 @@ fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> 
 
 pub(crate) async fn load_with_progress(
     reader: &Reader,
+    size: (u32, u32),
     covers: Vec<Option<Cid>>,
     featured: &[usize],
     control: Option<&crate::app::LoadControl>,
@@ -158,7 +195,7 @@ pub(crate) async fn load_with_progress(
                 .get(cid.hash, limit)
                 .await
                 .ok()
-                .and_then(|bytes| cover_thumbnail(&cid, &bytes));
+                .and_then(|bytes| cover_thumbnail(&cid, &bytes, size));
             Some((i, data))
         })
         .buffer_unordered(8);
@@ -211,22 +248,55 @@ fn accepts_only_pinned_art_and_rejects_malformed_images() {
     ] {
         assert_eq!(artwork_cid(&bad), None)
     }
-    assert!(thumbnail(b"invalid").is_none());
+    assert!(thumbnail(b"invalid", (512, 320)).is_none());
 }
 
 #[test]
 fn accepts_the_haps_artwork_vector_and_authenticates_before_decoding() {
     let url = "htree://nhash1qqsyf9e9lzwa60evkuewc8rxygfcquv7uq2ye4ezdg8mpaq7wxff24q9yyq4u0fc9k6dmq74n2jhgfun444hjq6qn6r9eqauh32gx5zf7ppmc9gufux7q";
+    let size = (512, 320);
     let cid = artwork_cid(url).unwrap();
     let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=").unwrap();
     let (mut bytes, key) =
         hashtree_core::encrypt_object(&png, hashtree_core::EncryptionMode::ChkV1).unwrap();
     assert_eq!(cid.hash, hashtree_core::sha256(&bytes));
     assert_eq!(cid.key, Some(key));
-    assert!(cover_thumbnail(&cid, &bytes).is_some());
+    assert!(cover_thumbnail(&cid, &bytes, size).is_some());
     bytes[0] ^= 1;
-    assert!(cover_thumbnail(&cid, &bytes).is_none());
+    assert!(cover_thumbnail(&cid, &bytes, size).is_none());
     for extra in ["/cover", "?host=example.com", "#x", " "] {
         assert!(artwork_cid(&format!("{url}{extra}")).is_none());
     }
+}
+
+#[test]
+fn gallery_uses_web_pins_and_preserves_partial_cached_results() -> Result<()> {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("../../tests/parity-vectors.json"))?;
+    for item in vectors["listingImages"].as_array().unwrap() {
+        let url = item["url"].as_str().unwrap();
+        assert_eq!(artwork_cid(url).is_some(), item["valid"], "{url}");
+    }
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join("settings.json"),
+        r#"{"disable_peers":true}"#,
+    )?;
+    let mut urls = Vec::new();
+    for data in [
+        include_bytes!("../../public/icon-192.png").as_slice(),
+        b"broken",
+        include_bytes!("../../public/icon-512.png").as_slice(),
+    ] {
+        let hash = hashtree_core::sha256(data);
+        crate::store::write_cached_block_to(&dir.path().join("Blocks"), hash, data);
+        urls.push(format!("https://cdn.iris.to/{}.png", hex::encode(hash)));
+    }
+    let library = dir.path().join("Library");
+    let shots = gallery(&library, &urls)?;
+    assert_eq!(shots.len(), 3);
+    assert!(shots[0].is_some() && shots[1].is_none() && shots[2].is_some());
+    assert_ne!(shots[0], shots[2]);
+    assert!(gallery(&library, &vec![urls[0].clone(); MAX_IMAGES + 1]).is_err());
+    Ok(())
 }

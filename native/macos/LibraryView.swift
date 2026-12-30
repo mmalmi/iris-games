@@ -361,6 +361,9 @@ struct LibraryView: View {
                   }
                   ForEach(Array(model.listings.enumerated()), id: \.element.id) { index, game in
                     storeCard(game, number: index, expanded: page.path == game.path).id(index)
+                    if page.path == game.path {
+                      ScreenshotGallery(game: game).id(game.images)
+                    }
                     if page.path == game.path && !listingSessions.isEmpty {
                       listingOpenSessions(listingSessions)
                     }
@@ -753,8 +756,12 @@ struct LibraryView: View {
             .foregroundStyle(.white.opacity(0.8))
         }
         if expanded {
-          playButton { model.load(game.path + "/play", label: "Loading \(game.title)…") }.padding(
-            .top, 6)
+          HStack(spacing: 16) {
+            playButton { model.load(game.path + "/play", label: "Loading \(game.title)…") }
+            if let url = URL(string: "https://games.iris.to/" + game.path) {
+              ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up.fill") }
+            }
+          }.padding(.top, 6)
         }
       }
       Spacer()
@@ -852,5 +859,70 @@ struct LibraryView: View {
       }.padding(32)
     }
     .frame(height: 360).clipShape(RoundedRectangle(cornerRadius: 20)).overlay(selection(index))
+  }
+}
+
+private struct ScreenshotGallery: View {
+  let game: Listing
+  @State private var loaded: [NSImage] = []
+  @State private var preview = false
+  @State private var index = 0
+
+  private var shots: [NSImage] {
+    loaded.isEmpty ? [game.coverImage].compactMap { $0 } : loaded
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if !shots.isEmpty {
+        Text("Screenshots").font(.title2.bold())
+        ScrollView(.horizontal) {
+          HStack(spacing: 12) {
+            ForEach(shots.indices, id: \.self) { i in
+              Button {
+                index = i
+                preview = true
+              } label: {
+                Image(nsImage: shots[i]).resizable().scaledToFit().frame(height: 154)
+                  .clipShape(RoundedRectangle(cornerRadius: 12))
+              }.buttonStyle(.plain).accessibilityLabel("Screenshot \(i + 1) of \(shots.count)")
+            }
+          }.padding(.bottom, 8)
+        }
+      }
+    }
+    .task {
+      let urls = game.images
+      guard !urls.isEmpty else { return }
+      let data = await Task.detached(priority: .utility) { () -> [Data?] in
+        struct Gallery: Decodable { let screenshots: [Data?] }
+        guard let input = try? JSONEncoder().encode(urls) else { return [] }
+        let json = takeString(iris_request("gallery", String(decoding: input, as: UTF8.self), Library.folder.path))
+        return (try? JSONDecoder().decode(Gallery.self, from: Data(json.utf8)))?.screenshots ?? []
+      }.value
+      guard !Task.isCancelled, !data.isEmpty else { return }
+      loaded = data.enumerated().compactMap { i, bytes in
+        bytes.flatMap(NSImage.init(data:)) ?? (i == 0 ? game.coverImage : nil)
+      }
+    }
+    .sheet(isPresented: $preview) {
+      VStack(spacing: 12) {
+        Image(nsImage: shots[index]).resizable().scaledToFit()
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        HStack {
+          if shots.count > 1 {
+            Button { index = (index + shots.count - 1) % shots.count } label: {
+              Label("Previous", systemImage: "chevron.left")
+            }.keyboardShortcut(.leftArrow, modifiers: [])
+            Text("\(index + 1) / \(shots.count)").monospacedDigit()
+            Button { index = (index + 1) % shots.count } label: {
+              Label("Next", systemImage: "chevron.right")
+            }.keyboardShortcut(.rightArrow, modifiers: [])
+          }
+          Spacer()
+          Button("Done") { preview = false }.keyboardShortcut(.cancelAction)
+        }
+      }.padding(16).frame(width: 840, height: 540)
+    }
   }
 }

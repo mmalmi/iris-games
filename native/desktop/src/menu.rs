@@ -63,6 +63,7 @@ pub enum Hit {
     AddGame,
     Fullscreen,
     OpenPageBrowser,
+    CopyListingLink,
     Messages,
     Chat,
     Settings,
@@ -116,6 +117,8 @@ pub enum Hit {
     Submit,
     FeaturedPlay,
     FeaturedDetails,
+    Screenshot(usize),
+    ClosePreview,
     FeaturedPrev,
     FeaturedNext,
     FeaturedDot(usize),
@@ -967,7 +970,22 @@ impl Layout {
             has_mini,
             hits: Vec::with_capacity(64),
         };
-        layout.build_hits(lib, viewport_h);
+        if let Some(i) = lib.preview {
+            let n = lib.screenshots.len();
+            layout.push_hit(Hit::ClosePreview, [layout.win_w - 60., 12., 44., 44.]);
+            if n > 1 {
+                layout.push_hit(
+                    Hit::Screenshot((i + n - 1) % n),
+                    [12., layout.win_h / 2. - 24., 48., 48.],
+                );
+                layout.push_hit(
+                    Hit::Screenshot((i + 1) % n),
+                    [layout.win_w - 60., layout.win_h / 2. - 24., 48., 48.],
+                );
+            }
+        } else {
+            layout.build_hits(lib, viewport_h);
+        }
         layout
     }
 
@@ -993,6 +1011,27 @@ impl Layout {
 
     fn star_banner_height(&self) -> f32 {
         if self.win_h < 580. { 214. } else { 236. }
+    }
+
+    fn gallery_grid(&self, n: usize, y: f32) -> (f32, impl Iterator<Item = [f32; 4]> + use<>) {
+        let cols = (self.width / 212.).floor().clamp(1., 4.) as usize;
+        let w = (self.width + 12.) / cols as f32 - 12.;
+        let h = w * 9. / 16.;
+        let left = self.left;
+        let tiles = (0..n).map(move |i| {
+            [
+                left + (i % cols) as f32 * (w + 12.),
+                y + 34. + (i / cols) as f32 * (h + 12.),
+                w,
+                h,
+            ]
+        });
+        let height = if n == 0 {
+            0.
+        } else {
+            38. + n.div_ceil(cols) as f32 * (h + 12.)
+        };
+        (height, tiles)
     }
 
     fn build_hits(&mut self, lib: &Library, viewport_h: f32) {
@@ -1072,7 +1111,7 @@ impl Layout {
                 h + bottom_pad
             }
             ViewKind::Listing(_) => {
-                let mut h = 252. + 16.;
+                let mut h = 252. + 16. + self.gallery_grid(lib.screenshots.len(), 0.).0;
                 let sessions_h = if lib.listing_sessions.is_empty() {
                     92.
                 } else {
@@ -1187,12 +1226,17 @@ impl Layout {
                         self.push_clipped_hit(Hit::Play(0), [info_x, y + 188., 116., 40.]);
                         if lib.page_web_url().is_some() {
                             self.push_clipped_hit(
-                                Hit::OpenPageBrowser,
-                                [info_x + 128., y + 188., 146., 40.],
+                                Hit::CopyListingLink,
+                                [info_x + 128., y + 188., 110., 40.],
                             );
                         }
                     }
                     y += 252. + 16.;
+                    let (height, tiles) = self.gallery_grid(lib.screenshots.len(), y);
+                    for (i, tile) in tiles.enumerate() {
+                        self.push_clipped_hit(Hit::Screenshot(i), tile);
+                    }
+                    y += height;
                     if !lib.listing_sessions.is_empty() {
                         let mut sy = y + 52.;
                         for i in 0..lib.listing_sessions.len() {
@@ -1411,6 +1455,54 @@ impl Layout {
         let hover = state.hover;
         p.rect([0., 0., self.win_w, self.win_h], NIGHT);
 
+        if let Some(i) = lib.preview {
+            let shot = &lib.screenshots[i];
+            if let Some(&slot) = state.covers.get(&shot.key) {
+                let scale = ((self.win_w - 136.) / shot.width as f32)
+                    .min((self.win_h - 120.) / shot.height as f32);
+                let (w, h) = (shot.width as f32 * scale, shot.height as f32 * scale);
+                p.sprite(
+                    slot,
+                    [(self.win_w - w) / 2., (self.win_h - h) / 2., w, h],
+                    [0., 0., 1., 1.],
+                    0xffffffff,
+                );
+            }
+            for &(hit, rect) in &self.hits {
+                p.pill(
+                    rect,
+                    if hover == Some(hit) {
+                        SURFACE_HOVER
+                    } else {
+                        SURFACE
+                    },
+                );
+                p.center_icon(
+                    rect,
+                    20.,
+                    if hit == Hit::ClosePreview {
+                        Icon::Close
+                    } else if rect[0] < self.win_w / 2. {
+                        Icon::Back
+                    } else {
+                        Icon::Forward
+                    },
+                    WHITE,
+                );
+            }
+            p.text_centered(
+                [0., self.win_h - 52., self.win_w, 36.],
+                16.,
+                WHITE,
+                &format!("{} / {}", i + 1, lib.screenshots.len()),
+                true,
+            );
+            return Frame {
+                flags: 1,
+                hud: p.hud,
+                ..Default::default()
+            };
+        }
         // Draw top chrome bar on every screen.
         self.draw_top_bar(&mut p, lib, hover, state.fullscreen);
 
@@ -1525,6 +1617,25 @@ impl Layout {
                             self.draw_listing_detail(&mut p, lib, item, y, state);
                         }
                         y += 268.;
+                        let (height, tiles) = self.gallery_grid(lib.screenshots.len(), y);
+                        if height > 0. {
+                            p.strong(x, y, 18., WHITE, "Screenshots", w);
+                        }
+                        for (i, (shot, rect)) in lib.screenshots.iter().zip(tiles).enumerate() {
+                            if rect[1] + rect[3] < self.content_top || rect[1] > self.content_bottom
+                            {
+                                continue;
+                            }
+                            let tex = state
+                                .covers
+                                .get(&shot.key)
+                                .map(|&slot| (slot, shot.width, shot.height));
+                            p.cover_tile(rect, 12, NIGHT, tex, 36.);
+                            if hover == Some(Hit::Screenshot(i)) {
+                                p.round_outline(rect, LIME, 12);
+                            }
+                        }
+                        y += height;
                         self.draw_listing_sessions(&mut p, lib, y, state.avatars, hover);
                     }
                 }
@@ -2452,24 +2563,16 @@ impl Layout {
         p.play_pill(play_r, "Play", state.hover == Some(Hit::Play(0)));
 
         if lib.page_web_url().is_some() {
-            let web_r = [info_x + 128., y + 188., 146., 40.];
+            let copy = [info_x + 128., y + 188., 110., 40.];
             p.pill(
-                web_r,
-                if state.hover == Some(Hit::OpenPageBrowser) {
+                copy,
+                if state.hover == Some(Hit::CopyListingLink) {
                     SURFACE_HOVER
                 } else {
                     SURFACE
                 },
             );
-            p.center_icon(web_r, 16., Icon::Globe, TEXT_SUB);
-            p.text(
-                web_r[0] + 32.,
-                web_r[1] + 12.,
-                13.5,
-                WHITE,
-                "Open in browser",
-                108.,
-            );
+            p.text_centered(copy, 14., WHITE, "Copy link", true);
         }
     }
 

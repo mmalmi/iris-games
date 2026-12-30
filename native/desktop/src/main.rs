@@ -297,6 +297,7 @@ struct CoverCache {
     generation: u64,
     slots: HashMap<String, u32>,
     next_slot: u32,
+    has_gallery: bool,
 }
 
 impl CoverCache {
@@ -308,17 +309,21 @@ impl CoverCache {
             .games
             .iter()
             .filter_map(|g| g.cover.as_ref())
+            .chain(&lib.screenshots)
             .filter(|c| !self.slots.contains_key(&c.key))
             .count();
-        if self.next_slot as usize + needed > 64 {
+        if self.has_gallery || self.next_slot as usize + needed > 64 {
             self.slots.clear();
             self.next_slot = 0;
             renderer.clear_ui_textures();
         }
-        for item in &lib.games {
-            let Some(cover) = item.cover.as_ref() else {
-                continue;
-            };
+        self.has_gallery = !lib.screenshots.is_empty();
+        for cover in lib
+            .games
+            .iter()
+            .filter_map(|g| g.cover.as_ref())
+            .chain(&lib.screenshots)
+        {
             if self.slots.contains_key(&cover.key) || self.next_slot >= 64 {
                 continue;
             }
@@ -735,6 +740,14 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             lib.notice.clear();
             return Ok(None);
         }
+        Hit::Screenshot(i) => {
+            lib.preview = (i < lib.screenshots.len()).then_some(i);
+            return Ok(None);
+        }
+        Hit::ClosePreview => {
+            lib.preview = None;
+            return Ok(None);
+        }
         Hit::OpenListing(i) => {
             lib.open_listing(i);
             return Ok(None);
@@ -805,6 +818,7 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
         Hit::Messages
         | Hit::AddGame
         | Hit::Fullscreen
+        | Hit::CopyListingLink
         | Hit::OpenPageBrowser
         | Hit::OpenItemBrowser(_)
         | Hit::MiniExpand
@@ -992,6 +1006,43 @@ fn menu_event(
     e: &Event,
     video: &sdl3::VideoSubsystem,
 ) -> Result<Option<Launch>> {
+    if let Some(i) = lib.preview {
+        let n = lib.screenshots.len();
+        let hit = match e {
+            Event::KeyDown {
+                scancode: Some(Key::Escape),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::East,
+                ..
+            } => Hit::ClosePreview,
+            Event::KeyDown {
+                scancode: Some(Key::Left),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::DPadLeft,
+                ..
+            } => Hit::Screenshot((i + n - 1) % n),
+            Event::KeyDown {
+                scancode: Some(Key::Right),
+                ..
+            }
+            | Event::GamepadButtonDown {
+                button: Button::DPadRight,
+                ..
+            } => Hit::Screenshot((i + 1) % n),
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => layout.hit_at(*x, *y).unwrap_or(Hit::ClosePreview),
+            _ => return Ok(None),
+        };
+        return action(lib, hit);
+    }
     if let Some(prompt) = lib.invite_prompt.as_mut() {
         let hit = match e {
             Event::KeyDown {
@@ -1723,6 +1774,7 @@ fn main() -> Result<()> {
                     events.wait_event_timeout_ms(50)
                 } else if lib.issue.as_ref().is_some_and(|i| i.loading)
                     || lib.listing_sessions_loading
+                    || lib.gallery_loading()
                     || folder_rx.is_some()
                     || watch_game_updating
                 {
@@ -2374,6 +2426,17 @@ fn main() -> Result<()> {
                                 }
                                 continue;
                             }
+                            Some(Hit::CopyListingLink) => {
+                                if let Some(url) = lib.page_web_url() {
+                                    lib.notice =
+                                        if video.clipboard().set_clipboard_text(&url).is_ok() {
+                                            "Game link copied".into()
+                                        } else {
+                                            "Couldn’t copy game link".into()
+                                        };
+                                }
+                                continue;
+                            }
                             Some(Hit::OpenPageBrowser) => {
                                 if let Some(url) = lib.page_web_url()
                                     && let Err(err) = open_web_url(&url)
@@ -2533,6 +2596,7 @@ fn main() -> Result<()> {
                     }
                     if prev_key.as_deref() != Some(info.release_key.as_str()) {
                         lib.apply_listing_update(&iris_games::game_watch::ListingUpdate {
+                            images: None,
                             path: info.path.clone(),
                             removed: false,
                             title: info.title.clone(),
@@ -2645,7 +2709,7 @@ fn main() -> Result<()> {
         if lib.poll_issue() {
             redraw = true;
         }
-        if lib.poll_listing_sessions() {
+        if lib.poll_listing_sessions() | lib.poll_gallery() {
             redraw = true;
         }
         if lib.busy() {
@@ -3566,6 +3630,35 @@ fn plan_game_present(
 mod tests {
     use super::*;
     const PIN: &str = "nhash1qqs2n2qtfmv9rm9qr389pnthsn4xmwajw6y56hd8zmg5sf3zll4vt3g9yyqngfg9t0ytv5z6ttz9tznq8grp4v487tvhn3l3lkc45ehu7y398pgtaekvn";
+
+    #[test]
+    fn listing_preview_wraps_and_closes_without_leaving_the_game_page() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut lib = Library::new(temp.path().join("library"), true)?;
+        lib.view = library::ViewKind::Listing("publisher/game".into());
+        for i in 0..3 {
+            lib.screenshots.push(library::CoverImage {
+                key: i.to_string(),
+                width: 1,
+                height: 1,
+                rgba: std::sync::Arc::new(vec![255; 4]),
+            });
+        }
+        let size = (1200, 900);
+        let page = Layout::new(size, &lib);
+        assert!(page.hit_rect(Hit::Screenshot(0)).is_some());
+        assert!(page.hit_rect(Hit::CopyListingLink).is_some());
+        assert!(page.hit_rect(Hit::OpenPageBrowser).is_some());
+        action(&mut lib, Hit::Screenshot(0))?;
+        let preview = Layout::new(size, &lib);
+        assert_eq!(preview.hit_at(30., 450.), Some(Hit::Screenshot(2)));
+        assert_eq!(preview.hit_at(1170., 450.), Some(Hit::Screenshot(1)));
+        assert!(preview.hit_rect(Hit::Play(0)).is_none());
+        action(&mut lib, Hit::ClosePreview)?;
+        assert!(lib.preview.is_none());
+        assert!(matches!(lib.view, library::ViewKind::Listing(_)));
+        Ok(())
+    }
 
     #[test]
     fn graphics_preparation_keeps_the_window_thread_free() -> Result<()> {

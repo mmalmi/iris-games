@@ -57,7 +57,7 @@ If verification fails, withhold the release link—never substitute `/play` or a
 Keep metadata and artwork outside `stage/` (`listings/<name>.json` + `listings/media/`, published on the signed Haps kind `32267` listing). No separate `cover` or `hero` field exists:
 
 - `icon` — optional square card tile (`512×512` recommended; web falls back to the first `image`; native ignores `icon`).
-- `images` (≤ 16 ordered `image` tags) — the **first `image`** is the web hero banner, link preview, card fallback, and **native cover** (put a 16:9 shot, e.g. `1280×720`, first).
+- `images` (≤ 16 ordered `image` tags) — the **first `image`** is the web hero banner, link preview, card fallback, and **native cover** (put a 16:9 shot, e.g. `1280×720`, first). Native game pages load the gallery on demand and show previews up to 960×600.
 - `repository` — public source repo URL; adds the **Source code** link ([push source first](#publish-source-on-iris-git)).
 - `name` (≤ 120 chars), `summary` (≤ 200 chars; defaults to `haps.toml` `description`), `description` (Markdown, ≤ 4096 chars).
 

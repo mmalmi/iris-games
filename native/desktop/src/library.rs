@@ -36,6 +36,7 @@ pub struct Item {
     pub can_host: bool,
     pub remote: bool,
     pub cover: Option<CoverImage>,
+    pub images: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -192,6 +193,9 @@ pub struct Library {
     cached_activity: Option<Vec<ActivityItem>>,
     cached_listing_sessions: HashMap<String, Vec<ActivityItem>>,
     cover_gen: u64,
+    pub screenshots: Vec<CoverImage>,
+    pub preview: Option<usize>,
+    gallery_rx: Option<Receiver<Vec<CoverImage>>>,
 }
 
 fn builtin() -> Result<Package> {
@@ -237,6 +241,7 @@ fn local_preview(folder: &Path, link: String) -> Result<Item> {
         path: folder.file_name().unwrap().to_string_lossy().into(),
         remote: false,
         cover: None,
+        images: Vec::new(),
     })
 }
 
@@ -509,6 +514,9 @@ impl Library {
             cached_activity: None,
             cached_listing_sessions: HashMap::new(),
             cover_gen: 0,
+            screenshots: Vec::new(),
+            preview: None,
+            gallery_rx: None,
         };
         this.home()?;
         Ok(this)
@@ -605,6 +613,15 @@ impl Library {
             if item.path != update.path {
                 continue;
             }
+            if let Some(images) = &update.images
+                && item.images != *images
+            {
+                if item.images.first() != images.first() {
+                    item.cover = None;
+                }
+                item.images.clone_from(images);
+                changed = true;
+            }
             let next_title = if update.title.is_empty() {
                 item.title.clone()
             } else {
@@ -692,12 +709,23 @@ impl Library {
             }
         }
         let single_current = matches!(self.view, ViewKind::Listing(_));
+        let refresh_art = single_current
+            && self.games.first().is_some_and(|game| {
+                game.path == update.path
+                    && update
+                        .images
+                        .as_ref()
+                        .is_some_and(|urls| *urls != game.images)
+            });
         if Self::apply_update_to_items(&mut self.games, update, single_current, now_sec) {
             if matches!(&self.view, ViewKind::Listing(p) if p == &update.path)
                 && !update.removed
                 && !update.title.is_empty()
             {
                 self.title = update.title.clone();
+            }
+            if refresh_art || update.removed {
+                self.load_gallery();
             }
             if update.removed {
                 self.featured.clear();
@@ -716,6 +744,82 @@ impl Library {
             return false;
         };
         self.apply_listing_update(&update)
+    }
+
+    fn load_gallery(&mut self) {
+        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.gallery_rx = None;
+        self.preview = None;
+        self.screenshots.clear();
+        if !matches!(self.view, ViewKind::Listing(_)) {
+            return;
+        }
+        let Some(game) = self.games.first() else {
+            return;
+        };
+        self.screenshots.extend(game.cover.clone());
+        if game.images.is_empty() {
+            return;
+        }
+        let urls = game.images.clone();
+        let fallback = game.cover.clone();
+        let root = self.root.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("game-gallery".into())
+            .spawn(move || {
+                let Ok(results) = covers::gallery(&root, &urls) else {
+                    return;
+                };
+                let shots = results
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, data)| {
+                        let Some((width, height, rgba)) =
+                            data.and_then(|s| covers::decode_cover_rgba(&s, 0))
+                        else {
+                            return if i == 0 { fallback.clone() } else { None };
+                        };
+                        Some(CoverImage {
+                            key: urls[i].clone(),
+                            width,
+                            height,
+                            rgba: Arc::new(rgba),
+                        })
+                    })
+                    .collect();
+                let _ = tx.send(shots);
+            })
+            .is_ok()
+        {
+            self.gallery_rx = Some(rx);
+        }
+    }
+
+    pub fn gallery_loading(&self) -> bool {
+        self.gallery_rx.is_some()
+    }
+
+    pub fn poll_gallery(&mut self) -> bool {
+        let Some(rx) = &self.gallery_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(shots) if !shots.is_empty() => {
+                if let Some(game) = self.games.first_mut()
+                    && game.cover.is_none()
+                    && game.images.first() == Some(&shots[0].key)
+                {
+                    game.cover = Some(shots[0].clone());
+                }
+                self.screenshots = shots;
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+            }
+            _ => {}
+        }
+        self.gallery_rx = None;
+        true
     }
 
     pub fn cover_generation(&self) -> u64 {
@@ -915,7 +1019,7 @@ impl Library {
             if scroll_to_top {
                 self.scroll_y = 0.0;
             }
-            self.cover_gen = self.cover_gen.wrapping_add(1);
+            self.load_gallery();
             self.save_current_entry();
             self.sync_listing_watch();
             return;
@@ -949,7 +1053,7 @@ impl Library {
         self.query = query;
         self.selected = 0;
         self.scroll_y = 0.0;
-        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.load_gallery();
         self.sync_listing_watch();
     }
 
@@ -975,7 +1079,7 @@ impl Library {
         self.query = entry.query;
         self.selected = entry.selected.min(self.games.len().saturating_sub(1));
         self.scroll_y = entry.scroll_y;
-        self.cover_gen = self.cover_gen.wrapping_add(1);
+        self.load_gallery();
         if let ViewKind::Listing(path) = self.view.clone() {
             if let Some(game) = self.games.first() {
                 let title = game.title.clone();
@@ -1615,6 +1719,7 @@ impl Library {
             remote: false,
             can_host: false,
             cover: None,
+            images: Vec::new(),
         });
         if self.root.is_dir() {
             for entry in std::fs::read_dir(&self.root)?.flatten().take(512) {
@@ -1996,6 +2101,12 @@ impl Library {
                 remote: true,
                 can_host: false,
                 cover,
+                images: row["images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
             });
         }
         let featured: Vec<usize> = if pending.search.is_empty() && page_path.is_empty() {
@@ -2304,6 +2415,7 @@ fn history_back_and_forward_preserve_views_and_selection() -> Result<()> {
     assert_eq!(lib.view, ViewKind::Listing("npub1a/alpha".into()));
     assert_eq!(lib.games[0].version, "1.0.0");
     let fresh = iris_games::game_watch::ListingUpdate {
+        images: None,
         path: "npub1a/alpha".into(),
         removed: false,
         title: "Alpha Fresh".into(),

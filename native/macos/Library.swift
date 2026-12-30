@@ -62,11 +62,12 @@ struct Listing: Decodable, Identifiable {
   let title, objective, publisher, path, version: String
   let updatedAt: UInt64?
   let coverImage: NSImage?
+  let images: [String]
   var id: String { path }
-  enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, updatedAt, cover }
+  enum CodingKeys: String, CodingKey { case title, objective, publisher, path, version, updatedAt, cover, images }
   init(
     title: String, objective: String, publisher: String, path: String, version: String,
-    updatedAt: UInt64?, coverImage: NSImage?
+    updatedAt: UInt64?, coverImage: NSImage?, images: [String] = []
   ) {
     self.title = title
     self.objective = objective
@@ -75,6 +76,7 @@ struct Listing: Decodable, Identifiable {
     self.version = version
     self.updatedAt = updatedAt
     self.coverImage = coverImage
+    self.images = images
   }
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -84,6 +86,7 @@ struct Listing: Decodable, Identifiable {
     path = try c.decode(String.self, forKey: .path)
     version = try c.decode(String.self, forKey: .version)
     updatedAt = try c.decodeIfPresent(UInt64.self, forKey: .updatedAt)
+    images = try c.decodeIfPresent([String].self, forKey: .images) ?? []
     coverImage = try c.decodeIfPresent(Data.self, forKey: .cover).flatMap(NSImage.init(data:))
   }
 
@@ -95,7 +98,7 @@ struct Listing: Decodable, Identifiable {
       path: path,
       version: update.version.isEmpty ? version : update.version,
       updatedAt: update.updatedAt > 0 ? update.updatedAt : updatedAt,
-      coverImage: coverImage
+      coverImage: coverImage, images: images
     )
   }
 
@@ -269,7 +272,7 @@ final class Library: ObservableObject {
           (fresh.updatedAt ?? 0) > (item.updatedAt ?? 0)
           || ((fresh.updatedAt ?? 0) == (item.updatedAt ?? 0)
             && (fresh.version != item.version || fresh.title != item.title
-              || fresh.objective != item.objective))
+              || fresh.objective != item.objective || fresh.images != item.images))
         if newer {
           changed = true
           nextGames.append(
@@ -280,7 +283,8 @@ final class Library: ObservableObject {
               path: fresh.path,
               version: fresh.version,
               updatedAt: fresh.updatedAt ?? item.updatedAt,
-              coverImage: fresh.coverImage ?? item.coverImage
+              coverImage: fresh.coverImage ?? (fresh.images.first == item.images.first ? item.coverImage : nil),
+              images: fresh.images
             ))
         } else {
           nextGames.append(item)

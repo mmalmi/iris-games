@@ -35,13 +35,18 @@ fn tag<'a>(event: &'a Event, key: &str) -> Option<&'a str> {
     let value = tags.next()?.content()?;
     tags.next().is_none().then_some(value)
 }
-// A gallery can contain several image tags. Only the first supported
-// content hash is needed. Identity and release tags still require uniqueness.
-fn cover(tags: &nostr::Tags) -> Option<hashtree_core::Cid> {
+fn images(tags: &nostr::Tags) -> impl Iterator<Item = (&str, hashtree_core::Cid)> {
+    let mut seen = HashSet::new();
     tags.iter()
         .filter(|t| t.as_slice().first().is_some_and(|s| s == "image"))
         .filter_map(|t| t.content())
-        .find_map(crate::covers::artwork_cid)
+        .filter(move |url| seen.insert(*url))
+        .filter_map(|url| Some((url, crate::covers::artwork_cid(url)?)))
+        .take(crate::covers::MAX_IMAGES)
+}
+
+fn cover(tags: &nostr::Tags) -> Option<hashtree_core::Cid> {
+    images(tags).next().map(|(_, cid)| cid)
 }
 
 #[test]
@@ -52,9 +57,14 @@ fn selects_one_pinned_cover_from_a_gallery() {
         ["icon", next.as_str()],
         ["image", "https://example.org/cover.png"],
         ["image", first.as_str()],
+        ["image", first.as_str()],
         ["image", next.as_str()],
     ])
     .unwrap();
+    assert_eq!(
+        images(&tags).map(|(url, _)| url).collect::<Vec<_>>(),
+        [first, next]
+    );
     assert_eq!(cover(&tags).map(|cid| cid.hash), Some([0xab; 32]));
 }
 
@@ -235,10 +245,16 @@ impl Listing {
             updated_at: self.updated_at(),
         }
     }
+    pub(crate) fn image_urls(&self) -> Vec<String> {
+        images(&self.event.tags)
+            .map(|(url, _)| url.to_owned())
+            .collect()
+    }
     fn card(&self, publisher: &str, cover: Option<String>) -> Value {
         let title = self.title();
         let description = self.description();
-        json!({"title":title,"cover":cover,"publisher":publisher,"objective":description,"path":format!("{}/{}",self.event.pubkey.to_bech32().unwrap(),self.name),"version":self.release["version"],"updatedAt":self.event.created_at.as_secs()})
+        let images = self.image_urls();
+        json!({"title":title,"cover":cover,"images":images,"publisher":publisher,"objective":description,"path":format!("{}/{}",self.event.pubkey.to_bech32().unwrap(),self.name),"version":self.release["version"],"updatedAt":self.event.created_at.as_secs()})
     }
     async fn pin(&self, reader: &Reader) -> Result<String> {
         let event: Event = serde_json::from_value(
@@ -658,7 +674,7 @@ pub async fn resolve(
         );
         let (names, covers) = tokio::join!(
             profiles,
-            crate::covers::load_with_progress(r, art, &featured, control)
+            crate::covers::load_with_progress(r, (512, 320), art, &featured, control)
         );
         let title = if a.name.is_some() {
             "Game details"

@@ -2,6 +2,7 @@ package to.iris.games;
 
 import android.app.*;
 import android.content.*;
+import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.*;
@@ -128,6 +129,8 @@ public final class Library extends Activity {
                             try {
                                 update.put("path", path);
                                 update.put("removed", false);
+                                update.put("images", item.optJSONArray("images"));
+                                update.put("cover", item.opt("cover"));
                                 update.put("title", item.optString("title", ""));
                                 update.put("objective", item.optString("objective", ""));
                                 update.put("version", item.optString("version", ""));
@@ -184,6 +187,11 @@ public final class Library extends Activity {
                 continue;
             }
             try {
+                if (update.has("images") && !update.optString("images").equals(item.optString("images"))) {
+                    item.put("images", update.getJSONArray("images"));
+                    item.put("cover", update.opt("cover"));
+                    changed = true;
+                }
                 if (!nextTitle.isEmpty() && !nextTitle.equals(item.optString("title", ""))) {
                     item.put("title", nextTitle);
                     changed = true;
@@ -208,6 +216,9 @@ public final class Library extends Activity {
         String path = update.optString("path", "");
         if (path.isEmpty()) return;
         boolean removed = update.optBoolean("removed", false);
+        NavEntry active = historyIndex >= 0 && historyIndex < history.size() ? history.get(historyIndex) : null;
+        boolean refreshArt = active != null && path.equals(active.data.optString("path"))
+            && update.has("images") && updateGamesArray(active.data, update);
         updateGamesArray(cachedStore, update);
         if (removed) {
             cachedPages.remove(path);
@@ -221,7 +232,7 @@ public final class Library extends Activity {
         if (historyIndex >= 0 && historyIndex < history.size()) {
             NavEntry cur = history.get(historyIndex);
             if (cur.browse && path.equals(cur.data.optString("path", ""))) {
-                if (removed) {
+                if (removed || refreshArt) {
                     renderEntry(cur);
                     return;
                 }
@@ -486,6 +497,17 @@ public final class Library extends Activity {
             return data;
         });
     }
+    private void openListing(JSONObject item) {
+        String path = item.optString("path");
+        try {
+            JSONObject page = new JSONObject().put("path", path).put("title", "Game details")
+                .put("games", new JSONArray().put(item));
+            pushNav(true, page);
+        } catch (JSONException e) {
+            lookup(path);
+        }
+    }
+
     private void lookup(String address) {
         if (address.length() > 1024) { ui.toast("Address too long"); return; }
         if (!address.isEmpty() && !address.endsWith("/play") && !address.contains("#")) {
@@ -724,7 +746,7 @@ public final class Library extends Activity {
         hero.setOnClickListener(v -> {
             JSONObject cur = featuredGames.get(((featuredIndex % count) + count) % count);
             String path = cur.optString("path");
-            if (!path.isEmpty()) lookup(path);
+            if (!path.isEmpty()) openListing(cur);
         });
         bindFeaturedHero(featuredGames, cover, titleView, pubView, descView, counter, playBtn);
 
@@ -767,6 +789,102 @@ public final class Library extends Activity {
         }
     }
 
+    private static final ExecutorService ARTWORK = new ThreadPoolExecutor(0, 1, 15, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<Runnable>(1), new ThreadPoolExecutor.DiscardOldestPolicy());
+
+    private void screenshots(LinearLayout card, JSONObject item, Bitmap cover) {
+        LinearLayout section = ui.box(false);
+        card.addView(section, MATCH, WRAP);
+        ui.gap(section, 16);
+        section.addView(ui.label("Screenshots", 18, WHITE, true));
+        ui.gap(section, 10);
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        LinearLayout strip = ui.box(true);
+        scroll.addView(strip);
+        section.addView(scroll, MATCH, WRAP);
+        ArrayList<Bitmap> initial = new ArrayList<>();
+        if (cover != null) initial.add(cover);
+        bindScreenshots(section, strip, initial);
+        JSONArray urls = item.optJSONArray("images");
+        if (urls == null || urls.length() == 0) return;
+        ARTWORK.execute(() -> {
+            try {
+                JSONArray data = Imports.request(this, "gallery", urls.toString()).getJSONArray("screenshots");
+                ArrayList<Bitmap> shots = new ArrayList<>();
+                for (int i = 0; i < data.length(); i++) {
+                    Bitmap shot = i == 0 ? cover : null;
+                    if (!data.isNull(i)) {
+                        byte[] bytes = Base64.decode(data.getString(i), Base64.DEFAULT);
+                        shot = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    }
+                    if (shot != null) shots.add(shot);
+                }
+                runOnUiThread(() -> {
+                    if (section.isAttachedToWindow() && !shots.isEmpty()) bindScreenshots(section, strip, shots);
+                });
+            } catch (Exception ignored) { /* Keep the cached cover offline. */ }
+        });
+    }
+
+    private void bindScreenshots(View section, LinearLayout strip, ArrayList<Bitmap> shots) {
+        strip.removeAllViews();
+        section.setVisibility(shots.isEmpty() ? View.GONE : View.VISIBLE);
+        for (int i = 0; i < shots.size(); i++) {
+            final int index = i;
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(shots.get(i));
+            image.setAdjustViewBounds(true);
+            image.setMaxWidth(ui.dp(260));
+            image.setContentDescription("Screenshot " + (i + 1) + " of " + shots.size());
+            image.setOnClickListener(v -> preview(shots, index));
+            if (i > 0) ui.gap(strip, 10);
+            strip.addView(image, WRAP, ui.dp(136));
+        }
+    }
+
+    private void preview(ArrayList<Bitmap> shots, int start) {
+        Dialog dialog = new Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen);
+        LinearLayout page = ui.box(false);
+        page.setBackgroundColor(BG);
+        ui.safeArea(page, 8);
+        ImageView image = new ImageView(this);
+        page.addView(image, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        LinearLayout controls = ui.box(true);
+        controls.setGravity(Gravity.CENTER);
+        TextView count = ui.label("", 16, WHITE, true);
+        class Viewer extends GestureDetector.SimpleOnGestureListener {
+            int index = start;
+            void move(int delta) {
+                index = (index + delta + shots.size()) % shots.size();
+                image.setImageBitmap(shots.get(index));
+                count.setText((index + 1) + " / " + shots.size());
+            }
+            public boolean onDown(MotionEvent e) { return true; }
+            public boolean onFling(MotionEvent a, MotionEvent b, float vx, float vy) {
+                if (Math.abs(vx) <= Math.abs(vy)) return false;
+                move(vx < 0 ? 1 : -1);
+                return true;
+            }
+        }
+        Viewer viewer = new Viewer();
+        viewer.move(0);
+        GestureDetector gestures = new GestureDetector(this, viewer);
+        image.setOnTouchListener((v, e) -> gestures.onTouchEvent(e));
+        if (shots.size() > 1) {
+            Button prev = ui.button("‹", false, () -> viewer.move(-1));
+            Button next = ui.button("›", false, () -> viewer.move(1));
+            prev.setContentDescription("Previous screenshot");
+            next.setContentDescription("Next screenshot");
+            controls.addView(prev);
+            controls.addView(count);
+            controls.addView(next);
+        }
+        controls.addView(ui.button("Done", false, dialog::dismiss));
+        page.addView(controls, MATCH, WRAP);
+        dialog.setContentView(page);
+        dialog.show();
+    }
+
     private void card(JSONObject item, boolean singleListing) throws Exception {
         String title = Ui.visible(item.getString("title"),"Iris Game");
         JSONObject info = item.optJSONObject("manifest");
@@ -775,13 +893,15 @@ public final class Library extends Activity {
         card.setBackground(ui.background(CARD, 20));
         int pad = ui.dp(16);
         card.setPadding(pad,pad,pad,pad);
+        Bitmap coverBitmap = null;
         if (local && item.optString("id").equals(starter)) {
             card.addView(new Ui.Stars(this), MATCH, ui.dp(114));
             ui.gap(card, 15);
         } else if (!item.isNull("cover")) {
             byte[] data = Base64.decode(item.getString("cover"), Base64.DEFAULT);
             ImageView image = new ImageView(this);
-            image.setImageBitmap(BitmapFactory.decodeByteArray(data, 0, data.length));
+            coverBitmap = BitmapFactory.decodeByteArray(data, 0, data.length);
+            image.setImageBitmap(coverBitmap);
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             image.setBackground(ui.background(BG, 12));
             image.setClipToOutline(true);
@@ -795,12 +915,12 @@ public final class Library extends Activity {
         if (singleListing && !local) singleListingTitle = name;
         heading.addView(name, new LinearLayout.LayoutParams(0, WRAP, 1));
         ui.gap(heading, 10);
-        Button action = ui.button(local ? "Play" : "Get", true, () -> {
+        Button action = ui.button("Play", true, () -> {
             if (!local) lookup(item.optString("path") + "/play");
             else if (info.optBoolean("multiplayer")) details(item);
             else play(item,"");
         });
-        action.setContentDescription((local ? "Play " : "Get ") + title);
+        action.setContentDescription("Play " + title);
         heading.addView(action);
         card.addView(heading, MATCH, WRAP);
         if (!local) {
@@ -817,13 +937,20 @@ public final class Library extends Activity {
                 TextView metaView = ui.label(releaseMeta, 13, DIM, false);
                 metaView.setVisibility(releaseMeta.isEmpty() ? View.GONE : View.VISIBLE);
                 singleListingMeta = metaView;
-                card.addView(metaView);
+                LinearLayout release = ui.box(true);
+                release.addView(metaView, new LinearLayout.LayoutParams(0, WRAP, 1));
+                release.addView(ui.button("Share", false, () -> {
+                    Intent share = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, "https://games.iris.to/" + path);
+                    startActivity(Intent.createChooser(share, "Share game"));
+                }));
+                card.addView(release, MATCH, WRAP);
             }
         }
         card.setOnClickListener(v -> {
             if (!local) {
                 String path = item.optString("path");
-                if (!path.isEmpty()) lookup(path + "/play");
+                if (!singleListing && !path.isEmpty()) openListing(item);
             } else if (info.optBoolean("multiplayer")) {
                 details(item);
             } else {
@@ -841,6 +968,7 @@ public final class Library extends Activity {
             if (singleListing && !local) singleListingDesc = desc;
             card.addView(desc);
         }
+        if (singleListing && !local) screenshots(card, item, coverBitmap);
         card.setTag(title.toLowerCase(Locale.ROOT));
         cards.add(card);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH,WRAP);

@@ -65,6 +65,7 @@ unsafe extern "C" fn iris_request(
         let (action, input, library) =
             unsafe { (string(action)?, string(input)?, Path::new(string(library)?)) };
         match action {
+            "gallery" => crate::covers::gallery_request(library, input),
             "resolve" => resolve(input, library),
             "inspect" | "import" => {
                 let pkg = Package::open_for_library(Path::new(input), library)?;

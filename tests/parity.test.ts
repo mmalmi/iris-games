@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { HashTree, MemoryStore, toHex } from '@hashtree/core'
+import { isListingImage } from '../src/haps-listing.ts'
 import { readHapsManifest } from '../src/haps-files.ts'
 import { prepare } from '../src/game-import.ts'
 import { MAX_GRAPH_KEYS, MAX_GRAPH_LINKS } from '../src/sandbox/social-snapshot.ts'
@@ -72,6 +73,7 @@ import {
 } from '../src/store-catalog.ts'
 
 interface ParityVectors {
+  listingImages: { url: string; valid: boolean }[]
   networkOutbox: { hex: string; valid: boolean }[]
   lazyPackage: {
     manifest: string
@@ -216,6 +218,10 @@ interface ParityVectors {
 const vectors: ParityVectors = JSON.parse(
   readFileSync(new URL('./parity-vectors.json', import.meta.url), 'utf8'),
 )
+
+test('listing screenshots only accept pinned artwork', () => {
+  for (const { url, valid } of vectors.listingImages) assert.equal(isListingImage(url), valid, url)
+})
 
 test('network outboxes can omit final padding but must include the complete payload', () => {
   for (const { hex, valid } of vectors.networkOutbox) {

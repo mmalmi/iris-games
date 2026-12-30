@@ -81,6 +81,7 @@ pub struct GameUpdateInfo {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ListingUpdate {
+    pub images: Option<Vec<String>>,
     pub path: String,
     pub removed: bool,
     pub title: String,
@@ -799,6 +800,7 @@ impl ListingInner {
         if is_deleted_listing_event(&event) {
             if state.initial_updated_at == 0 || created_at >= state.initial_updated_at {
                 let next = ListingUpdate {
+                    images: None,
                     path: self.path.clone(),
                     removed: true,
                     title: String::new(),
@@ -833,6 +835,7 @@ impl ListingInner {
             }
         }
         let next = ListingUpdate {
+            images: Some(listing.image_urls()),
             path: self.path.clone(),
             removed: false,
             title: listing.title().to_owned(),
