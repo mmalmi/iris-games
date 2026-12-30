@@ -9,21 +9,30 @@ fn main() {
     let (device, _) = pollster::block_on(adapter.request_device(&DeviceDescriptor::default()))
         .expect("GPU device");
     device.push_error_scope(ErrorFilter::Validation);
-    let directory = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory"));
+    let target = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory or .wasm"));
     let print_timings = std::env::args().any(|a| a == "--timings");
-    let shader = |file: &str| {
-        let source = std::fs::read_to_string(directory.join(file)).expect("read game shader");
-        iris_games::runtime::lighting::bounded_shader(&source)
-            .unwrap_or_else(|| panic!("{file} violated iris.gpu.v1 WGSL safety rules"));
-        device.create_shader_module(ShaderModuleDescriptor {
-            label: Some(file),
-            source: ShaderSource::Wgsl(source.into()),
-        })
+    let (world_src, lens_src, materials) = if target.is_file() {
+        let wasm = std::fs::read(&target).expect("read game wasm");
+        let parsed = iris_games::runtime::lighting::game_shaders(&wasm)
+            .expect("invalid or missing iris.gpu.v1 section in game wasm");
+        (parsed.world, parsed.lens, parsed.materials)
+    } else {
+        let world_src = std::fs::read_to_string(target.join("world.wgsl")).expect("read world.wgsl");
+        let lens_src = std::fs::read_to_string(target.join("lens.wgsl")).expect("read lens.wgsl");
+        iris_games::runtime::lighting::bounded_shader(&world_src)
+            .expect("world.wgsl violated iris.gpu.v1 WGSL safety rules");
+        iris_games::runtime::lighting::bounded_shader(&lens_src)
+            .expect("lens.wgsl violated iris.gpu.v1 WGSL safety rules");
+        (world_src, lens_src, Vec::new())
     };
-    let world = shader("world.wgsl");
-    let lens = shader("lens.wgsl");
-    let world_src = std::fs::read_to_string(directory.join("world.wgsl")).unwrap();
-    let lens_src = std::fs::read_to_string(directory.join("lens.wgsl")).unwrap();
+    let world = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("world.wgsl"),
+        source: ShaderSource::Wgsl(world_src.as_str().into()),
+    });
+    let lens = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("lens.wgsl"),
+        source: ShaderSource::Wgsl(lens_src.as_str().into()),
+    });
     let vertex = [VertexBufferLayout {
         array_stride: 36,
         step_mode: VertexStepMode::Vertex,
@@ -151,6 +160,67 @@ fn main() {
         }
         if print_timings {
             println!("  {entry:24} {p_ms:6.1} ms");
+        }
+    }
+    for m in &materials {
+        let mat_mod_opt = m.wgsl.as_deref().map(|src| {
+            device.create_shader_module(ShaderModuleDescriptor {
+                label: Some(&m.name),
+                source: ShaderSource::Wgsl(src.into()),
+            })
+        });
+        let module = mat_mod_opt.as_ref().unwrap_or(&world);
+        let vs = m.vertex.as_deref().unwrap_or("vertex");
+        let mrt = m.wgsl.as_deref().unwrap_or(&world_src).contains("@location(1)");
+        let targets_single = [Some(TextureFormat::Rgba16Float.into())];
+        let targets_mrt = [
+            Some(TextureFormat::Rgba16Float.into()),
+            Some(TextureFormat::Rgba8Unorm.into()),
+        ];
+        let targets: &[Option<ColorTargetState>] = if mrt {
+            &targets_mrt
+        } else {
+            &targets_single
+        };
+        let consts: &[(&str, f64)] = if m.lean { &[("LEAN", 1.0)] } else { &[] };
+        let p_t0 = Instant::now();
+        let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some(&m.name),
+            layout: None,
+            vertex: VertexState {
+                module,
+                entry_point: Some(vs),
+                compilation_options: Default::default(),
+                buffers: &vertex,
+            },
+            fragment: Some(FragmentState {
+                module,
+                entry_point: Some(&m.fragment),
+                compilation_options: PipelineCompilationOptions {
+                    constants: consts,
+                    ..Default::default()
+                },
+                targets,
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth24Plus,
+                depth_write_enabled: m.stage != iris_games::runtime::lighting::MaterialStage::Mist,
+                depth_compare: CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let p_ms = p_t0.elapsed().as_secs_f64() * 1000.0;
+        let label = format!("mat:{}", m.name);
+        if p_ms > slowest.1 {
+            slowest = (label.clone(), p_ms);
+        }
+        if print_timings {
+            println!("  {label:24} {p_ms:6.1} ms");
         }
     }
     if let Some(error) = pollster::block_on(device.pop_error_scope()) {

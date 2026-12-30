@@ -2451,9 +2451,11 @@ export class Studio {
     // while costing tens of seconds of cold Vulkan compiler register allocation.
     const allowSolidTier = allowTierCompile && tier <= 1
     let hasWorldStd = false, hasWorldLean = false, hasWorldSkin = false
+    let usedMatMask = 0
     for (let i = 0; i < world.length; i++) {
       const it = world[i]
-      if (it.skinned) hasWorldSkin = true
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.skinned) hasWorldSkin = true
       else if (it.lean) hasWorldLean = true
       else hasWorldStd = true
     }
@@ -2469,15 +2471,21 @@ export class Studio {
     let hasCutStd = false, hasCutLean = false, hasCutSkin = false
     for (let i = 0; i < worldCutout.length; i++) {
       const it = worldCutout[i]
-      if (it.skinned) hasCutSkin = true
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.skinned) hasCutSkin = true
       else if (it.lean) hasCutLean = true
       else hasCutStd = true
     }
     let hasMistStd = false, hasMistLean = false
     for (let i = 0; i < mist.length; i++) {
       const it = mist[i]
-      if (!it.skinned && it.lean) hasMistLean = true
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (!it.skinned && it.lean) hasMistLean = true
       else hasMistStd = true
+    }
+    for (let i = 0; i < indActive.length; i++) {
+      const ms = indActive[i].matSlot
+      if (ms) usedMatMask |= 1 << (ms - 1)
     }
     // Queue heaviest world shaders first (terrain -> water/mist -> foliage -> solid -> lean/skin).
     const altSolidLeanPipe = this.tierPipe('altSolidLean', tier, this.altSolidLean, hasAltLean, allowTierCompile)
@@ -2491,10 +2499,13 @@ export class Studio {
     const skinSolidPipe = this.tierPipe('skinSolid', tier, this.skinSolid, hasWorldSkin, allowSolidTier)
     const skinSolidCutoutPipe = this.tierPipe('skinSolidCutout', tier, this.skinSolidCutout, hasCutSkin, allowSolidTier)
     const matResolved = this.matPipes.length
-      ? this.matPipes.map((mp, idx) => ({
-          base: this.tierPipe(`mat:${idx}`, tier, mp.base, true, allowTierCompile),
-          skin: mp.skin ? this.tierPipe(`matSkin:${idx}`, tier, mp.skin, true, allowTierCompile) : null,
-        }))
+      ? this.matPipes.map((mp, idx) => {
+          const inUse = (usedMatMask & (1 << idx)) !== 0
+          return {
+            base: this.tierPipe(`mat:${idx}`, tier, mp.base, inUse, allowTierCompile),
+            skin: mp.skin ? this.tierPipe(`matSkin:${idx}`, tier, mp.skin, inUse, allowTierCompile) : null,
+          }
+        })
       : null
     const pass = encoder.beginRenderPass(this.passDescWithTs(this.worldPassDesc, 5))
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
