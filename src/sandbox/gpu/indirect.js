@@ -15,7 +15,7 @@ struct FrameCull {
 }
 
 struct GroupCull {
-  offsetPass: vec4<f32>, // xyz = origin delta, w = pass (bitcast u32)
+  offsetPass: vec4<f32>, // xyz = origin delta, w = pass | (shaderTag << 16) (bitcast u32)
   tintMul: vec4<f32>,
   counts: vec4<u32>,     // x = srcCount, y = worldBase, z = worldIndirectSlot, w = shadowBase
   extra: vec4<u32>,      // x = shadowIndirectSlot (0xffffffff if none), y = texOverride, z = mirroredFlags, w = meshId
@@ -36,7 +36,7 @@ struct GpuDraw {
   m2: vec4<f32>,
   m3: vec4<f32>,
   tint: vec4<f32>,
-  info: vec4<u32>, // x = meshId, y = material, z = mirrored | (boneBase<<1), w = pass
+  info: vec4<u32>, // x = meshId, y = material, z = mirrored | (boneBase<<1), w = pass | (shaderTag << 16)
 }
 
 @group(0) @binding(0) var<uniform> frame: FrameCull;

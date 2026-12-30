@@ -107,6 +107,8 @@ export const MESH_SKINNED = 1 << 5
 export const MESH_TANGENT = 1 << 6
 export const MESH_MATERIAL_SHIFT = 8
 export const MESH_MATERIAL_MASK = 0xf << MESH_MATERIAL_SHIFT
+export const MESH_SHADER_TAG_SHIFT = 16
+export const MESH_SHADER_TAG_MASK = (0xffff << MESH_SHADER_TAG_SHIFT) >>> 0
 
 export const DRAW_TRANSLUCENT = 1 << 0
 export const DRAW_UNLIT = 1 << 1
