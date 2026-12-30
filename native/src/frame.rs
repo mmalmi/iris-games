@@ -78,12 +78,17 @@ impl Frame {
 
     pub fn recycle_uploads(&mut self) {
         for mesh in self.meshes.drain(..) {
-            if let Mesh::Upload {
-                vertices, indices, ..
-            } = mesh
-            {
-                self.pool.recycle(vertices);
-                self.pool.recycle(indices);
+            match mesh {
+                Mesh::Upload {
+                    vertices, indices, ..
+                } => {
+                    self.pool.recycle(vertices);
+                    self.pool.recycle(indices);
+                }
+                Mesh::Instances { instances, .. } => {
+                    self.pool.recycle(instances);
+                }
+                Mesh::Delete(_) => {}
             }
         }
         for tex in self.textures.drain(..) {
@@ -115,6 +120,14 @@ pub enum Mesh {
         flags: u32,
         vertices: Vec<u8>,
         indices: Vec<u8>,
+    },
+    Instances {
+        group_id: u32,
+        tex_id: u32,
+        aux_id: u32,
+        target_mesh_id: u32,
+        flags: u32,
+        instances: Vec<u8>,
     },
 }
 

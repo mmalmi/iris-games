@@ -4,6 +4,7 @@ import {
   DEFAULT_GPU_UNIFORMS,
   DRAW_ALPHA_CUTOUT,
   DRAW_ALT_SOLID,
+  DRAW_INDIRECT_GROUP,
   DRAW_LEAN,
   DRAW_MATERIAL_SHIFT,
   MAX_DRAWS,
@@ -12,6 +13,7 @@ import {
   MAX_GPU_UNIFORMS,
   MESH_ALPHA_CUTOUT,
   MESH_MATERIAL_SHIFT,
+  MESH_OP_INSTANCES,
   MESH_SKINNED,
   MESH_TANGENT,
   SCENE_GPU_TIER_SHIFT,
@@ -27,6 +29,8 @@ import {
   VERTEX_BYTES,
   vertexStride,
 } from '../abi.ts'
+import { Bc7Compressor } from './bc7.js'
+import { IndirectCuller, MAX_INDIRECT_GROUPS_PER_FRAME } from './indirect.js'
 import { RES_MODE_NATIVE, RenderScale } from './scale.ts'
 
 const hdr = 'rgba16float'
@@ -34,6 +38,7 @@ const depthFormat = 'depth24plus'
 const format = 'rgba8unorm'
 const INV255 = 1 / 255
 const MAX_ELEMENTS = 64 * 1024 * 1024
+const MAX_GPU_DRAWS = 262144
 const MAX_FIELDS = 32
 const HALTON_X = [0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875]
 const HALTON_Y = [0, 1 / 3, 2 / 3, 1 / 9, 4 / 9, 7 / 9, 2 / 9, 5 / 9]
@@ -183,7 +188,8 @@ export class Studio {
         : DEFAULT_GPU_LIGHTS
     this.sceneBuffer = this.buffer(80 + this.uniformBytes, GPUBufferUsage.UNIFORM)
     this.drawCap = 1024
-    this.drawBuffer = this.buffer(this.drawCap * 96, GPUBufferUsage.STORAGE)
+    this.gpuDrawCap = 1024
+    this.drawBuffer = this.buffer(this.gpuDrawCap * 96, GPUBufferUsage.STORAGE)
     if (shaders.skinning) {
       const initPalette = new Float32Array(16)
       initPalette[0] = initPalette[5] = initPalette[10] = initPalette[15] = 1
@@ -305,6 +311,15 @@ export class Studio {
     this.matPipes = this.matSpecs.map(() => ({ base: null, skin: null }))
     this.hasBc = device.features.has('texture-compression-bc')
     this.hasAstc = device.features.has('texture-compression-astc')
+    this.hasIndirect = device.features.has('indirect-first-instance')
+    this.bc7 = this.hasBc ? new Bc7Compressor(device) : null
+    this.indirect = this.hasIndirect ? new IndirectCuller(device) : null
+    this.indirectActive = []
+    this.indirectWorld = []
+    this.indirectAltWorld = []
+    this.indirectCutout = []
+    this.indirectShadow = []
+    this.indirectShadowCutout = []
     this.pipelinesCompiled = 0
     this.pipelineCompileMs = 0
     this.maxPipelineCompileMs = 0
@@ -429,9 +444,11 @@ export class Studio {
       pipelineCompileMs: Math.round(this.pipelineCompileMs * 10) / 10,
       maxPipelineCompileMs: Math.round(this.maxPipelineCompileMs * 10) / 10,
       lastPipelines: this.lastPipelines.slice(),
-      vramMeshBytes: this.meshBytes,
+      vramMeshBytes: this.meshBytes + (this.indirect?.totalBytes ?? 0),
       vramTexBytes: this.imageBytes,
       compressedTextures: this.hasBc && this.hasAstc ? 'bc+astc' : this.hasBc ? 'bc' : this.hasAstc ? 'astc' : 'none',
+      indirectSupported: this.hasIndirect,
+      indirectGroups: this.indirect?.groups.size ?? 0,
       timestampsSupported: Boolean(this.tsQuerySet),
     }
   }
@@ -439,6 +456,8 @@ export class Studio {
   dispose() {
     this.disposed = true
     this.stagedBitmaps.clear()
+    this.bc7?.dispose()
+    this.indirect?.dispose()
     this.tierPipes.clear()
     this.tierQueue.length = 0
     this.tsQuerySet?.destroy()
@@ -1341,19 +1360,26 @@ export class Studio {
     this.reflected = lighting(this.assets.get(0).view)
   }
 
-  ensureDrawCapacity(needed) {
-    if (needed <= this.drawCap) return
-    let next = this.drawCap
-    while (next < needed && next < MAX_DRAWS) next = Math.min(MAX_DRAWS, next * 2)
-    this.drawCap = next
-    this.drawBuffer.destroy()
-    this.drawBuffer = this.buffer(next * 96, GPUBufferUsage.STORAGE)
-    this.draws = new ArrayBuffer(next * 96)
-    this.drawF = new Float32Array(this.draws)
-    this.drawU = new Uint32Array(this.draws)
-    while (this.pool.length < next) this.pool.push(makeItem())
-    this.bindShadowGroups()
-    if (this.mirrorFullView) this.bindWorldGroups(this.mirrorFullView)
+  ensureDrawCapacity(cpuNeeded, gpuNeeded = cpuNeeded) {
+    if (cpuNeeded > this.drawCap) {
+      let next = this.drawCap
+      while (next < cpuNeeded && next < MAX_DRAWS) next = Math.min(MAX_DRAWS, next * 2)
+      this.drawCap = next
+      this.draws = new ArrayBuffer(next * 96)
+      this.drawF = new Float32Array(this.draws)
+      this.drawU = new Uint32Array(this.draws)
+      while (this.pool.length < next) this.pool.push(makeItem())
+    }
+    if (gpuNeeded > this.gpuDrawCap) {
+      let nextGpu = this.gpuDrawCap
+      while (nextGpu < gpuNeeded && nextGpu < MAX_GPU_DRAWS) nextGpu = Math.min(MAX_GPU_DRAWS, nextGpu * 2)
+      this.gpuDrawCap = nextGpu
+      this.drawBuffer.destroy()
+      this.drawBuffer = this.buffer(nextGpu * 96, GPUBufferUsage.STORAGE)
+      this.indirect?.notifyDrawBufferChanged()
+      this.bindShadowGroups()
+      if (this.mirrorFullView) this.bindWorldGroups(this.mirrorFullView)
+    }
   }
 
   material(id, tex, mips = tex.mipLevelCount || 1, byteSize = tex.width * tex.height * 4, genMips = true, texFormat = format) {
@@ -1464,10 +1490,31 @@ export class Studio {
     }
     const wantsMip = !source.rgba || Boolean(source.flags & 4)
     const mips = wantsMip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
+    // Auto-compress host-decoded ImageBitmap material textures (>= 64x64, 4x4-aligned) to BC7 on GPU
+    // for 4x VRAM savings with zero extra network bytes.
+    if (this.bc7 && !source.rgba && w >= 64 && h >= 64 && (w & 3) === 0 && (h & 3) === 0) {
+      const staging = this.texture(w, h, format, mips)
+      this.device.queue.copyExternalImageToTexture({ source }, { texture: staging }, [w, h])
+      const mipSteps = mips > 1 ? this.chain(staging, this.copy) : null
+      const dst = this.device.createTexture({
+        size: [w, h],
+        format: 'bc7-rgba-unorm',
+        mipLevelCount: mips,
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      })
+      const enc = this.device.createCommandEncoder()
+      if (mipSteps) this.downsample(enc, mipSteps)
+      const compBytes = this.bc7.encodeMipChain(enc, staging, dst, mips)
+      this.device.queue.submit([enc.finish()])
+      staging.destroy()
+      this.material(slot, dst, mips, compBytes, false, 'bc7-rgba-unorm')
+      return
+    }
     let asset = this.assets.get(slot)
     if (!asset || asset.format !== format || asset.mips !== mips || asset.texture.width !== w || asset.texture.height !== h) {
       const tex = this.texture(w, h, format, mips)
-      asset = this.material(slot, tex, mips)
+      const mipBytes = mips > 1 ? Math.ceil((w * h * 4 * 4) / 3) : w * h * 4
+      asset = this.material(slot, tex, mips, mipBytes)
     }
     if (source.rgba) {
       this.device.queue.writeTexture({ texture: asset.texture }, source.rgba, { bytesPerRow: 4 * w }, [w, h])
@@ -1496,6 +1543,10 @@ export class Studio {
   }
 
   mesh(m) {
+    if (m.op === MESH_OP_INSTANCES) {
+      this.indirect?.upload(m, this.geometryBudget, this.meshBytes)
+      return
+    }
     const old = this.meshes.get(m.meshId)
     if (m.op !== 1 || m.vertexCount === 0) {
       if (old) {
@@ -1826,6 +1877,46 @@ export class Studio {
     }
   }
 
+  drawIndirectList(pass, pipeline, group, list, textured, fallbackGroup, leanPipeline = null, matResolved = null, isShadow = false) {
+    if (!list.length || !this.indirect) return
+    const indirectBuf = this.indirect.indirectBuf
+    let activePipe = null
+    let activeGroup = null
+    let lastMatKey = -1
+    let lastMesh = null
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i]
+      const slot = isShadow ? a.shadowIndirectSlot : a.worldIndirectSlot
+      if (slot < 0) continue
+      const named = a.matSlot > 0 && matResolved ? matResolved[a.matSlot - 1] : null
+      const pipe = named ? named.base || pipeline : a.lean && leanPipeline ? leanPipeline : pipeline
+      if (!pipe) continue
+      if (pipe !== activePipe) {
+        pass.setPipeline(pipe)
+        activePipe = pipe
+      }
+      if (group !== activeGroup) {
+        pass.setBindGroup(0, group)
+        activeGroup = group
+      }
+      if (textured) {
+        const matKey = ((a.material & 0x3ff) << 10) | (a.aux & 0x3ff)
+        if (matKey !== lastMatKey) {
+          pass.setBindGroup(1, this.materialGroup(a.material, a.aux, fallbackGroup))
+          lastMatKey = matKey
+        }
+      }
+      if (a.mesh !== lastMesh) {
+        pass.setVertexBuffer(0, a.mesh.v)
+        if (a.mesh.i) pass.setIndexBuffer(a.mesh.i, 'uint32')
+        lastMesh = a.mesh
+      }
+      if (a.mesh.i) pass.drawIndexedIndirect(indirectBuf, slot * 20)
+      else pass.drawIndirect(indirectBuf, slot * 20)
+      this.lastDrawCalls++
+    }
+  }
+
   packList(list, u, f, slot) {
     const drawF = this.drawF
     const drawU = this.drawU
@@ -1895,12 +1986,82 @@ export class Studio {
     let altWorldUnsorted = false
     let worldCutoutUnsorted = false
     let mirrorUnsorted = false
+    const indActive = this.indirectActive
+    const indWorld = this.indirectWorld
+    const indAltWorld = this.indirectAltWorld
+    const indCutout = this.indirectCutout
+    const indShadow = this.indirectShadow
+    const indShadowCutout = this.indirectShadowCutout
+    indActive.length =
+      indWorld.length =
+      indAltWorld.length =
+      indCutout.length =
+      indShadow.length =
+      indShadowCutout.length =
+        0
+    let indirectDrawSlots = 0
     for (let k = 0; k < count; k++) {
       const index = k * 20
       const id = u[index]
+      const flags = u[index + 1]
+      if (flags & DRAW_INDIRECT_GROUP) {
+        if (!this.indirect || indActive.length >= MAX_INDIRECT_GROUPS_PER_FRAME) continue
+        const group = this.indirect.groups.get(id)
+        if (!group || group.count === 0) continue
+        const mesh = this.meshes.get(group.targetMeshId)
+        if (!mesh || (mesh.flags & MESH_SKINNED) !== 0) continue
+        const gFlags = group.flags | (flags & ~DRAW_INDIRECT_GROUP)
+        const rawTex = u[index + 3]
+        const material = (rawTex & 0xffff) || group.texId || mesh.material
+        const aux = this.shaders.auxTexture ? ((rawTex >>> 16) & 0xffff) || group.auxId : 0
+        if (this.stagedBitmaps.size > 0) {
+          if (this.stagedBitmaps.has(material)) (stagedSlots ??= new Set()).add(material)
+          if (aux && this.stagedBitmaps.has(aux)) (stagedSlots ??= new Set()).add(aux)
+        }
+        const meshCutout = (mesh.flags & MESH_ALPHA_CUTOUT) !== 0
+        const drawCutout = (gFlags & DRAW_ALPHA_CUTOUT) !== 0
+        let shadowKind = 0
+        if (gFlags & 4096) {
+          shadowKind = this.shaders.cutoutShadow && (drawCutout || meshCutout) && this.cutout ? 2 : 1
+        }
+        const tint = u[index + 2]
+        const rawMatSlot = ((mesh.flags >>> MESH_MATERIAL_SHIFT) & 0xf) || ((gFlags >>> DRAW_MATERIAL_SHIFT) & 0xf)
+        const matSlot = rawMatSlot > 0 && rawMatSlot <= this.matSpecs.length ? rawMatSlot : 0
+        const entry = {
+          group,
+          mesh,
+          material,
+          aux,
+          shadowKind,
+          lean: (gFlags & DRAW_LEAN) !== 0,
+          matSlot,
+          mirrored: gFlags & 512,
+          pass: 0,
+          offsetX: f[index + 16],
+          offsetY: f[index + 17],
+          offsetZ: f[index + 18],
+          tintR: (tint & 255) * INV255,
+          tintG: ((tint >>> 8) & 255) * INV255,
+          tintB: ((tint >>> 16) & 255) * INV255,
+          tintA: ((tint >>> 24) & 255) * INV255,
+          worldBase: 0,
+          shadowBase: 0,
+          worldIndirectSlot: -1,
+          shadowIndirectSlot: -1,
+        }
+        const needSlots = group.count * (shadowKind > 0 ? 2 : 1)
+        if (count + indirectDrawSlots + needSlots > MAX_GPU_DRAWS) continue
+        indActive.push(entry)
+        indirectDrawSlots += needSlots
+        if (this.solidCutout && (drawCutout || meshCutout)) indCutout.push(entry)
+        else if (this.altSolid && (gFlags & DRAW_ALT_SOLID)) indAltWorld.push(entry)
+        else indWorld.push(entry)
+        if (shadowKind === 1) indShadow.push(entry)
+        else if (shadowKind === 2) indShadowCutout.push(entry)
+        continue
+      }
       const mesh = this.meshes.get(id)
       if (!mesh) continue
-      const flags = u[index + 1]
       if (flags & 1024) continue
       const skinned = (mesh.flags & MESH_SKINNED) !== 0
       if (skinned && !this.shaders.skinning) return false
@@ -2025,6 +2186,9 @@ export class Studio {
     if (worldCutoutUnsorted) worldCutout.sort(byKey)
     if (mirrorUnsorted) mirror.sort(byKey)
 
+    if (indirectDrawSlots > 0) {
+      this.ensureDrawCapacity(count, count + indirectDrawSlots)
+    }
     let slot = 0
     slot = this.packList(world, u, f, slot)
     slot = this.packList(altWorld, u, f, slot)
@@ -2035,6 +2199,16 @@ export class Studio {
     slot = this.packList(mirrorSky, u, f, slot)
     slot = this.packList(mist, u, f, slot)
     slot = this.packList(overlays, u, f, slot)
+    let indSlot = slot
+    for (let i = 0; i < indActive.length; i++) {
+      const a = indActive[i]
+      a.worldBase = indSlot
+      indSlot += a.group.count
+      if (a.shadowKind > 0) {
+        a.shadowBase = indSlot
+        indSlot += a.group.count
+      }
+    }
     for (let k = count; k < this.lastDraws; k++) pool[k].mesh = null
 
     const maxDim = Math.max(1, this.device.limits?.maxTextureDimension2D || 8192)
@@ -2119,11 +2293,17 @@ export class Studio {
     this.lastDrawCalls = 0
     this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
+    if (indActive.length) {
+      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, 180, this.drawBuffer, indActive)
+    }
     const fallbackGroup = this.assets.get(0).group
-    if (shadows.length || cutouts.length || !this.shadowClear) {
+    if (shadows.length || cutouts.length || indShadow.length || indShadowCutout.length || !this.shadowClear) {
       const pass = encoder.beginRenderPass(this.passDescWithTs(this.shadowPassDesc, 0))
       this.batch(pass, this.depth, this.depthGroup, shadows, false, fallbackGroup, this.skinDepth, this.skinDepthGroup)
-      if (cutouts.length && this.cutout) {
+      if (indShadow.length) {
+        this.drawIndirectList(pass, this.depth, this.depthGroup, indShadow, false, fallbackGroup, null, null, true)
+      }
+      if ((cutouts.length || indShadowCutout.length) && this.cutout) {
         this.batch(
           pass,
           this.cutout,
@@ -2135,9 +2315,12 @@ export class Studio {
           this.skinDepthGroup,
           'skinCutout',
         )
+        if (indShadowCutout.length) {
+          this.drawIndirectList(pass, this.cutout, this.cutoutGroup, indShadowCutout, true, fallbackGroup, null, null, true)
+        }
       }
       pass.end()
-      this.shadowClear = shadows.length === 0 && cutouts.length === 0
+      this.shadowClear = shadows.length === 0 && cutouts.length === 0 && indShadow.length === 0 && indShadowCutout.length === 0
     }
     if (this.spot && (spotShadows.length || !this.spotClear)) {
       // Re-render every non-empty frame: shaders project `localShadow` from live
@@ -2208,9 +2391,18 @@ export class Studio {
         const altSkinPre = this.skinAltSolid ? this.skinPrepass : null
         this.batch(zPass, this.prepass, this.world, altWorld, false, fallbackGroup, altSkinPre, this.world)
       }
-      if (this.cutoutPrepass && this.solidCutout && worldCutout.length) {
+      if (this.cutoutPrepass && this.solidCutout && (worldCutout.length || indCutout.length)) {
         const cutSkinPre = this.skinSolidCutout ? this.skinCutoutPrepass : null
         this.batch(zPass, this.cutoutPrepass, this.world, worldCutout, true, fallbackGroup, cutSkinPre, this.world)
+        if (indCutout.length) {
+          this.drawIndirectList(zPass, this.cutoutPrepass, this.world, indCutout, true, fallbackGroup)
+        }
+      }
+      if (indWorld.length) {
+        this.drawIndirectList(zPass, this.prepass, this.world, indWorld, false, fallbackGroup)
+      }
+      if (indAltWorld.length) {
+        this.drawIndirectList(zPass, this.prepass, this.world, indAltWorld, false, fallbackGroup)
       }
       if (overlays.length) {
         zPass.setViewport(0, 0, this.w, this.h, 0, 0.02)
@@ -2283,7 +2475,7 @@ export class Studio {
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
-    if (this.prepass && worldCutout.length && (this.solidCutout || matResolved) && cutoutReady) {
+    if (this.prepass && (worldCutout.length || indCutout.length) && (this.solidCutout || matResolved) && cutoutReady) {
       const skinCut = !this.shaders.cutoutPrepass || this.skinCutoutPrepass ? skinSolidCutoutPipe : null
       this.batch(
         pass,
@@ -2298,6 +2490,9 @@ export class Studio {
         solidCutoutLeanPipe,
         matResolved,
       )
+      if (indCutout.length) {
+        this.drawIndirectList(pass, solidCutoutPipe || solidPipe, this.world, indCutout, true, fallbackGroup, solidCutoutLeanPipe, matResolved)
+      }
     }
     this.batch(
       pass,
@@ -2312,10 +2507,16 @@ export class Studio {
       solidLeanPipe,
       matResolved,
     )
-    if (altWorld.length && this.altSolid) {
-      this.batch(pass, altSolidPipe, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', altSolidLeanPipe)
+    if (indWorld.length) {
+      this.drawIndirectList(pass, solidPipe, this.world, indWorld, true, fallbackGroup, solidLeanPipe, matResolved)
     }
-    if (!this.prepass && worldCutout.length) {
+    if ((altWorld.length || indAltWorld.length) && this.altSolid) {
+      this.batch(pass, altSolidPipe, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', altSolidLeanPipe)
+      if (indAltWorld.length) {
+        this.drawIndirectList(pass, altSolidPipe, this.world, indAltWorld, true, fallbackGroup, altSolidLeanPipe)
+      }
+    }
+    if (!this.prepass && (worldCutout.length || indCutout.length)) {
       this.batch(
         pass,
         solidCutoutPipe || solidPipe,
@@ -2329,6 +2530,9 @@ export class Studio {
         solidCutoutLeanPipe,
         matResolved,
       )
+      if (indCutout.length) {
+        this.drawIndirectList(pass, solidCutoutPipe || solidPipe, this.world, indCutout, true, fallbackGroup, solidCutoutLeanPipe, matResolved)
+      }
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
     this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup, null, this.world, null, this.skyLean)

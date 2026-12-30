@@ -1,7 +1,16 @@
 // WebGPU game renderer adapter. Composes Studio (WebGPU) + HudLayer (2D HUD)
 // without duplicating meshes, textures, or framebuffers into WebGL2 while WebGPU is active.
 import { SandboxRenderer as Original } from '../renderer.ts'
-import { INPUT_MESH_TANGENT, INPUT_TEX_ASTC, INPUT_TEX_BC, MAX_TEXTURE_DIM, MESH_OP_UPLOAD, TEX_COMPRESSED_MASK } from '../abi.ts'
+import {
+  INPUT_GPU_INDIRECT,
+  INPUT_MESH_TANGENT,
+  INPUT_TEX_ASTC,
+  INPUT_TEX_BC,
+  MAX_TEXTURE_DIM,
+  MESH_OP_INSTANCES,
+  MESH_OP_UPLOAD,
+  TEX_COMPRESSED_MASK,
+} from '../abi.ts'
 import { Studio } from './studio.js'
 
 // Detect non-Apple integrated/fallback GPUs (e.g. Intel Iris Xe / UHD, AMD laptop iGPU)
@@ -72,7 +81,8 @@ class GameRenderer extends Original {
       return (
         INPUT_MESH_TANGENT |
         (this.studio.hasBc ? INPUT_TEX_BC : 0) |
-        (this.studio.hasAstc ? INPUT_TEX_ASTC : 0)
+        (this.studio.hasAstc ? INPUT_TEX_ASTC : 0) |
+        (this.studio.hasIndirect ? INPUT_GPU_INDIRECT : 0)
       )
     }
     return super.gpuInputFlags
@@ -111,6 +121,7 @@ class GameRenderer extends Original {
       'rg11b10ufloat-renderable',
       'texture-compression-bc',
       'texture-compression-astc',
+      'indirect-first-instance',
       'timestamp-query',
     ].filter((f) => adapter.features.has(f))
     const device = (this.device = await adapter.requestDevice({ requiredFeatures }))
@@ -218,6 +229,8 @@ class GameRenderer extends Original {
           if (m.op === MESH_OP_UPLOAD) {
             if (m.vertices.byteLength > 0) recyclable.push(m.vertices)
             if (m.indices && m.indices.byteLength > 0) recyclable.push(m.indices)
+          } else if (m.op === MESH_OP_INSTANCES) {
+            if (m.instances.byteLength > 0) recyclable.push(m.instances)
           }
         }
         if (frame.texOps.length) {

@@ -8,6 +8,7 @@ import { bundleSandboxProject, sandboxProject } from './game-pack.ts'
 
 const usage = `pnpm games new <projectDir>
 pnpm games check <projectDir>
+pnpm games inspect <projectDir> [--wasm] [--frames=180] [--viewport=1280x720] [--out=<dir>] [--step <action>...] [--json]
 pnpm games export <projectDir> [outputDir] [--bundle]
 pnpm games pack <projectDir> <catalogDir> [--bundle]
 pnpm games upload-assets <projectDir> [--local] [--legacy-keys] [--no-compress] [--prune] [--dry-run]
@@ -47,6 +48,10 @@ async function main() {
     process.chdir(resolve(import.meta.dirname, '..'))
     process.stdout.write(command === 'format' ? createPackageFormatMarkdown() : createGuideData().combinedMarkdown)
     return
+  }
+  if (command === 'inspect') {
+    const { runInspectCli } = await import('./inspect.ts')
+    return runInspectCli(argv)
   }
   if (command === 'upload-assets') {
     const flags = new Set<string>()

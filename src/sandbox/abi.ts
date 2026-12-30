@@ -94,6 +94,8 @@ export const STEP_TOUCH_POINTS = 1 << 7
 
 export const MESH_OP_UPLOAD = 1
 export const MESH_OP_DELETE = 2
+export const MESH_OP_INSTANCES = 3
+export const MAX_INSTANCES_PER_GROUP = 65536
 export const TEX_OP_UPLOAD = 1
 
 export const MESH_ALPHA_CUTOUT = 1 << 0
@@ -116,6 +118,7 @@ export const DRAW_ALT_SOLID = 1 << 6
 export const DRAW_LEAN = 1 << 7
 export const DRAW_MATERIAL_SHIFT = 16
 export const DRAW_MATERIAL_MASK = 0xf << DRAW_MATERIAL_SHIFT
+export const DRAW_INDIRECT_GROUP = 1 << 20
 
 export const TEX_NEAREST = 1 << 0
 export const TEX_REPEAT = 1 << 1
@@ -177,6 +180,7 @@ export const INPUT_TEX_BC = 1 << 19
 export const INPUT_TEX_ASTC = 1 << 20
 export const INPUT_MESH_TANGENT = 1 << 21
 export const INPUT_COMPUTE = 1 << 22
+export const INPUT_GPU_INDIRECT = 1 << 23
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
@@ -378,7 +382,18 @@ export type MeshDelete = {
   meshId: number
 }
 
-export type MeshOp = MeshUpload | MeshDelete
+export type MeshInstances = {
+  op: typeof MESH_OP_INSTANCES
+  groupId: number
+  texId: number
+  auxId: number
+  targetMeshId: number
+  flags: number
+  instances: ArrayBuffer
+  instanceCount: number
+}
+
+export type MeshOp = MeshUpload | MeshDelete | MeshInstances
 
 export type TexUpload = {
   texId: number
@@ -1164,6 +1179,34 @@ export function readMeshOps(
     } else if (op === MESH_OP_DELETE) {
       ops.push({ op: MESH_OP_DELETE, meshId })
       offset += 8
+    } else if (op === MESH_OP_INSTANCES) {
+      if (offset + 28 > len) throw Error('Truncated mesh instances op')
+      if (arg >= MAX_TEXTURES) throw Error('Invalid texture slot')
+      const flags = view.getUint32(ptr + offset + 8, true)
+      const instPtr = view.getUint32(ptr + offset + 12, true)
+      const instanceCount = view.getUint32(ptr + offset + 16, true)
+      const auxId = view.getUint32(ptr + offset + 20, true)
+      const targetMeshId = view.getUint32(ptr + offset + 24, true)
+      if (instanceCount > MAX_INSTANCES_PER_GROUP || auxId >= MAX_TEXTURES || targetMeshId > MAX_MESHES) {
+        throw Error('Invalid instance group upload')
+      }
+      if (instanceCount > 0 && targetMeshId === 0) throw Error('Invalid target mesh ID')
+      const byteLen = instanceCount * DRAW_BYTES
+      checkSlice(view.byteLength, instPtr, byteLen, 4)
+      const instances = takeReusableBuffer(pool, byteLen)
+      if (byteLen > 0) new Uint8Array(instances, 0, byteLen).set(bytes.subarray(instPtr, instPtr + byteLen))
+      transfer.push(instances)
+      ops.push({
+        op: MESH_OP_INSTANCES,
+        groupId: meshId,
+        texId: arg,
+        auxId,
+        targetMeshId,
+        flags,
+        instances,
+        instanceCount,
+      })
+      offset += 28
     } else {
       throw Error('Unknown mesh op')
     }

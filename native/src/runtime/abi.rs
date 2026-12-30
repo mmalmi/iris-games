@@ -108,6 +108,28 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
                 }
             }
             2 => Mesh::Delete(id),
+            3 => {
+                let tex_id = op >> 16;
+                let [flags, vp, vc, ip, ic] = words(take(&mut ops, 20)?);
+                ensure!(
+                    tex_id < 1024
+                        && ip < 1024
+                        && vc <= 65536
+                        && (vc == 0 || (1..=32768).contains(&ic)),
+                    "Invalid instance group upload"
+                );
+                let ilen = vc as usize * 80;
+                take_budget(&mut budget, ilen)?;
+                let instances = frame.copy_buf(span(mem, vp, ilen, 4)?);
+                Mesh::Instances {
+                    group_id: id,
+                    tex_id,
+                    aux_id: ip,
+                    target_mesh_id: ic,
+                    flags,
+                    instances,
+                }
+            }
             _ => bail!("Unknown mesh operation"),
         };
         frame.meshes.push(mesh);
@@ -380,5 +402,54 @@ fn the_last_host_request_may_omit_its_alignment_bytes_as_on_the_web() -> Result<
     // A request that is cut off is still an error.
     let whole = request(5);
     assert!(read(&whole[..whole.len() - 1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn mesh_op_instances_decodes_and_validates_bounds() -> Result<()> {
+    let mut mem = vec![0u8; 4096];
+    let put = |m: &mut [u8], at: usize, v: u32| m[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut mem, 0, 0x5741534d);
+    put(&mut mem, 4, 1);
+    put(&mut mem, 8, 256); // input
+    put(&mut mem, 12, 512); // scene
+    put(&mut mem, 16, 1024); // mesh_ops_ptr
+    put(&mut mem, 20, 28); // mesh_ops_len
+
+    // MESH_OP_INSTANCES (op=3, texId=5) for groupId=9, flags=4096, 2 instances at 2048, auxId=7, targetMeshId=3
+    put(&mut mem, 1024, 3 | (5 << 16));
+    put(&mut mem, 1028, 9);
+    put(&mut mem, 1032, 4096);
+    put(&mut mem, 1036, 2048);
+    put(&mut mem, 1040, 2);
+    put(&mut mem, 1044, 7);
+    put(&mut mem, 1048, 3);
+    put(&mut mem, 2048, 2.5f32.to_bits());
+
+    let mut frame = Frame::default();
+    decode_into(&mem, 0, 0, &mut frame)?;
+    assert_eq!(frame.meshes.len(), 1);
+    match &frame.meshes[0] {
+        Mesh::Instances {
+            group_id,
+            tex_id,
+            aux_id,
+            target_mesh_id,
+            flags,
+            instances,
+        } => {
+            assert_eq!(*group_id, 9);
+            assert_eq!(*tex_id, 5);
+            assert_eq!(*aux_id, 7);
+            assert_eq!(*target_mesh_id, 3);
+            assert_eq!(*flags, 4096);
+            assert_eq!(instances.len(), 160);
+        }
+        other => panic!("Expected Mesh::Instances, got {other:?}"),
+    }
+
+    // Invalid target_mesh_id = 0 with non-zero instance count must fail
+    put(&mut mem, 1048, 0);
+    assert!(decode_into(&mem, 0, 0, &mut frame).is_err());
     Ok(())
 }

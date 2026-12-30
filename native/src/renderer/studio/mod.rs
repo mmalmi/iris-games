@@ -1,9 +1,11 @@
 //! Native `iris.gpu.v1` custom WGSL pass graph, mirroring `src/sandbox/gpu/studio.js`.
 //! Shares GPU meshes and textures directly with `Graphics` (zero duplicate VRAM).
+pub(super) mod indirect;
 mod pipelines;
 mod scale;
 
 use self::{
+    indirect::{ActiveIndirect, IndirectCuller, MAX_INDIRECT_GROUPS_PER_FRAME},
     pipelines::{
         GBUF, HDR, MaterialPipelinePair, StudioPipelines, Targets, color_att, depth_att, gbuf_att,
         mip_chain, tex2d,
@@ -20,9 +22,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use wgpu::{self as gpu};
+
+static NEXT_DRAW_BUF_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct CachedPipelines {
     shaders: GameShaders,
@@ -45,10 +49,12 @@ impl CachedPipelines {
 const MAX_PIPELINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_FIELDS: usize = 32;
+const MAX_GPU_DRAWS: usize = 262_144;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const DRAW_ALT_SOLID: u32 = 1 << 6;
 const DRAW_LEAN: u32 = 1 << 7;
 const DRAW_MATERIAL_SHIFT: u32 = 16;
+const DRAW_INDIRECT_GROUP: u32 = 1 << 20;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const MESH_TANGENT: u32 = 1 << 6;
@@ -481,6 +487,91 @@ impl<'a> PassContext<'a> {
             i = end;
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_indirect_list(
+        &self,
+        pass: &mut gpu::RenderPass<'a>,
+        pipeline: &'a gpu::RenderPipeline,
+        lean_pipeline: Option<&'a gpu::RenderPipeline>,
+        group: &'a gpu::BindGroup,
+        indirect_buf: &'a gpu::Buffer,
+        active: &[ActiveIndirect],
+        indices: &[usize],
+        textured: bool,
+        mat_pipes: &'a [MaterialPipelinePair],
+        tier_mats: Option<&'a [Option<MaterialPipelinePair>]>,
+        is_shadow: bool,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        let mut active_mode: (u8, u8) = (0, 0);
+        let mut last_mat: Option<(u32, u32)> = None;
+        let mut last_mesh = u32::MAX;
+        for &idx in indices {
+            let a = &active[idx];
+            let slot = if is_shadow {
+                a.shadow_indirect_slot
+            } else {
+                a.world_indirect_slot
+            };
+            if slot < 0 {
+                continue;
+            }
+            let mat_idx = (a.mat_slot as usize).checked_sub(1);
+            let named_pair = mat_idx.and_then(|mi| {
+                tier_mats
+                    .and_then(|tm| tm.get(mi))
+                    .and_then(Option::as_ref)
+                    .or_else(|| mat_pipes.get(mi))
+            });
+            let (mode, chosen_pipe) = if let Some(pair) = named_pair {
+                ((4u8, a.mat_slot), &pair.base)
+            } else if a.lean && lean_pipeline.is_some() {
+                ((3u8, 0u8), lean_pipeline.unwrap())
+            } else {
+                ((1u8, 0u8), pipeline)
+            };
+            if active_mode != mode {
+                pass.set_pipeline(chosen_pipe);
+                pass.set_bind_group(0, group, &[]);
+                active_mode = mode;
+            }
+            if textured {
+                let mat_key = (a.material, if self.aux_enabled { a.aux } else { 0 });
+                if last_mat != Some(mat_key) {
+                    pass.set_bind_group(
+                        1,
+                        self.materials.get(
+                            a.material,
+                            a.aux,
+                            self.aux_enabled,
+                            self.fallback_mat,
+                        ),
+                        &[],
+                    );
+                    last_mat = Some(mat_key);
+                }
+            }
+            let Some(mesh) = self.meshes.get(a.mesh_id as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            if a.mesh_id != last_mesh {
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                if let Some(index) = &mesh.indices {
+                    pass.set_index_buffer(index.slice(..), gpu::IndexFormat::Uint32);
+                }
+                last_mesh = a.mesh_id;
+            }
+            let offset = (slot as u64) * 20;
+            if mesh.indices.is_some() {
+                pass.draw_indexed_indirect(indirect_buf, offset);
+            } else {
+                pass.draw_indirect(indirect_buf, offset);
+            }
+        }
+    }
 }
 
 pub(super) struct Studio {
@@ -495,6 +586,8 @@ pub(super) struct Studio {
     pcf: gpu::Sampler,
     scene_buffer: gpu::Buffer,
     draw_cap: usize,
+    gpu_draw_cap: usize,
+    draw_buf_gen: u64,
     draw_buffer: gpu::Buffer,
     palette_buffer: Option<gpu::Buffer>,
     lights_buffer: Option<gpu::Buffer>,
@@ -539,6 +632,12 @@ pub(super) struct Studio {
     cutout_list: Vec<Item>,
     spot_list: Vec<Item>,
     lamp_list: Vec<Item>,
+    indirect_active: Vec<ActiveIndirect>,
+    indirect_world: Vec<usize>,
+    indirect_alt_world: Vec<usize>,
+    indirect_cutout: Vec<usize>,
+    indirect_shadow: Vec<usize>,
+    indirect_shadow_cutout: Vec<usize>,
 }
 
 impl Studio {
@@ -849,6 +948,8 @@ impl Studio {
             pcf,
             scene_buffer,
             draw_cap,
+            gpu_draw_cap: draw_cap,
+            draw_buf_gen: NEXT_DRAW_BUF_GEN.fetch_add(1, Ordering::Relaxed),
             draw_buffer,
             palette_buffer,
             lights_buffer,
@@ -893,6 +994,12 @@ impl Studio {
             cutout_list: Vec::new(),
             spot_list: Vec::new(),
             lamp_list: Vec::new(),
+            indirect_active: Vec::new(),
+            indirect_world: Vec::new(),
+            indirect_alt_world: Vec::new(),
+            indirect_cutout: Vec::new(),
+            indirect_shadow: Vec::new(),
+            indirect_shadow_cutout: Vec::new(),
         })
     }
 
@@ -1029,23 +1136,32 @@ impl Studio {
         &mut self,
         device: &gpu::Device,
         white_view: &gpu::TextureView,
-        needed: usize,
+        cpu_needed: usize,
+        gpu_needed: usize,
     ) {
-        if needed <= self.draw_cap {
+        if cpu_needed > self.draw_cap {
+            let mut next = self.draw_cap;
+            while next < cpu_needed && next < MAX_DRAWS {
+                next = (next * 2).min(MAX_DRAWS);
+            }
+            self.draw_cap = next;
+            self.draws_raw.resize(next * 24, 0);
+        }
+        if gpu_needed <= self.gpu_draw_cap {
             return;
         }
-        let mut next = self.draw_cap;
-        while next < needed && next < MAX_DRAWS {
-            next = (next * 2).min(MAX_DRAWS);
+        let mut next_gpu = self.gpu_draw_cap;
+        while next_gpu < gpu_needed && next_gpu < MAX_GPU_DRAWS {
+            next_gpu = (next_gpu * 2).min(MAX_GPU_DRAWS);
         }
-        self.draw_cap = next;
+        self.gpu_draw_cap = next_gpu;
+        self.draw_buf_gen = NEXT_DRAW_BUF_GEN.fetch_add(1, Ordering::Relaxed);
         self.draw_buffer = device.create_buffer(&gpu::BufferDescriptor {
             label: None,
-            size: (next * 96) as u64,
+            size: (next_gpu * 96) as u64,
             usage: gpu::BufferUsages::STORAGE | gpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.draws_raw.resize(next * 24, 0);
         self.depth_group = Self::make_depth_group(
             device,
             &self.pipes.shadow_scene_layout,
@@ -1377,13 +1493,14 @@ impl Studio {
         frame: &Frame,
         meshes: &[Option<Geometry>],
         textures: &[Option<Image>; MAX_TEXTURES],
+        mut indirect: Option<&mut IndirectCuller>,
     ) -> Option<(&'a gpu::RenderPipeline, &'a gpu::BindGroup)> {
         if frame.scene[19] & 256 == 0 || frame.draws.is_empty() || frame.draws.len() > MAX_DRAWS {
             self.scale.pause();
             return None;
         }
         let white = textures[0].as_ref().unwrap();
-        self.ensure_draw_capacity(device, &white.view, frame.draws.len());
+        self.ensure_draw_capacity(device, &white.view, frame.draws.len(), frame.draws.len());
 
         self.world_list.clear();
         self.alt_world_list.clear();
@@ -1398,18 +1515,135 @@ impl Studio {
         self.cutout_list.clear();
         self.spot_list.clear();
         self.lamp_list.clear();
+        self.indirect_active.clear();
+        self.indirect_world.clear();
+        self.indirect_alt_world.clear();
+        self.indirect_cutout.clear();
+        self.indirect_shadow.clear();
+        self.indirect_shadow_cutout.clear();
 
         let mut elements = 0u64;
+        let mut indirect_draw_slots = 0usize;
         let mut world_unsorted = false;
         let mut alt_world_unsorted = false;
         let mut world_cutout_unsorted = false;
         let mut mirror_unsorted = false;
         for (src, d) in frame.draws.iter().enumerate() {
             let id = d[0];
+            let flags = d[1];
+            if flags & DRAW_INDIRECT_GROUP != 0 {
+                let Some(ind) = indirect.as_deref() else {
+                    continue;
+                };
+                if self.indirect_active.len() >= MAX_INDIRECT_GROUPS_PER_FRAME {
+                    continue;
+                }
+                let Some(group) = ind.groups.get(&id) else {
+                    continue;
+                };
+                if group.count == 0 {
+                    continue;
+                }
+                let Some(mesh) = meshes
+                    .get(group.target_mesh_id as usize)
+                    .and_then(Option::as_ref)
+                else {
+                    continue;
+                };
+                if mesh.flags & MESH_SKINNED != 0 {
+                    continue;
+                }
+                let g_flags = group.flags | (flags & !DRAW_INDIRECT_GROUP);
+                let raw_tex = d[3];
+                let material = if raw_tex & 0xffff != 0 {
+                    raw_tex & 0xffff
+                } else if group.tex_id != 0 {
+                    group.tex_id
+                } else {
+                    mesh.texture
+                };
+                let aux = if self.shaders.aux_texture {
+                    let ov = raw_tex >> 16;
+                    if ov != 0 { ov } else { group.aux_id }
+                } else {
+                    0
+                };
+                let mesh_cutout = mesh.flags & MESH_ALPHA_CUTOUT != 0;
+                let draw_cutout = g_flags & DRAW_ALPHA_CUTOUT != 0;
+                let shadow_kind = if g_flags & 4096 != 0 {
+                    if self.pipes.cutout.is_some() && (draw_cutout || mesh_cutout) {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                };
+                let need_slots = group.count as usize * if shadow_kind > 0 { 2 } else { 1 };
+                if frame.draws.len() + indirect_draw_slots + need_slots > MAX_GPU_DRAWS {
+                    continue;
+                }
+                let raw_mat_slot = ((mesh.flags >> MESH_MATERIAL_SHIFT) & 0xf)
+                    | if ((mesh.flags >> MESH_MATERIAL_SHIFT) & 0xf) == 0 {
+                        (g_flags >> DRAW_MATERIAL_SHIFT) & 0xf
+                    } else {
+                        0
+                    };
+                let mat_slot =
+                    if raw_mat_slot > 0 && (raw_mat_slot as usize) <= self.shaders.materials.len() {
+                        raw_mat_slot as u8
+                    } else {
+                        0
+                    };
+                let tint = d[2];
+                let idx = self.indirect_active.len();
+                self.indirect_active.push(ActiveIndirect {
+                    group_id: id,
+                    mesh_id: group.target_mesh_id,
+                    mesh_count: mesh.count,
+                    mesh_indexed: mesh.indices.is_some(),
+                    src_count: group.count,
+                    material,
+                    aux,
+                    shadow_kind,
+                    lean: g_flags & DRAW_LEAN != 0,
+                    mat_slot,
+                    mirrored: u32::from(g_flags & 512 != 0),
+                    pass: 0,
+                    offset: [
+                        f32::from_bits(d[16]),
+                        f32::from_bits(d[17]),
+                        f32::from_bits(d[18]),
+                    ],
+                    tint: [
+                        (tint & 255) as f32 * INV255,
+                        ((tint >> 8) & 255) as f32 * INV255,
+                        ((tint >> 16) & 255) as f32 * INV255,
+                        ((tint >> 24) & 255) as f32 * INV255,
+                    ],
+                    world_base: 0,
+                    shadow_base: 0,
+                    world_indirect_slot: -1,
+                    shadow_indirect_slot: -1,
+                });
+                indirect_draw_slots += need_slots;
+                if self.pipes.solid_cutout.is_some() && (draw_cutout || mesh_cutout) {
+                    self.indirect_cutout.push(idx);
+                } else if self.pipes.alt_solid.is_some() && g_flags & DRAW_ALT_SOLID != 0 {
+                    self.indirect_alt_world.push(idx);
+                } else {
+                    self.indirect_world.push(idx);
+                }
+                if shadow_kind == 1 {
+                    self.indirect_shadow.push(idx);
+                } else if shadow_kind == 2 {
+                    self.indirect_shadow_cutout.push(idx);
+                }
+                continue;
+            }
             let Some(mesh) = meshes.get(id as usize).and_then(Option::as_ref) else {
                 continue;
             };
-            let flags = d[1];
             if flags & 1024 != 0 {
                 continue;
             }
@@ -1610,6 +1844,21 @@ impl Studio {
                 }
             }
         }
+        for a in &self.indirect_active {
+            let pair = (a.material, a.aux);
+            if pair != prev_pair {
+                prev_pair = pair;
+                self.materials.ensure(
+                    device,
+                    &self.pipes.material_layout,
+                    &self.repeat,
+                    self.shaders.aux_texture,
+                    textures,
+                    a.material,
+                    a.aux,
+                );
+            }
+        }
         self.materials.ensure(
             device,
             &self.pipes.material_layout,
@@ -1619,6 +1868,15 @@ impl Studio {
             0,
             0,
         );
+
+        if indirect_draw_slots > 0 {
+            self.ensure_draw_capacity(
+                device,
+                &white.view,
+                frame.draws.len(),
+                frame.draws.len() + indirect_draw_slots,
+            );
+        }
 
         let mut slot = 0u32;
         let draws_raw = &mut self.draws_raw;
@@ -1664,6 +1922,15 @@ impl Studio {
         pack(&mut self.mirror_sky_list);
         pack(&mut self.mist_list);
         pack(&mut self.overlay_list);
+        let mut ind_slot = slot;
+        for a in &mut self.indirect_active {
+            a.world_base = ind_slot;
+            ind_slot += a.src_count;
+            if a.shadow_kind > 0 {
+                a.shadow_base = ind_slot;
+                ind_slot += a.src_count;
+            }
+        }
 
         let max_dim = device.limits().max_texture_dimension_2d.max(1);
         let cap_w = surface_w.clamp(1, max_dim);
@@ -1769,6 +2036,27 @@ impl Studio {
                 bytemuck::cast_slice(&self.draws_raw[..slot as usize * 24]),
             );
         }
+        if !self.indirect_active.is_empty()
+            && let Some(ind) = indirect.as_deref_mut()
+        {
+            let cam = [
+                f32::from_bits(frame.scene[16]),
+                f32::from_bits(frame.scene[17]),
+                f32::from_bits(frame.scene[18]),
+            ];
+            ind.dispatch(
+                device,
+                queue,
+                encoder,
+                &vp,
+                cam,
+                180.0,
+                &self.draw_buffer,
+                self.draw_buf_gen,
+                &mut self.indirect_active,
+            );
+        }
+        let indirect_buf = indirect.as_deref().and_then(IndirectCuller::indirect_buffer);
 
         let targets = self.targets.as_ref().unwrap();
         let ctx = PassContext {
@@ -1793,7 +2081,12 @@ impl Studio {
             pass.draw(0..3, 0..1);
         };
 
-        if !self.shadow_list.is_empty() || !self.cutout_list.is_empty() || !self.shadow_clear {
+        if !self.shadow_list.is_empty()
+            || !self.cutout_list.is_empty()
+            || !self.indirect_shadow.is_empty()
+            || !self.indirect_shadow_cutout.is_empty()
+            || !self.shadow_clear
+        {
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio shadow"),
                 color_attachments: &[],
@@ -1810,8 +2103,25 @@ impl Studio {
                 false,
                 false,
             );
+            if let Some(ibuf) = indirect_buf
+                && !self.indirect_shadow.is_empty()
+            {
+                ctx.draw_indirect_list(
+                    &mut pass,
+                    &self.pipes.depth,
+                    None,
+                    &self.depth_group,
+                    ibuf,
+                    &self.indirect_active,
+                    &self.indirect_shadow,
+                    false,
+                    &[],
+                    None,
+                    true,
+                );
+            }
             if let Some(cutout) = &self.pipes.cutout
-                && !self.cutout_list.is_empty()
+                && (!self.cutout_list.is_empty() || !self.indirect_shadow_cutout.is_empty())
             {
                 ctx.batch(
                     &mut pass,
@@ -1823,8 +2133,28 @@ impl Studio {
                     true,
                     false,
                 );
+                if let Some(ibuf) = indirect_buf
+                    && !self.indirect_shadow_cutout.is_empty()
+                {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        cutout,
+                        None,
+                        &self.depth_group,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_shadow_cutout,
+                        true,
+                        &[],
+                        None,
+                        true,
+                    );
+                }
             }
-            self.shadow_clear = self.shadow_list.is_empty() && self.cutout_list.is_empty();
+            self.shadow_clear = self.shadow_list.is_empty()
+                && self.cutout_list.is_empty()
+                && self.indirect_shadow.is_empty()
+                && self.indirect_shadow_cutout.is_empty();
         }
         if let Some(spot) = &self.pipes.spot
             && (!self.spot_list.is_empty() || !self.spot_clear)
@@ -1980,7 +2310,7 @@ impl Studio {
                 );
             }
             if let Some(cutout_prepass) = &self.pipes.cutout_prepass
-                && !self.world_cutout_list.is_empty()
+                && (!self.world_cutout_list.is_empty() || !self.indirect_cutout.is_empty())
             {
                 ctx.batch(
                     &mut pass,
@@ -1992,6 +2322,55 @@ impl Studio {
                     true,
                     false,
                 );
+                if let Some(ibuf) = indirect_buf
+                    && !self.indirect_cutout.is_empty()
+                {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        cutout_prepass,
+                        None,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_cutout,
+                        true,
+                        &[],
+                        None,
+                        false,
+                    );
+                }
+            }
+            if let Some(ibuf) = indirect_buf {
+                if !self.indirect_world.is_empty() {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        prepass,
+                        None,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_world,
+                        false,
+                        &[],
+                        None,
+                        false,
+                    );
+                }
+                if !self.indirect_alt_world.is_empty() {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        prepass,
+                        None,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_alt_world,
+                        false,
+                        &[],
+                        None,
+                        false,
+                    );
+                }
             }
             if !self.overlay_list.is_empty() {
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 0.02);
@@ -2071,7 +2450,7 @@ impl Studio {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
             if has_prepass
-                && !self.world_cutout_list.is_empty()
+                && (!self.world_cutout_list.is_empty() || !self.indirect_cutout.is_empty())
                 && (solid_cutout_pipe.is_some() || !self.pipes.materials.is_empty())
             {
                 ctx.batch_materials(
@@ -2087,6 +2466,23 @@ impl Studio {
                     &self.pipes.materials,
                     tier_mats,
                 );
+                if let Some(ibuf) = indirect_buf
+                    && !self.indirect_cutout.is_empty()
+                {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        solid_cutout_pipe.unwrap_or(solid_pipe),
+                        solid_cutout_lean_pipe,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_cutout,
+                        true,
+                        &self.pipes.materials,
+                        tier_mats,
+                        false,
+                    );
+                }
             }
             ctx.batch_materials(
                 &mut pass,
@@ -2101,8 +2497,25 @@ impl Studio {
                 &self.pipes.materials,
                 tier_mats,
             );
+            if let Some(ibuf) = indirect_buf
+                && !self.indirect_world.is_empty()
+            {
+                ctx.draw_indirect_list(
+                    &mut pass,
+                    solid_pipe,
+                    solid_lean_pipe,
+                    &targets.world,
+                    ibuf,
+                    &self.indirect_active,
+                    &self.indirect_world,
+                    true,
+                    &self.pipes.materials,
+                    tier_mats,
+                    false,
+                );
+            }
             if let Some(alt_solid) = alt_solid_pipe
-                && !self.alt_world_list.is_empty()
+                && (!self.alt_world_list.is_empty() || !self.indirect_alt_world.is_empty())
             {
                 ctx.batch_lean(
                     &mut pass,
@@ -2115,9 +2528,26 @@ impl Studio {
                     true,
                     false,
                 );
+                if let Some(ibuf) = indirect_buf
+                    && !self.indirect_alt_world.is_empty()
+                {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        alt_solid,
+                        alt_solid_lean_pipe,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_alt_world,
+                        true,
+                        &[],
+                        None,
+                        false,
+                    );
+                }
             }
             if !has_prepass
-                && !self.world_cutout_list.is_empty()
+                && (!self.world_cutout_list.is_empty() || !self.indirect_cutout.is_empty())
                 && (solid_cutout_pipe.is_some() || !self.pipes.materials.is_empty())
             {
                 ctx.batch_materials(
@@ -2133,6 +2563,23 @@ impl Studio {
                     &self.pipes.materials,
                     tier_mats,
                 );
+                if let Some(ibuf) = indirect_buf
+                    && !self.indirect_cutout.is_empty()
+                {
+                    ctx.draw_indirect_list(
+                        &mut pass,
+                        solid_cutout_pipe.unwrap_or(solid_pipe),
+                        solid_cutout_lean_pipe,
+                        &targets.world,
+                        ibuf,
+                        &self.indirect_active,
+                        &self.indirect_cutout,
+                        true,
+                        &self.pipes.materials,
+                        tier_mats,
+                        false,
+                    );
+                }
             }
             if let Some(field) = &self.pipes.field {
                 ctx.batch(

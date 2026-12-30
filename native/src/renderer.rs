@@ -1,15 +1,17 @@
 //! Native wasm-v1 renderer. The host owns the GPU, shader source and upload limits.
 //! Game packages provide only the same data commands as the browser sandbox.
+mod bc7;
 mod hud;
 pub(crate) mod image;
 mod pipelines;
 mod studio;
 
 use self::{
+    bc7::Bc7Compressor,
     hud::Atlas,
     image::{Image, MipScratch, Samplers},
     pipelines::Pipelines,
-    studio::Studio,
+    studio::{Studio, indirect::IndirectCuller},
 };
 use crate::frame::{Frame, Hud, Mesh};
 use crate::net::roster::{Avatar, PlayerRow, SIDE};
@@ -166,6 +168,9 @@ impl Renderer {
         for slot in &mut self.gpu.textures[1..] {
             *slot = None;
         }
+        if let Some(ind) = &mut self.gpu.indirect {
+            ind.clear();
+        }
         self.gpu.portraits.clear();
         self.gpu.mip_scratch.release();
         self.gpu.resident = 0;
@@ -244,12 +249,16 @@ impl Renderer {
         const INPUT_TEX_BC: u32 = 1 << 19;
         const INPUT_TEX_ASTC: u32 = 1 << 20;
         const INPUT_MESH_TANGENT: u32 = 1 << 21;
+        const INPUT_GPU_INDIRECT: u32 = 1 << 23;
         let mut flags = INPUT_MESH_TANGENT;
         if f.contains(gpu::Features::TEXTURE_COMPRESSION_BC) {
             flags |= INPUT_TEX_BC;
         }
         if f.contains(gpu::Features::TEXTURE_COMPRESSION_ASTC) {
             flags |= INPUT_TEX_ASTC;
+        }
+        if f.contains(gpu::Features::INDIRECT_FIRST_INSTANCE) {
+            flags |= INPUT_GPU_INDIRECT;
         }
         flags
     }
@@ -551,6 +560,8 @@ struct Graphics {
     image_layout: gpu::BindGroupLayout,
     samplers: Samplers,
     mip_scratch: MipScratch,
+    bc7: Option<Bc7Compressor>,
+    indirect: Option<IndirectCuller>,
     instances: gpu::Buffer,
     quads: gpu::Buffer,
     meshes: Vec<Option<Geometry>>,
@@ -591,6 +602,7 @@ impl Graphics {
                 | Features::PIPELINE_CACHE
                 | Features::TEXTURE_COMPRESSION_BC
                 | Features::TEXTURE_COMPRESSION_ASTC
+                | Features::INDIRECT_FIRST_INSTANCE
                 | Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,
@@ -684,6 +696,14 @@ impl Graphics {
         let mut textures: Box<[Option<Image>; MAX_TEXTURES]> =
             Box::new(std::array::from_fn(|_| None));
         textures[0] = Some(white);
+        let bc7 = device
+            .features()
+            .contains(Features::TEXTURE_COMPRESSION_BC)
+            .then(Bc7Compressor::new);
+        let indirect = device
+            .features()
+            .contains(Features::INDIRECT_FIRST_INSTANCE)
+            .then(IndirectCuller::new);
         Ok(Self {
             device,
             queue,
@@ -706,6 +726,8 @@ impl Graphics {
             image_layout,
             samplers,
             mip_scratch: MipScratch::default(),
+            bc7,
+            indirect,
             instances,
             quads,
             meshes: Vec::new(),
@@ -785,13 +807,54 @@ impl Graphics {
             {
                 continue;
             }
+            let auto_bc7 = self.bc7.is_some()
+                && !t.mips.is_empty()
+                && !indexed
+                && !compressed
+                && t.width >= 64
+                && t.height >= 64
+                && t.width.is_multiple_of(4)
+                && t.height.is_multiple_of(4);
+            let eff_flags = if auto_bc7 {
+                t.flags | image::TEX_BC7
+            } else {
+                t.flags
+            };
             let slot = t.id as usize;
             if let Some(old) = &mut self.textures[slot] {
-                if old.flags == t.flags
+                if old.flags == eff_flags
                     && old.texture.width() == t.width
                     && old.texture.height() == t.height
                 {
-                    old.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
+                    if auto_bc7 {
+                        let levels = old.texture.mip_level_count();
+                        let staging = self.device.create_texture(&gpu::TextureDescriptor {
+                            label: Some("bc7-staging-src"),
+                            size: old.texture.size(),
+                            mip_level_count: levels,
+                            sample_count: 1,
+                            dimension: gpu::TextureDimension::D2,
+                            format: gpu::TextureFormat::Rgba8Unorm,
+                            usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        image::write_rgba_mips(
+                            &self.queue,
+                            &staging,
+                            &t.rgba,
+                            &t.mips,
+                            &mut self.mip_scratch,
+                        );
+                        self.bc7.as_mut().unwrap().encode_mip_chain(
+                            &self.device,
+                            &self.queue,
+                            &staging,
+                            &old.texture,
+                            levels,
+                        );
+                    } else {
+                        old.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
+                    }
                     continue;
                 }
                 self.resident -= old.bytes();
@@ -800,6 +863,8 @@ impl Graphics {
                 (t.width as u64) * (t.height as u64) + 1024
             } else if compressed {
                 t.rgba.len() as u64
+            } else if auto_bc7 {
+                image::compressed_bytes(t.width, t.height, t.flags & 4 != 0) as u64
             } else {
                 (t.rgba.len() * 2) as u64
             };
@@ -815,9 +880,37 @@ impl Graphics {
                 white_view,
                 t.width,
                 t.height,
-                t.flags,
+                eff_flags,
             );
-            image.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
+            if auto_bc7 {
+                let levels = image.texture.mip_level_count();
+                let staging = self.device.create_texture(&gpu::TextureDescriptor {
+                    label: Some("bc7-staging-src"),
+                    size: image.texture.size(),
+                    mip_level_count: levels,
+                    sample_count: 1,
+                    dimension: gpu::TextureDimension::D2,
+                    format: gpu::TextureFormat::Rgba8Unorm,
+                    usage: gpu::TextureUsages::TEXTURE_BINDING | gpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                image::write_rgba_mips(
+                    &self.queue,
+                    &staging,
+                    &t.rgba,
+                    &t.mips,
+                    &mut self.mip_scratch,
+                );
+                self.bc7.as_mut().unwrap().encode_mip_chain(
+                    &self.device,
+                    &self.queue,
+                    &staging,
+                    &image.texture,
+                    levels,
+                );
+            } else {
+                image.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
+            }
             self.resident += image.bytes();
             self.textures[slot] = Some(image);
             if let Some(studio) = &mut self.studio {
@@ -825,8 +918,35 @@ impl Graphics {
             }
         }
         for op in &frame.meshes {
+            if let Mesh::Instances {
+                group_id,
+                tex_id,
+                aux_id,
+                target_mesh_id,
+                flags,
+                instances,
+            } = op
+            {
+                ensure!((1..=MAX_MESHES as u32).contains(group_id), "Invalid group ID");
+                if let Some(ind) = &mut self.indirect {
+                    ind.upload(
+                        &self.device,
+                        &self.queue,
+                        *group_id,
+                        *tex_id,
+                        *aux_id,
+                        *target_mesh_id,
+                        *flags,
+                        instances,
+                        &mut self.resident,
+                        MAX_RESIDENT,
+                    )?;
+                }
+                continue;
+            }
             let id = match op {
                 Mesh::Delete(id) | Mesh::Upload { id, .. } => *id,
+                Mesh::Instances { .. } => unreachable!(),
             };
             ensure!((1..=MAX_MESHES as u32).contains(&id), "Invalid mesh ID");
             let slot = id as usize;
@@ -965,6 +1085,9 @@ impl Graphics {
         let mut needs_sort = false;
         let mut last_bucket = 0u32;
         for mut draw in frame.draws.iter().copied() {
+            if draw[1] & (1 << 20) != 0 {
+                continue;
+            }
             let Some(mesh) = self.meshes.get(draw[0] as usize).and_then(Option::as_ref) else {
                 continue;
             };
@@ -1165,6 +1288,7 @@ impl Graphics {
                 frame,
                 &self.meshes,
                 &self.textures,
+                self.indirect.as_mut(),
             )
         {
             // Composite lens + crisp native HUD in ONE swapchain render pass

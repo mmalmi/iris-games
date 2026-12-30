@@ -1729,3 +1729,242 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     graphics.draw(&frame, &view, None, [32, 32], [32.0, 32.0], 1.0)?;
     Ok(())
 }
+
+#[test]
+fn studio_gpu_indirect_culls_and_renders_visible_instances() -> Result<()> {
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&gpu::RequestAdapterOptions {
+        power_preference: gpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .expect("Metal adapter");
+    if !adapter
+        .features()
+        .contains(gpu::Features::INDIRECT_FIRST_INSTANCE)
+    {
+        return Ok(());
+    }
+    let font = test_font()?;
+    let mut graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    assert!(
+        graphics.indirect.is_some(),
+        "IndirectCuller should initialize when INDIRECT_FIRST_INSTANCE is supported"
+    );
+    let world_wgsl = r#"
+struct Scene { vp: mat4x4f, eye: vec4f, pad: vec4f }
+struct Draw { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<storage, read> draws: array<Draw>;
+@group(0) @binding(2) var shadowTex: texture_depth_2d;
+@group(0) @binding(3) var shadowSamp: sampler_comparison;
+@group(0) @binding(4) var mirrorTex: texture_2d<f32>;
+@group(0) @binding(5) var localShadowTex: texture_depth_2d;
+@group(0) @binding(6) var repSamp: sampler;
+@group(1) @binding(0) var albedoTex: texture_2d<f32>;
+@group(1) @binding(1) var albedoSamp: sampler;
+
+struct Vin {
+  @location(0) pos: vec3f,
+  @location(1) nrm: vec3f,
+  @location(2) uv: vec2f,
+  @location(3) col: vec4f,
+}
+struct Vout {
+  @builtin(position) pos: vec4f,
+  @location(0) tint: vec4f,
+}
+
+@vertex fn shadow(v: Vin, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f {
+  let d = draws[ii];
+  return scene.vp * (d.model * vec4f(v.pos, 1.0));
+}
+@vertex fn vertex(v: Vin, @builtin(instance_index) ii: u32) -> Vout {
+  let d = draws[ii];
+  var o: Vout;
+  o.pos = scene.vp * (d.model * vec4f(v.pos, 1.0));
+  o.tint = d.tint * v.col;
+  return o;
+}
+@fragment fn fragment(v: Vout) -> @location(0) vec4f {
+  let a = textureSample(albedoTex, albedoSamp, vec2f(0.5, 0.5));
+  return vec4f(v.tint.rgb * a.rgb, 1.0);
+}
+@fragment fn skyFragment(v: Vout) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+@fragment fn mistFragment(v: Vout) -> @location(0) vec4f { return vec4f(v.tint.rgb, 0.5); }
+"#;
+    let lens_wgsl = r#"
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var bloomTex: texture_2d<f32>;
+struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Vout {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o: Vout;
+  o.pos = vec4f(p[i], 0.0, 1.0);
+  o.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+  return o;
+}
+@fragment fn copy(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv); }
+@fragment fn tent(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv); }
+@fragment fn bright(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv) * 0.0; }
+@fragment fn lens(v: Vout) -> @location(0) vec4f {
+  let b = textureSample(bloomTex, samp, v.uv);
+  return textureSample(srcTex, samp, v.uv) + b * 0.0;
+}
+"#;
+    graphics.set_shaders(Some(&crate::runtime::lighting::GameShaders {
+        world: world_wgsl.into(),
+        lens: lens_wgsl.into(),
+        field: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: 64,
+        lights_bytes: 1024,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: Vec::new(),
+    }));
+    assert!(graphics.studio.is_some());
+
+    // Build a full-screen quad mesh at z=0.5 (indexed)
+    let mut verts = Vec::with_capacity(4 * 36);
+    for (x, y) in [(-0.8f32, -0.8f32), (0.8, -0.8), (0.8, 0.8), (-0.8, 0.8)] {
+        verts.extend_from_slice(&x.to_le_bytes());
+        verts.extend_from_slice(&y.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&1.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    }
+    let mut indices = Vec::with_capacity(6 * 4);
+    for ix in [0u32, 1, 2, 0, 2, 3] {
+        indices.extend_from_slice(&ix.to_le_bytes());
+    }
+
+    // Two instances in group 10:
+    //  - inst 0: offset (0, 0, 0), bright green tint -> INSIDE frustum
+    //  - inst 1: offset (50, 0, 0), bright red tint -> OUTSIDE frustum (culled)
+    let push_inst = |buf: &mut Vec<u8>, tx: f32, tint: u32| {
+        buf.extend_from_slice(&1.0f32.to_le_bytes()); // cullRadius
+        buf.extend_from_slice(&100.0f32.to_le_bytes()); // maxDist
+        buf.extend_from_slice(&tint.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let mut mat = [0.0f32; 16];
+        mat[0] = 1.0;
+        mat[5] = 1.0;
+        mat[10] = 1.0;
+        mat[15] = 1.0;
+        mat[12] = tx;
+        for v in mat {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let mut inst_bytes = Vec::with_capacity(160);
+    push_inst(&mut inst_bytes, 0.0, 0xff00_ff00); // green (ABGR)
+    push_inst(&mut inst_bytes, 50.0, 0xff00_00ff); // red (culled)
+
+    let mut frame = Frame::default();
+    frame.flags = 1;
+    frame.scene[0] = 1.0f32.to_bits();
+    frame.scene[5] = 1.0f32.to_bits();
+    frame.scene[10] = 1.0f32.to_bits();
+    frame.scene[15] = 1.0f32.to_bits();
+    frame.scene[19] = 256 | (1 << 10); // custom uniforms + Native res
+    frame.uniforms = vec![0u8; 64];
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0,
+        vertices: verts,
+        indices,
+    });
+    frame.meshes.push(Mesh::Instances {
+        group_id: 10,
+        tex_id: 0,
+        aux_id: 0,
+        target_mesh_id: 1,
+        flags: 0,
+        instances: inst_bytes,
+    });
+    let mut draw = [0u32; 20];
+    draw[0] = 10; // group_id
+    draw[1] = 1 << 20; // DRAW_INDIRECT_GROUP
+    draw[2] = 0xffff_ffff;
+    draw[4] = 1.0f32.to_bits();
+    draw[9] = 1.0f32.to_bits();
+    draw[14] = 1.0f32.to_bits();
+    draw[19] = 1.0f32.to_bits();
+    frame.draws.push(draw);
+
+    graphics.upload(&frame)?;
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: Some("indirect test target"),
+        size: gpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::Bgra8Unorm,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    graphics.draw(&frame, &view, None, [32, 32], [32.0, 32.0], 1.0)?;
+
+    let readback = graphics.device.create_buffer(&gpu::BufferDescriptor {
+        label: Some("indirect readback"),
+        size: 256 * 32,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = graphics.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        gpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: gpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(32),
+            },
+        },
+        target.size(),
+    );
+    graphics.queue.submit([enc.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(gpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = graphics.device.poll(gpu::PollType::Wait);
+    rx.recv().unwrap().unwrap();
+    let pixels = slice.get_mapped_range();
+    // Center pixel (16, 16) in BGRA8Unorm should be green (B<20, G>200, R<20)
+    let off = 16 * 256 + 16 * 4;
+    let (b, g, r) = (pixels[off], pixels[off + 1], pixels[off + 2]);
+    assert!(
+        g > 200 && r < 20 && b < 20,
+        "Expected green indirect instance at center, got BGRA=({b},{g},{r})"
+    );
+    Ok(())
+}

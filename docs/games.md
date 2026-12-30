@@ -19,7 +19,7 @@ For Cargo projects, pass `-C link-arg=--max-memory=<bytes>` matching `memoryMiB`
 
 ## 2. Play locally
 
-Validate with `pnpm games check /path/to/stage`, run a hot-reloading preview with `pnpm games dev /path/to/stage`, or open `stage` via **Open game folder** on [Add game](https://games.iris.to/create) (runs locally without an account). After edits, rebuild and `chmod 644` to reload. Create a ZIP only on request.
+Validate with `pnpm games check /path/to/stage`, inspect headless timings/VRAM/screenshots with `pnpm games inspect /path/to/stage` (or `--wasm` for fast CPU/audio checks), run a hot-reloading preview with `pnpm games dev /path/to/stage`, or open `stage` via **Open game folder** on [Add game](https://games.iris.to/create) (runs locally without an account). After edits, rebuild and `chmod 644` to reload. Create a ZIP only on request.
 
 ### Quality and performance checklist
 

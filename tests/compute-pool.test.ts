@@ -204,48 +204,60 @@ test('worker.ts dispatches IO_OP_COMPUTE across attached MessagePorts and delive
     const ch0 = new MessageChannel()
     const ch1 = new MessageChannel()
     const portHits = [0, 0]
-    for (const [idx, p] of [ch0.port1, ch1.port1].entries()) {
-      p.onmessage = ({ data }: MessageEvent<{ reqId: number; kind: number; payload: ArrayBuffer }>) => {
-        portHits[idx]++
-        const x = new DataView(data.payload).getUint32(0, true)
-        const out = new ArrayBuffer(4)
-        new DataView(out).setUint32(0, x * 2, true)
-        // Deliberately finish port 0 after port 1 to verify deterministic reqId sorting.
-        setTimeout(() => p.postMessage({ reqId: data.reqId, status: IO_STATUS_OK, payload: out }, [out]), idx === 0 ? 15 : 2)
+    let doneCount = 0
+    let resolveBoth!: () => void
+    const bothDone = new Promise<void>((r) => {
+      resolveBoth = r
+    })
+    try {
+      for (const [idx, p] of [ch0.port1, ch1.port1].entries()) {
+        p.onmessage = ({ data }: MessageEvent<{ reqId: number; kind: number; payload: ArrayBuffer }>) => {
+          portHits[idx]++
+          const x = new DataView(data.payload).getUint32(0, true)
+          const out = new ArrayBuffer(4)
+          new DataView(out).setUint32(0, x * 2, true)
+          // Deliberately finish port 0 after port 1 to verify deterministic reqId sorting.
+          setTimeout(() => {
+            p.postMessage({ reqId: data.reqId, status: IO_STATUS_OK, payload: out }, [out])
+            if (++doneCount === 2) resolveBoth()
+          }, idx === 0 ? 15 : 2)
+        }
       }
-    }
-    await scope.onmessage({ data: { type: 'attachCompute', ports: [ch0.port2, ch1.port2] } })
+      await scope.onmessage({ data: { type: 'attachCompute', ports: [ch0.port2, ch1.port2] } })
 
-    const input = {
-      width: 640, height: 360, dpr: 1, flags: 0,
-      keysLo: 0, keysHi: 0, keysPressedLo: 0, keysPressedHi: 0,
-      mouseDx: 0, mouseDy: 0, mouseX: 0, mouseY: 0, wheelY: 0, mouseButtons: 0,
-      touchMoveX: 0, touchMoveY: 0, netRole: 0, netPeerId: 0, netPeerCount: 0, netConnected: 0, timeMs: 16,
-    }
-    await scope.onmessage({ data: { type: 'step', dtMs: 16, input } })
-    assert.notEqual(sawFlags & INPUT_COMPUTE, 0)
-    assert.equal(sawWorkers, 2)
-    // Only the non-compute op=5 frame should remain in frame.ioOut.
-    const f1 = posts.at(-1)?.frame
-    assert.ok(f1?.ioOut)
-    const remaining = parseIoOut(f1!.ioOut!)
-    assert.equal(remaining.length, 1)
-    assert.equal(remaining[0].reqId, 99)
-    assert.equal(remaining[0].op, IO_OP_STATUS)
+      const input = {
+        width: 640, height: 360, dpr: 1, flags: 0,
+        keysLo: 0, keysHi: 0, keysPressedLo: 0, keysPressedHi: 0,
+        mouseDx: 0, mouseDy: 0, mouseX: 0, mouseY: 0, wheelY: 0, mouseButtons: 0,
+        touchMoveX: 0, touchMoveY: 0, netRole: 0, netPeerId: 0, netPeerCount: 0, netConnected: 0, timeMs: 16,
+      }
+      await scope.onmessage({ data: { type: 'step', dtMs: 16, input } })
+      assert.notEqual(sawFlags & INPUT_COMPUTE, 0)
+      assert.equal(sawWorkers, 2)
+      // Only the non-compute op=5 frame should remain in frame.ioOut.
+      const f1 = posts.at(-1)?.frame
+      assert.ok(f1?.ioOut)
+      const remaining = parseIoOut(f1!.ioOut!)
+      assert.equal(remaining.length, 1)
+      assert.equal(remaining[0].reqId, 99)
+      assert.equal(remaining[0].op, IO_OP_STATUS)
 
-    // Wait for both ports to reply, then step again so both arrive sorted by reqId in one batch.
-    await new Promise((r) => setTimeout(r, 40))
-    await scope.onmessage({ data: { type: 'step', dtMs: 16, input } })
-    assert.deepEqual(portHits, [1, 1], 'burst jobs must spread evenly across both compute workers')
-    assert.deepEqual(receivedIoIn, [
-      { reqId: 10, status: IO_STATUS_OK, op: IO_OP_COMPUTE, val: 42 },
-      { reqId: 20, status: IO_STATUS_OK, op: IO_OP_COMPUTE, val: 14 },
-    ])
-    await scope.onmessage({ data: { type: 'attachCompute', ports: [] } })
-    ch0.port1.close()
-    ch1.port1.close()
-    ch0.port2.close()
-    ch1.port2.close()
+      // Wait for both ports to reply (plus a microtask tick for worker port delivery), then step again.
+      await bothDone
+      await new Promise((r) => setTimeout(r, 15))
+      await scope.onmessage({ data: { type: 'step', dtMs: 16, input } })
+      assert.deepEqual(portHits, [1, 1], 'burst jobs must spread evenly across both compute workers')
+      assert.deepEqual(receivedIoIn, [
+        { reqId: 10, status: IO_STATUS_OK, op: IO_OP_COMPUTE, val: 42 },
+        { reqId: 20, status: IO_STATUS_OK, op: IO_OP_COMPUTE, val: 14 },
+      ])
+    } finally {
+      await scope.onmessage({ data: { type: 'attachCompute', ports: [] } })
+      ch0.port1.close()
+      ch1.port1.close()
+      ch0.port2.close()
+      ch1.port2.close()
+    }
   } finally {
     Object.assign(WebAssembly, { instantiate: realInst })
     Object.assign(globalThis, { self: prevSelf })

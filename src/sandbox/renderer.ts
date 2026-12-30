@@ -12,6 +12,7 @@ import {
   MESH_DOUBLE_SIDED,
   MESH_LINES,
   MESH_OP_DELETE,
+  MESH_OP_INSTANCES,
   MESH_OP_UPLOAD,
   MESH_SKINNED,
   MESH_TRANSLUCENT,
@@ -628,6 +629,10 @@ export class SandboxRenderer {
     const gl = this.gl!
     this.glStateMode = 'none'
     for (const op of ops) {
+      if (op.op === MESH_OP_INSTANCES) {
+        if (op.instances.byteLength > 0) recyclable.push(op.instances)
+        continue
+      }
       if (op.op === MESH_OP_DELETE) {
         const m = this.meshes.get(op.meshId)
         if (m) {

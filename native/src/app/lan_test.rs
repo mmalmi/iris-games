@@ -169,7 +169,9 @@ fn offline_lan() -> Result<()> {
             ..Default::default()
         })?;
         wait_for("host", || host.status().unwrap().connected);
-        assert_eq!(host.step(&[0; 128], 16.)?.scene[0], 1);
+        wait_for("host engine ready", || {
+            host.step(&[0; 128], 16.).unwrap().scene[0] == 1
+        });
         // A late subscription must replay the update, not the initial limit.
         std::thread::sleep(Duration::from_secs(1));
         host.set_max_players(3)?;
@@ -222,6 +224,9 @@ fn offline_lan() -> Result<()> {
             let status = player.status().unwrap();
             assert_eq!(status.error, None);
             status.connected && status.direct == Some(true) && status.peer_count == 1
+        });
+        wait_for("guest engine ready", || {
+            player.step(&[0; 128], 16.).unwrap().scene[0] == 2
         });
         let mut input = [0; 128];
         input[0] = 1;

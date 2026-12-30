@@ -403,46 +403,7 @@ impl Image {
             }
             return;
         }
-        let rgba = data;
-        let mut size = self.texture.size();
-        let levels = self.texture.mip_level_count();
-        let upload = |level, data: &[u8], size: Extent3d| {
-            queue.write_texture(
-                TexelCopyTextureInfo {
-                    mip_level: level,
-                    ..self.texture.as_image_copy()
-                },
-                data,
-                TexelCopyBufferLayout {
-                    bytes_per_row: Some(size.width * 4),
-                    ..Default::default()
-                },
-                size,
-            );
-        };
-        upload(0, rgba, size);
-        if levels <= 1 {
-            return;
-        }
-        if mips.len() + 1 == levels as usize {
-            for (idx, mip) in mips.iter().enumerate() {
-                let (dw, dh) = ((size.width / 2).max(1), (size.height / 2).max(1));
-                size.width = dw;
-                size.height = dh;
-                upload((idx + 1) as u32, mip, size);
-            }
-            return;
-        }
-        for level in 1..levels {
-            let (sw, sh) = (size.width as usize, size.height as usize);
-            let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
-            let src = if level == 1 { rgba } else { &scratch.src };
-            downsample_rgba(src, sw, sh, &mut scratch.dst, dw, dh);
-            size.width = dw as u32;
-            size.height = dh as u32;
-            upload(level, &scratch.dst, size);
-            std::mem::swap(&mut scratch.src, &mut scratch.dst);
-        }
+        write_rgba_mips(queue, &self.texture, data, mips, scratch);
     }
 
     pub fn bytes(&self) -> u64 {
@@ -460,6 +421,54 @@ impl Image {
         self.texture.width() as u64
             * self.texture.height() as u64
             * if self.flags & 4 != 0 { 8 } else { 4 }
+    }
+}
+
+pub(super) fn write_rgba_mips(
+    queue: &Queue,
+    texture: &Texture,
+    rgba: &[u8],
+    mips: &[Vec<u8>],
+    scratch: &mut MipScratch,
+) {
+    let mut size = texture.size();
+    let levels = texture.mip_level_count();
+    let upload = |level, data: &[u8], size: Extent3d| {
+        queue.write_texture(
+            TexelCopyTextureInfo {
+                mip_level: level,
+                ..texture.as_image_copy()
+            },
+            data,
+            TexelCopyBufferLayout {
+                bytes_per_row: Some(size.width * 4),
+                ..Default::default()
+            },
+            size,
+        );
+    };
+    upload(0, rgba, size);
+    if levels <= 1 {
+        return;
+    }
+    if mips.len() + 1 == levels as usize {
+        for (idx, mip) in mips.iter().enumerate() {
+            let (dw, dh) = ((size.width / 2).max(1), (size.height / 2).max(1));
+            size.width = dw;
+            size.height = dh;
+            upload((idx + 1) as u32, mip, size);
+        }
+        return;
+    }
+    for level in 1..levels {
+        let (sw, sh) = (size.width as usize, size.height as usize);
+        let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
+        let src = if level == 1 { rgba } else { &scratch.src };
+        downsample_rgba(src, sw, sh, &mut scratch.dst, dw, dh);
+        size.width = dw as u32;
+        size.height = dh as u32;
+        upload(level, &scratch.dst, size);
+        std::mem::swap(&mut scratch.src, &mut scratch.dst);
     }
 }
 
