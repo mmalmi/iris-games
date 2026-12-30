@@ -1140,7 +1140,7 @@ pub struct Runtime {
     cancel: CancelToken,
     channel: Arc<WorkerChannel>,
     worker: Option<JoinHandle<()>>,
-    pending_io_in: Vec<u8>,
+    pending_io_in: VecDeque<Vec<u8>>,
     pointer_lock: u32,
     pending_dt: f32,
     busy: Option<BusyOp>,
@@ -1256,7 +1256,7 @@ impl Runtime {
             cancel,
             channel,
             worker: Some(worker),
-            pending_io_in: Vec::new(),
+            pending_io_in: VecDeque::new(),
             pointer_lock: 0,
             pending_dt: 0.0,
             busy: None,
@@ -1293,8 +1293,50 @@ impl Runtime {
         self.io_in_cap
     }
 
-    pub fn set_io_in(&mut self, slab: Vec<u8>) {
-        self.pending_io_in = slab;
+    /// Queue one or more framed `io_in` responses without overwriting unread replies
+    /// (for example when `begin_save` delays the next simulation step while async I/O completes).
+    pub fn queue_io_in(&mut self, slab: Vec<u8>) {
+        if slab.is_empty() || self.io_in_cap == 0 {
+            return;
+        }
+        let mut off = 0;
+        let mut frames = 0usize;
+        while off + 12 <= slab.len() {
+            let len = u32::from_le_bytes(slab[off + 8..off + 12].try_into().unwrap()) as usize;
+            let total = (12usize).saturating_add(len).next_multiple_of(4);
+            if off.saturating_add(total) > slab.len() {
+                break;
+            }
+            if frames == 0 && total == slab.len() {
+                self.pending_io_in.push_back(slab);
+                return;
+            }
+            self.pending_io_in
+                .push_back(slab[off..off + total].to_vec());
+            off += total;
+            frames += 1;
+        }
+    }
+
+    fn take_io_in(&mut self) -> Vec<u8> {
+        let cap = self.io_in_cap;
+        if cap == 0 {
+            self.pending_io_in.clear();
+            return Vec::new();
+        }
+        while self.pending_io_in.front().is_some_and(|f| f.len() > cap) {
+            self.pending_io_in.pop_front();
+        }
+        let Some(mut out) = self.pending_io_in.pop_front() else {
+            return Vec::new();
+        };
+        while let Some(next) = self.pending_io_in.front() {
+            if out.len() + next.len() > cap {
+                break;
+            }
+            out.extend_from_slice(&self.pending_io_in.pop_front().unwrap());
+        }
+        out
     }
 
     pub fn begin_save(&mut self) -> bool {
@@ -1396,7 +1438,7 @@ impl Runtime {
             let allowed_actions = step_action_mask(input);
             let inbox = network(self.net_in_cap);
             ensure!(inbox.len() <= self.net_in_cap, "Network inbox overflow");
-            let io_in = std::mem::take(&mut self.pending_io_in);
+            let io_in = self.take_io_in();
             let total_dt = incoming_dt + self.pending_dt;
             let step_dt = total_dt.min(100.0);
             self.pending_dt = (total_dt - step_dt).min(100.0);

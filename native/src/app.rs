@@ -991,7 +991,7 @@ impl Player {
         };
         let cap = engine.io_in_cap();
         let mut responses = Vec::new();
-        if let Some((request, reply)) = self.loader.poll() {
+        while let Some((request, reply)) = self.loader.poll() {
             match reply {
                 Some(lazy::ReplyData::Image { raw_len, texture }) => {
                     self.pending.push(texture);
@@ -1378,7 +1378,7 @@ impl Player {
             }
         }
         if !responses.is_empty() {
-            engine.set_io_in(responses);
+            engine.queue_io_in(responses);
         }
         Ok(())
     }
@@ -1536,15 +1536,22 @@ impl Player {
         } else {
             crate::net::roster::strip_hud_peer_tokens(&mut frame.hud);
         }
+        // Startup eager asset textures (if any) belong before this step's guest texture ops.
+        if !self.pending.is_empty() {
+            self.pending.append(&mut frame.textures);
+            frame.textures = std::mem::take(&mut self.pending);
+        }
         if !self.is_stepping()
             && (!frame.io_out.is_empty() || self.loader.busy() || self.image_decoder.busy())
         {
             let io_out = std::mem::take(&mut frame.io_out);
             self.handle_io_out(&io_out)?;
         }
+        // Lazy images decoded after this step (whose OK replies arrive on the next step)
+        // must upload after this step's guest texture ops so an eviction in this step
+        // cannot clobber a newly loaded image before the guest observes its OK reply.
         if !self.pending.is_empty() {
-            self.pending.append(&mut frame.textures);
-            frame.textures = std::mem::take(&mut self.pending);
+            frame.textures.append(&mut self.pending);
         }
         self.dirty |= frame.flags & 4 != 0;
         if self.dirty
@@ -2234,6 +2241,152 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(std::fs::read(saves.path().join(&id))?, b"!SAV");
+        Ok(())
+    }
+
+    #[test]
+    fn io_in_replies_survive_begin_save_and_cap_overflow_without_being_overwritten() -> Result<()> {
+        let saves = tempfile::tempdir()?;
+        // io_in at 2048 (cap 32 = two 16-byte PKG_LOAD replies), io_out at 2560, save at 768.
+        // Mirror io_in_len into scene[0] and first two 16-byte frames' reqIds into scene[1..=2].
+        let module = guest(
+            r#"(i32.store (i32.const 80) (i32.const 768))
+               (i32.store (i32.const 84) (i32.const 4))
+               (i32.store (i32.const 100) (i32.const 2048))
+               (i32.store (i32.const 104) (i32.const 32))
+               (i32.store (i32.const 112) (i32.const 2560))
+               (i32.store (i32.const 116) (i32.const 256))"#,
+            r#"(i32.store (i32.const 256) (i32.load (i32.const 108)))
+               (i32.store (i32.const 260) (i32.load (i32.const 2048)))
+               (i32.store (i32.const 264) (i32.load (i32.const 2064)))
+               (i32.store (i32.const 2048) (i32.const 0))
+               (i32.store (i32.const 2064) (i32.const 0))"#,
+            r#"(func (export "write_save") (result i32) i32.const 4)"#,
+        );
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"SaveIo","objective":"Test"}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let input = [0u8; 128];
+        let _ = player.step(&input, 16.0)?;
+
+        // Queue reply #1 (16 B), then start an async save so the next step finishes the save
+        // without consuming pending_io_in, and queue replies #2 and #3 before the next WASM step.
+        let mut r1 = Vec::new();
+        push_io_response(
+            &mut r1,
+            32,
+            101,
+            IO_STATUS_OK,
+            IO_OP_PKG_LOAD,
+            &4u32.to_le_bytes(),
+        );
+        let mut r23 = Vec::new();
+        push_io_response(
+            &mut r23,
+            32,
+            102,
+            IO_STATUS_OK,
+            IO_OP_PKG_LOAD,
+            &4u32.to_le_bytes(),
+        );
+        push_io_response(
+            &mut r23,
+            32,
+            103,
+            IO_STATUS_OK,
+            IO_OP_PKG_LOAD,
+            &4u32.to_le_bytes(),
+        );
+
+        let engine = player.engine.as_mut().unwrap();
+        engine.queue_io_in(r1);
+        assert!(engine.begin_save());
+        // Complete the save step (returns non-render empty frame and leaves pending_io_in intact).
+        let save_frame = player.step(&input, 16.0)?;
+        assert_eq!(save_frame.flags & 1, 0);
+        // Second IO arrival before the next WASM step must append, never overwrite reply #1.
+        player.engine.as_mut().unwrap().queue_io_in(r23);
+
+        // Step A receives replies #1 and #2 (32 B fills io_in_cap); reply #3 stays queued.
+        let fa = player.step(&input, 16.0)?;
+        assert_eq!(fa.scene[0], 32);
+        assert_eq!(fa.scene[1], 101);
+        assert_eq!(fa.scene[2], 102);
+
+        // Step B receives reply #3 (16 B) without loss.
+        let fb = player.step(&input, 16.0)?;
+        assert_eq!(fb.scene[0], 16);
+        assert_eq!(fb.scene[1], 103);
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_image_uploads_after_same_step_guest_texture_eviction() -> Result<()> {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([0xaa, 0xbb, 0xcc, 0xff]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        // Step 1 requests lazy image slot 1; every step also emits a 1x1 eviction on slot 1.
+        let module = guest(
+            r#"(i32.store (i32.const 100) (i32.const 2048))
+               (i32.store (i32.const 104) (i32.const 256))
+               (i32.store (i32.const 112) (i32.const 2560))
+               (i32.store (i32.const 116) (i32.const 256))
+               ;; 1x1 RGBA [0,0,0,0] at 3072; TEX_OP_UPLOAD descriptor at 3040
+               (i32.store (i32.const 3040) (i32.const 65537)) ;; op=1 | (slot=1 << 16)
+               (i32.store (i32.const 3044) (i32.const 65537)) ;; w=1 | (h=1 << 16)
+               (i32.store (i32.const 3048) (i32.const 0))
+               (i32.store (i32.const 3052) (i32.const 3072))"#,
+            r#"(local $n i32)
+               (local.set $n (i32.add (i32.load (i32.const 1024)) (i32.const 1)))
+               (i32.store (i32.const 1024) (local.get $n))
+               (i32.store (i32.const 24) (i32.const 3040))
+               (i32.store (i32.const 28) (i32.const 16))
+               (if (i32.eq (local.get $n) (i32.const 1))
+                 (then
+                   (i32.store (i32.const 2560) (i32.const 7))
+                   (i32.store (i32.const 2564) (i32.const 1))
+                   (i32.store (i32.const 2568) (i32.const 4))
+                   (i32.store (i32.const 2572) (i32.const 1))
+                   (i32.store (i32.const 120) (i32.const 16))))"#,
+            "",
+        );
+        let saves = tempfile::tempdir()?;
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"TexOrder","objective":"Test","lazyAssets":["assets/hi.png"]}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+            ("assets/hi.png".into(), png),
+        ]))?;
+        let mut player = Player::new(pkg, saves.path(), "")?;
+        let input = [0u8; 128];
+        let mut delivered = None;
+        for _ in 0..200 {
+            let f = player.step(&input, 16.0)?;
+            if f.textures
+                .iter()
+                .any(|t| t.id == 1 && t.width == 2 && t.height == 2)
+            {
+                delivered = Some(f);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let f = delivered.expect("decoded lazy texture arrived");
+        assert!(f.textures.len() >= 2);
+        let last = f.textures.last().unwrap();
+        assert_eq!(
+            (last.id, last.width, last.height),
+            (1, 2, 2),
+            "decoded lazy texture must upload after the same step's eviction"
+        );
         Ok(())
     }
 }
