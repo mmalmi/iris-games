@@ -180,14 +180,20 @@ for entry in "${dev_pkgs[@]}"; do
     pkg="$cache/${rel##*/}"
     fetch_pinned "https://deb.debian.org/debian/pool/main/$rel" "$sha" "$pkg"
     member="$(ar t "$pkg" | grep '^data\.tar\.' | head -n 1)"
-    ar -p "$pkg" "$member" | tar -x -C "$sdl_sysroot" --no-same-owner --no-same-permissions \
+    case "$member" in
+        *.xz)  tar_comp=(-J) ;;
+        *.gz)  tar_comp=(-z) ;;
+        *.zst) tar_comp=(--zstd) ;;
+        *)     tar_comp=() ;;
+    esac
+    ar -p "$pkg" "$member" | tar -x "${tar_comp[@]}" -C "$sdl_sysroot" --no-same-owner --no-same-permissions \
         --include='./usr/include*' \
         --include='./usr/lib/*/pkgconfig*' \
         --include='./usr/lib/*/dbus-1.0/include*' \
         --include='./usr/share/pkgconfig*' 2>/dev/null || \
-    ar -p "$pkg" "$member" | tar -x -C "$sdl_sysroot" --no-same-owner --no-same-permissions \
+    ar -p "$pkg" "$member" | tar -x "${tar_comp[@]}" -C "$sdl_sysroot" --no-same-owner --no-same-permissions \
         --wildcards './usr/include*' './usr/lib/*/pkgconfig*' './usr/lib/*/dbus-1.0/include*' './usr/share/pkgconfig*' 2>/dev/null || \
-    ar -p "$pkg" "$member" | tar -x -C "$sdl_sysroot" --no-same-owner --no-same-permissions
+    ar -p "$pkg" "$member" | tar -x "${tar_comp[@]}" -C "$sdl_sysroot" --no-same-owner --no-same-permissions
 done
 
 # Drop any extracted Debian .a/.so files and install SONAME-only placeholders so
