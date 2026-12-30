@@ -90,14 +90,14 @@ function saveHudBytes(bytes: Uint8Array, ptr: number, len: number) {
 }
 
 async function streamBlobToGuest(blob: Blob, ptr: number, len: number) {
-  const { bytes } = memView()
-  checkSlice(bytes.byteLength, ptr, len, 1)
+  checkSlice(memView().bytes.byteLength, ptr, len, 1)
   // Copy directly into guest memory in bounded pieces. A 256 MiB pack
   // does not need another 256 MiB scratch buffer in this worker.
   const chunk = 4 * 1024 * 1024
   for (let offset = 0; offset < len; offset += chunk) {
     const part = await blob.slice(offset, offset + chunk).arrayBuffer()
-    bytes.set(new Uint8Array(part), ptr + offset)
+    // The game may have stepped and grown its memory in the meantime, which detaches older views.
+    memView().bytes.set(new Uint8Array(part), ptr + offset)
   }
 }
 
@@ -140,6 +140,16 @@ async function handleInit(req: InitRequest) {
     if (!exportsObj.load_save(req.save.byteLength)) throw Error('Game rejected save.')
   }
   post({ type: 'ready', netInCap: header.netInCap, ioInCap: header.ioInCap, memoryBytes: bytes.byteLength })
+}
+
+// Games keep one buffer for the file that is on its way in, and copying a file waits in between. So one file at a time:
+// a second `alloc_asset` would free the buffer that the first copy is still being written to.
+let delivering: Promise<void> = Promise.resolve()
+
+function queueDelivery(req: DeliverAssetRequest) {
+  const done = delivering.then(() => handleDeliverAsset(req))
+  delivering = done.catch(() => {})
+  return done
 }
 
 async function handleDeliverAsset(req: DeliverAssetRequest) {
@@ -329,7 +339,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
     else if (data.type === 'step') handleStep(data)
     else if (data.type === 'save') handleSave()
     else if (data.type === 'loadSave') handleLoadSave(data)
-    else if (data.type === 'deliverAsset') await handleDeliverAsset(data)
+    else if (data.type === 'deliverAsset') await queueDelivery(data)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Simulation failed'
     post({ type: 'error', message })
