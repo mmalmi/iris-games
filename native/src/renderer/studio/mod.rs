@@ -54,7 +54,7 @@ const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const DRAW_ALT_SOLID: u32 = 1 << 6;
 const DRAW_LEAN: u32 = 1 << 7;
 const DRAW_MATERIAL_SHIFT: u32 = 16;
-const DRAW_INDIRECT_GROUP: u32 = 1 << 20;
+const DRAW_INDIRECT_GROUP: u32 = 1 << 30;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const MESH_TANGENT: u32 = 1 << 6;
@@ -1531,7 +1531,12 @@ impl Studio {
         for (src, d) in frame.draws.iter().enumerate() {
             let id = d[0];
             let flags = d[1];
-            if flags & DRAW_INDIRECT_GROUP != 0 {
+            if flags & DRAW_INDIRECT_GROUP != 0
+                && !meshes
+                    .get(id as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|m| m.flags & MESH_SKINNED != 0)
+            {
                 let Some(ind) = indirect.as_deref() else {
                     continue;
                 };

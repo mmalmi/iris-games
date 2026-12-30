@@ -118,7 +118,7 @@ export const DRAW_ALT_SOLID = 1 << 6
 export const DRAW_LEAN = 1 << 7
 export const DRAW_MATERIAL_SHIFT = 16
 export const DRAW_MATERIAL_MASK = 0xf << DRAW_MATERIAL_SHIFT
-export const DRAW_INDIRECT_GROUP = 1 << 20
+export const DRAW_INDIRECT_GROUP = 1 << 30
 
 export const TEX_NEAREST = 1 << 0
 export const TEX_REPEAT = 1 << 1

@@ -1905,7 +1905,7 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     });
     let mut draw = [0u32; 20];
     draw[0] = 10; // group_id
-    draw[1] = 1 << 20; // DRAW_INDIRECT_GROUP
+    draw[1] = 1 << 30; // DRAW_INDIRECT_GROUP
     draw[2] = 0xffff_ffff;
     draw[4] = 1.0f32.to_bits();
     draw[9] = 1.0f32.to_bits();

@@ -2004,7 +2004,11 @@ export class Studio {
       const index = k * 20
       const id = u[index]
       const flags = u[index + 1]
-      if (flags & DRAW_INDIRECT_GROUP) {
+      if ((flags & DRAW_INDIRECT_GROUP) !== 0) {
+        const existingMesh = this.meshes.get(id)
+        if (existingMesh && (existingMesh.flags & MESH_SKINNED) !== 0) {
+          // Never misclassify a skinned draw as an indirect group.
+        } else {
         if (!this.indirect || indActive.length >= MAX_INDIRECT_GROUPS_PER_FRAME) continue
         const group = this.indirect.groups.get(id)
         if (!group || group.count === 0) continue
@@ -2059,6 +2063,7 @@ export class Studio {
         if (shadowKind === 1) indShadow.push(entry)
         else if (shadowKind === 2) indShadowCutout.push(entry)
         continue
+        }
       }
       const mesh = this.meshes.get(id)
       if (!mesh) continue

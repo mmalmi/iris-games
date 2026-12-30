@@ -1085,7 +1085,7 @@ impl Graphics {
         let mut needs_sort = false;
         let mut last_bucket = 0u32;
         for mut draw in frame.draws.iter().copied() {
-            if draw[1] & (1 << 20) != 0 {
+            if draw[1] & (1 << 30) != 0 {
                 continue;
             }
             let Some(mesh) = self.meshes.get(draw[0] as usize).and_then(Option::as_ref) else {

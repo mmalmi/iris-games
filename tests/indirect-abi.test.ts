@@ -86,7 +86,7 @@ test('readMeshOps decodes MESH_OP_INSTANCES (op=3) and rejects invalid bounds', 
   )
 
   assert.equal(INPUT_GPU_INDIRECT, 1 << 23)
-  assert.equal(DRAW_INDIRECT_GROUP, 1 << 20)
+  assert.equal(DRAW_INDIRECT_GROUP, 1 << 30)
 })
 
 test('extractFrustumPlanes extracts 6 normalized WebGPU z=[0,1] frustum planes', () => {
