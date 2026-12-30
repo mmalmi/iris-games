@@ -18,7 +18,8 @@ use input::Input;
 use iris_games::{
     app::Player,
     frame::Frame,
-    renderer::{HOST_UI_TEXTURE_BASE, PreparedShaders, Renderer, ShaderProgress},
+    net::roster::{Avatar, PlayerRow, ProfileCache, pubkey_hex},
+    renderer::{HOST_UI_TEXTURE_BASE, PLAYER_FACE_BASE, PreparedShaders, Renderer, ShaderProgress},
     runtime::lighting::GameShaders,
 };
 use library::{Launch, Library};
@@ -329,6 +330,137 @@ impl CoverCache {
         }
         self.generation = lib.cover_generation();
     }
+}
+
+struct PortraitSlots {
+    avatars: Vec<Option<Arc<Avatar>>>,
+    textures: HashMap<String, u32>,
+    names: HashMap<String, String>,
+}
+
+impl PortraitSlots {
+    fn new() -> Self {
+        Self {
+            avatars: Vec::new(),
+            textures: HashMap::new(),
+            names: HashMap::new(),
+        }
+    }
+
+    fn seed_players(&mut self, players: &[PlayerRow], cache: &ProfileCache) {
+        for (idx, player) in players.iter().take(64).enumerate() {
+            self.avatars.push(player.avatar.clone());
+            if let Some(pk) = player.pubkey.as_deref()
+                && let Some(av) = player.avatar.as_ref()
+            {
+                cache.seed_avatar(pk, av.clone());
+                self.textures
+                    .entry(pk.to_owned())
+                    .or_insert(PLAYER_FACE_BASE + idx as u32);
+            }
+        }
+    }
+
+    fn insert(&mut self, key: &str, avatar: Option<Arc<Avatar>>, name: Option<String>) {
+        if let Some(name) = name {
+            self.names.entry(key.to_owned()).or_insert(name);
+        }
+        if self.textures.contains_key(key) || self.avatars.len() >= 64 {
+            return;
+        }
+        if let Some(av) = avatar {
+            let slot = self.avatars.len() as u32;
+            self.avatars.push(Some(av));
+            self.textures.insert(key.to_owned(), PLAYER_FACE_BASE + slot);
+        }
+    }
+}
+
+fn collect_portraits(
+    lib: &Library,
+    cache: &ProfileCache,
+    chat_open: bool,
+    active_players: &[PlayerRow],
+    include_launcher: bool,
+) -> PortraitSlots {
+    let mut slots = PortraitSlots::new();
+    if !active_players.is_empty() {
+        slots.seed_players(active_players, cache);
+    }
+    let mut fetch_keys: Vec<&str> = Vec::new();
+    if chat_open {
+        for row in &lib.settings.friends.threads {
+            fetch_keys.push(&row.key);
+            slots.insert(&row.key, cache.avatar_for(&row.key), cache.name_for(&row.key));
+        }
+        for peer in &lib.settings.friends.lan_peers {
+            fetch_keys.push(&peer.key);
+            slots.insert(
+                &peer.key,
+                cache.avatar_for(&peer.key),
+                cache.name_for(&peer.key),
+            );
+        }
+    }
+    if let Some(issue) = lib.issue.as_ref() {
+        for s in &issue.sessions {
+            if let Some(pk) = s.host_pubkey.as_deref() {
+                if let Some(av) = s.host_avatar.as_ref() {
+                    cache.seed_avatar(pk, av.clone());
+                } else {
+                    fetch_keys.push(pk);
+                }
+                let av = s.host_avatar.clone().or_else(|| cache.avatar_for(pk));
+                slots.insert(pk, av, None);
+            }
+        }
+    }
+    if include_launcher {
+        if let Some(acct) = lib.settings.prefs.account() {
+            fetch_keys.push(&acct.npub);
+            if let Some(hex) = pubkey_hex(&acct.npub) {
+                slots.insert(&hex, cache.avatar_for(&acct.npub), None);
+            }
+        }
+        if lib.options && lib.settings_tab == SettingsTab::Profiles {
+            for prof in &lib.settings.prefs.profiles {
+                fetch_keys.push(&prof.npub);
+                if let Some(hex) = pubkey_hex(&prof.npub) {
+                    slots.insert(&hex, cache.avatar_for(&prof.npub), None);
+                }
+            }
+        }
+        if matches!(lib.view, library::ViewKind::Activity(_)) {
+            for item in &lib.activity {
+                if let Some(pk) = item.host_pubkey.as_deref() {
+                    if let Some(av) = item.host_avatar.as_ref() {
+                        cache.seed_avatar(pk, av.clone());
+                    } else {
+                        fetch_keys.push(pk);
+                    }
+                    let av = item.host_avatar.clone().or_else(|| cache.avatar_for(pk));
+                    slots.insert(pk, av, None);
+                }
+            }
+        }
+        if matches!(lib.view, library::ViewKind::Listing(_)) {
+            for item in &lib.listing_sessions {
+                if let Some(pk) = item.host_pubkey.as_deref() {
+                    if let Some(av) = item.host_avatar.as_ref() {
+                        cache.seed_avatar(pk, av.clone());
+                    } else {
+                        fetch_keys.push(pk);
+                    }
+                    let av = item.host_avatar.clone().or_else(|| cache.avatar_for(pk));
+                    slots.insert(pk, av, None);
+                }
+            }
+        }
+    }
+    if !fetch_keys.is_empty() {
+        cache.ensure_pubkeys(fetch_keys);
+    }
+    slots
 }
 
 fn open_web_url(url: &str) -> Result<()> {
@@ -1503,6 +1635,8 @@ fn main() -> Result<()> {
     let mut pending_start: Option<PendingStart> = None;
     let mut folder_rx: Option<Receiver<PathBuf>> = None;
     let mut cover_cache = CoverCache::default();
+    let avatars_cache = ProfileCache::new(smoke);
+    let mut avatar_revision = avatars_cache.revision();
     let mut hover_pos: Option<(f32, f32)> = None;
     let mut hover_hit: Option<Hit> = None;
     let hand_cursor = Cursor::from_system(SystemCursor::Hand).ok();
@@ -1558,8 +1692,10 @@ fn main() -> Result<()> {
             }
         }
         panel.sync(&window, &events, &font, game.as_ref(), focused && visible);
-        let poll_social =
-            lib.settings.friends.active_transport() || chat.opened() || panel.pending();
+        let poll_social = lib.settings.friends.active_transport()
+            || chat.opened()
+            || panel.pending()
+            || avatars_cache.pending();
         let watch_game_updating = game.as_ref().is_some_and(|g| g.update_install.is_some());
         let watch_active =
             lib.has_listing_watch() || game.as_ref().is_some_and(|g| !g.link.is_empty());
@@ -2322,6 +2458,11 @@ fn main() -> Result<()> {
         redraw |= lib.settings.poll_profile_names();
         lib.settings.friends.set_browsing(chat.opened());
         redraw |= lib.settings.friends.poll();
+        let next_avatar_revision = avatars_cache.revision();
+        if next_avatar_revision != avatar_revision {
+            avatar_revision = next_avatar_revision;
+            redraw = true;
+        }
         if lib.poll_listing_watch() {
             redraw = true;
         }
@@ -2805,16 +2946,25 @@ fn main() -> Result<()> {
                 if rendered_tick {
                     active.sample_fps(start);
                 }
+                let mut portraits = PortraitSlots::new();
                 if chat.opened() {
                     active
                         .frame
                         .hud
                         .push(iris_games::frame::Hud::Clip { xywh: [0.; 4] });
                     active.ui.refresh_players(&active.player, true);
-                    active
-                        .frame
-                        .hud
-                        .extend(chat.frame(&lib, step_size, &font, &active.ui.players).hud);
+                    portraits =
+                        collect_portraits(&lib, &avatars_cache, true, &active.ui.players, false);
+                    active.frame.hud.extend(
+                        chat.frame(
+                            &lib,
+                            step_size,
+                            &font,
+                            &portraits.textures,
+                            &portraits.names,
+                        )
+                        .hud,
+                    );
                 } else if active.ui.open()
                     || slow_banner
                     || active.show_floating_update()
@@ -2835,6 +2985,15 @@ fn main() -> Result<()> {
                     let update_snapshot = active.available_update.clone();
                     let show_floating_update = active.show_floating_update();
                     let updating = active.update_install.is_some();
+                    if active.ui.page == Page::Sessions {
+                        portraits = collect_portraits(
+                            &lib,
+                            &avatars_cache,
+                            false,
+                            &active.ui.players,
+                            false,
+                        );
+                    }
                     overlay::draw(
                         active,
                         &lib,
@@ -2856,13 +3015,21 @@ fn main() -> Result<()> {
                             update: update_snapshot.as_ref(),
                             show_floating_update,
                             updating,
+                            avatars: &portraits.textures,
                         },
                     );
+                    if active.ui.page != Page::Sessions {
+                        portraits.seed_players(&active.ui.players, &avatars_cache);
+                    }
                 }
                 if plan == PresentPlan::HostOnly {
                     active.frame.flags |= 1;
                 }
-                presenter.renderer().set_players(&active.ui.players);
+                if portraits.avatars.is_empty() && !active.ui.players.is_empty() {
+                    presenter.renderer().set_players(&active.ui.players);
+                } else {
+                    presenter.renderer().set_avatars(&portraits.avatars);
+                }
                 let render_start = Instant::now();
                 let result =
                     presenter.present(&mut events, &mut active.frame, render_w, render_h, step_dpr);
@@ -3035,6 +3202,7 @@ fn main() -> Result<()> {
                                                 error: None,
                                             },
                                             covers: &cover_cache.slots,
+                                            avatars: &HashMap::new(),
                                             hover: None,
                                             fullscreen: false,
                                         },
@@ -3151,8 +3319,16 @@ fn main() -> Result<()> {
                     }
                     continue;
                 }
+                let portraits = collect_portraits(
+                    &lib,
+                    &avatars_cache,
+                    chat.opened(),
+                    &[],
+                    !chat.opened(),
+                );
+                presenter.renderer().set_avatars(&portraits.avatars);
                 let mut frame = if chat.opened() {
-                    chat.frame(&lib, size, &font, &[])
+                    chat.frame(&lib, size, &font, &portraits.textures, &portraits.names)
                 } else {
                     cover_cache.sync(&lib, presenter.renderer());
                     let mini_sub;
@@ -3207,6 +3383,7 @@ fn main() -> Result<()> {
                                 error: voice.error.as_deref(),
                             },
                             covers: &cover_cache.slots,
+                            avatars: &portraits.textures,
                             hover: hover_hit,
                             fullscreen: is_fullscreen,
                         },

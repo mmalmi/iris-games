@@ -275,11 +275,25 @@ impl Renderer {
     /// Reuse unchanged portraits while the list is visible. At most 64 small
     /// textures, released when the session panel closes or the game ends.
     pub fn set_players(&mut self, players: &[PlayerRow]) {
+        self.set_portrait_iter(players.iter().take(64).map(|p| p.avatar.as_ref()));
+    }
+
+    /// Upload up to 64 circular 48×48 host/friend/profile avatars to `PLAYER_FACE_BASE + slot`.
+    pub fn set_avatars(&mut self, avatars: &[Option<Arc<Avatar>>]) {
+        self.set_portrait_iter(avatars.iter().take(64).map(Option::as_ref));
+    }
+
+    fn set_portrait_iter<'a>(&mut self, avatars: impl ExactSizeIterator<Item = Option<&'a Arc<Avatar>>>) {
         let gpu = &mut self.gpu;
-        gpu.portraits.resize_with(players.len().min(64), || None);
-        for (slot, player) in gpu.portraits.iter_mut().zip(players) {
-            let Some(avatar) = &player.avatar else {
-                *slot = None;
+        let len = avatars.len().min(64);
+        let mut changed = gpu.portraits.len() != len;
+        gpu.portraits.resize_with(len, || None);
+        for (slot, avatar) in gpu.portraits.iter_mut().zip(avatars) {
+            let Some(avatar) = avatar else {
+                if slot.is_some() {
+                    *slot = None;
+                    changed = true;
+                }
                 continue;
             };
             if slot
@@ -300,6 +314,10 @@ impl Renderer {
             );
             image.write(&gpu.queue, &avatar.rgba);
             *slot = Some((avatar.clone(), image));
+            changed = true;
+        }
+        if changed {
+            gpu.hud_cache_valid = false;
         }
     }
 

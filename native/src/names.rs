@@ -222,27 +222,75 @@ pub(crate) fn display(value: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-pub async fn profiles(reader: &Reader, authors: Vec<PublicKey>) -> HashMap<PublicKey, String> {
-    let mut out: HashMap<_, _> = authors
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileMeta {
+    pub name: String,
+    pub picture: Option<String>,
+}
+
+pub async fn profile_metas(
+    reader: &Reader,
+    authors: Vec<PublicKey>,
+) -> HashMap<PublicKey, ProfileMeta> {
+    let mut out: HashMap<PublicKey, ProfileMeta> = authors
         .into_iter()
-        .map(|key| (key, fallback(key)))
+        .map(|key| {
+            (
+                key,
+                ProfileMeta {
+                    name: fallback(key),
+                    picture: None,
+                },
+            )
+        })
         .collect();
     if out.is_empty() {
         return out;
     }
+    let now = nostr::Timestamp::now().as_secs();
     let filter = Filter::new()
         .kind(Kind::Metadata)
         .authors(out.keys().copied())
-        .limit(out.len());
+        .limit((out.len() * 4).clamp(4, 128));
+    let mut latest: HashMap<PublicKey, (nostr::Timestamp, std::cmp::Reverse<nostr::EventId>)> =
+        HashMap::new();
     for event in reader.query(filter).await {
-        if let Some(name) = out.get_mut(&event.pubkey)
-            && let Ok(data) = serde_json::from_str(&event.content)
-            && let Some(profile) = display(&data)
+        if !out.contains_key(&event.pubkey)
+            || event.content.len() > 65_536
+            || event.created_at.as_secs() > now.saturating_add(300)
         {
-            *name = profile
+            continue;
+        }
+        let version = (event.created_at, std::cmp::Reverse(event.id));
+        if latest
+            .get(&event.pubkey)
+            .is_some_and(|prev| *prev >= version)
+        {
+            continue;
+        }
+        let Ok(data) = serde_json::from_str::<serde_json::Value>(&event.content) else {
+            continue;
+        };
+        latest.insert(event.pubkey, version);
+        if let Some(meta) = out.get_mut(&event.pubkey) {
+            meta.name = display(&data).unwrap_or_else(|| fallback(event.pubkey));
+            meta.picture = data["picture"]
+                .as_str()
+                .or_else(|| data["image"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
         }
     }
     out
+}
+
+pub async fn profiles(reader: &Reader, authors: Vec<PublicKey>) -> HashMap<PublicKey, String> {
+    profile_metas(reader, authors)
+        .await
+        .into_iter()
+        .map(|(key, meta)| (key, meta.name))
+        .collect()
 }
 
 #[test]

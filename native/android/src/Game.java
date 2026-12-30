@@ -828,11 +828,26 @@ public final class Game extends Activity implements SurfaceHolder.Callback, Chor
                     String host = visible(item.optString("host").trim(), "Player");
                     if (host.isEmpty()) host = "Guest";
                     LinearLayout row = ui.box(true);
-                    TextView avatar = ui.label(host.substring(0, host.offsetByCodePoints(0, 1)), 14, MINT, true);
-                    avatar.setGravity(Gravity.CENTER);
-                    avatar.setBackground(ui.background(CARD, 16));
-                    avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-                    row.addView(avatar, ui.dp(30), ui.dp(30));
+                    android.graphics.Bitmap bmp = null;
+                    String encodedAvatar = item.optString("hostAvatar");
+                    if (!encodedAvatar.isEmpty()) {
+                        try {
+                            byte[] png = android.util.Base64.decode(encodedAvatar, android.util.Base64.DEFAULT);
+                            bmp = android.graphics.BitmapFactory.decodeByteArray(png, 0, png.length);
+                        } catch (Exception ignored) { }
+                    }
+                    if (bmp != null) {
+                        ImageView photo = new ImageView(this);
+                        photo.setImageBitmap(bmp);
+                        photo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                        row.addView(photo, ui.dp(30), ui.dp(30));
+                    } else {
+                        TextView avatar = ui.label(host.substring(0, host.offsetByCodePoints(0, 1)), 14, MINT, true);
+                        avatar.setGravity(Gravity.CENTER);
+                        avatar.setBackground(ui.background(CARD, 16));
+                        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                        row.addView(avatar, ui.dp(30), ui.dp(30));
+                    }
                     ui.gap(row, 8);
                     String badge = item.optString("hostBadge");
                     String label = "Join " + host + (badge.isEmpty() ? "" : " ✓") + "  ·  " + item.optString("detail");

@@ -10,6 +10,7 @@ use sdl3::{
     keyboard::{Mod, Scancode as Key},
     mouse::MouseButton,
 };
+use std::collections::HashMap;
 
 const INK: u32 = 0xff1a0c0b;
 const PANEL: u32 = 0xff2b1918;
@@ -66,6 +67,9 @@ fn sidebar_entries(friends: &Friends) -> Vec<SidebarEntry<'_>> {
     out
 }
 
+fn done_button(width: f32) -> [f32; 4] {
+    [width - 134., 24., 106., 36.]
+}
 fn privacy_button(width: f32) -> [f32; 4] {
     [width - 300., 24., 154., 36.]
 }
@@ -198,7 +202,7 @@ impl Chat {
                     scancode: Some(Key::F7),
                     ..
                 }
-            ) && !click.is_some_and(|(x, y)| y < 82. && x > width as f32 - 130.)
+            ) && !click.is_some_and(|(x, y)| inside(done_button(width as f32), x, y))
             {
                 return;
             }
@@ -289,7 +293,7 @@ impl Chat {
                 y,
                 ..
             } => {
-                if *y < 82. && *x > width as f32 - 130. {
+                if inside(done_button(width as f32), *x, *y) {
                     self.close();
                     lib.settings.friends.focus(None);
                     return;
@@ -379,18 +383,17 @@ impl Chat {
         lib: &Library,
         (width, height): (u32, u32),
         font: &Font,
-        players: &[iris_games::net::roster::PlayerRow],
+        avatars: &HashMap<String, u32>,
+        names: &HashMap<String, String>,
     ) -> Frame {
         let portrait = |p: &mut Line<'_>, key: &str, x, y, side| {
-            if let Some((index, player)) = players
-                .iter()
-                .enumerate()
-                .find(|(_, player)| player.pubkey.as_deref() == Some(key))
-            {
-                p.portrait(index, player, x, y, side);
-            } else {
-                p.placeholder(x, y, side);
-            }
+            p.avatar(avatars.get(key).copied(), x, y, side, false);
+        };
+        let display_name = |key: &str, fallback: &str| -> String {
+            names
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| fallback.to_owned())
         };
         let (w, h) = (width as f32, height as f32);
         let mut p = Line {
@@ -425,7 +428,9 @@ impl Chat {
             },
             true,
         );
-        p.text(w - 118., 35., 15., LIME, "Done   Esc", 110.);
+        let done = done_button(w);
+        p.pill(done, LIME);
+        p.text_centered(done, 14., INK, "Done", true);
         if self.privacy {
             let [x, _, width, _] = privacy_rect(w, 0);
             p.strong(x, 86., 18., WHITE, "Privacy", width);
@@ -494,8 +499,9 @@ impl Chat {
                     (&peer.name[..], detail, peer.relation != "outgoing")
                 }
             };
+            let label = display_name(key, name);
             portrait(&mut p, key, 40., y + 7., 32.);
-            p.text(82., y + 4., 16., WHITE, name, 156.);
+            p.text(82., y + 4., 16., WHITE, &label, 156.);
             p.text(
                 82.,
                 y + 24.,
@@ -510,8 +516,9 @@ impl Chat {
             .find(|e| Some(e.key()) == self.selected.as_deref());
         match selected_entry {
             Some(SidebarEntry::Thread(row)) => {
+                let title = display_name(&row.key, &row.name);
                 portrait(&mut p, &row.key, 274., 84., 30.);
-                p.text(314., 87., 19., WHITE, &row.name, w - 470.);
+                p.text(314., 87., 19., WHITE, &title, w - 470.);
                 let status = if row.request {
                     if row.lan {
                         "Friend request · LAN".into()
@@ -590,29 +597,38 @@ impl Chat {
                         w - 304.,
                     );
                 }
-                p.rect([274., h - 95., w - 431., 46.], PANEL);
-                let draft = if row.request {
-                    "Decline"
-                } else if self.draft.is_empty() {
-                    "Write a message"
+                let input_rect = [274., h - 95., w - 431., 46.];
+                let action_rect = [w - 147., h - 95., 113., 46.];
+                if row.request {
+                    let decline_rect = [274., h - 95., 115., 46.];
+                    p.pill(decline_rect, PANEL);
+                    p.text_centered(decline_rect, 15., 0xff9386ff, "Decline", true);
+                    p.pill(action_rect, LIME);
+                    p.text_centered(action_rect, 15., INK, "Accept", true);
                 } else {
-                    &self.draft
-                };
-                p.text(286., h - 81., 15., WHITE, draft, w - 444.);
-                p.rect([w - 147., h - 95., 113., 46.], LIME);
-                p.text(
-                    w - 129.,
-                    h - 81.,
-                    15.,
-                    INK,
-                    if row.request { "Accept" } else { "Send" },
-                    95.,
-                );
+                    p.pill(input_rect, PANEL);
+                    let draft = if self.draft.is_empty() {
+                        "Write a message"
+                    } else {
+                        &self.draft
+                    };
+                    p.text(
+                        290.,
+                        p.text_top(h - 72., 15.),
+                        15.,
+                        if self.draft.is_empty() { DIM } else { WHITE },
+                        draft,
+                        w - 462.,
+                    );
+                    p.pill(action_rect, LIME);
+                    p.text_centered(action_rect, 15., INK, "Send", true);
+                }
                 p.text(274., h - 39., 14., DIM, &self.error, w - 306.);
             }
             Some(SidebarEntry::Lan(peer)) => {
+                let title = display_name(&peer.key, &peer.name);
                 portrait(&mut p, &peer.key, 274., 84., 36.);
-                p.strong(322., 84., 20., WHITE, &peer.name, w - 356.);
+                p.strong(322., 84., 20., WHITE, &title, w - 356.);
                 p.text(322., 110., 14., LIME, "On your local network", w - 356.);
                 let (copy, action_label) = if !friends.signed_in() {
                     (
@@ -632,7 +648,7 @@ impl Chat {
                 };
                 p.wrap_text(274., 154., 15., 22., DIM, copy, w - 306., 4);
                 let btn = lan_action_button(h);
-                p.rect(
+                p.pill(
                     btn,
                     if peer.relation == "outgoing" {
                         PANEL
@@ -707,7 +723,11 @@ impl Chat {
 
 #[cfg(test)]
 mod tests {
-    use super::format_chat_clock;
+    use super::{Chat, format_chat_clock};
+    use crate::library::Library;
+    use fontdue::Font;
+    use iris_games::{frame::Hud, friends::LanPeer, renderer::PLAYER_FACE_BASE};
+    use std::collections::HashMap;
 
     #[test]
     fn formats_valid_timestamps_as_hh_mm() {
@@ -715,5 +735,52 @@ mod tests {
         let formatted = format_chat_clock(1_797_509_083_000).expect("valid clock time");
         assert_eq!(formatted.len(), 5);
         assert_eq!(formatted.as_bytes()[2], b':');
+    }
+
+    #[test]
+    fn renders_friend_and_lan_avatars_and_resolved_names_outside_game() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        let peer_key = "ab".repeat(32);
+        lib.settings.friends.lan_peers.push(LanPeer {
+            key: peer_key.clone(),
+            name: "Fallback Name".into(),
+            relation: "none".into(),
+        });
+        let mut chat = Chat::default();
+        chat.open();
+        chat.selected = Some(peer_key.clone());
+
+        let mut avatars = HashMap::new();
+        avatars.insert(peer_key.clone(), PLAYER_FACE_BASE + 3);
+        let mut names = HashMap::new();
+        names.insert(peer_key.clone(), "Alice".into());
+
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        let frame = chat.frame(&lib, (1024, 680), &font, &avatars, &names);
+        let avatar_sprites = frame
+            .hud
+            .iter()
+            .filter(|cmd| {
+                matches!(cmd, Hud::Sprite { texture, .. } if *texture == PLAYER_FACE_BASE + 3)
+            })
+            .count();
+        assert_eq!(
+            avatar_sprites, 2,
+            "expected avatar in both sidebar row and selected detail header"
+        );
+        assert!(
+            frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "Alice"))
+        );
+        assert!(
+            frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "Done"))
+        );
+        Ok(())
     }
 }

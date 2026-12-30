@@ -10,20 +10,29 @@ struct SessionHost: View {
   var body: some View {
     let name = item.host ?? item.title
     HStack(spacing: 7) {
-      Text(String(name.prefix(1)).uppercased())
-        .font(.caption.bold()).foregroundStyle(lime)
-        .frame(width: 22, height: 22)
-        .background(lime.opacity(0.16), in: Circle())
-        .accessibilityHidden(true)
-        .overlay(alignment: .topTrailing) {
-          if let badge = item.hostBadge {
-            Image(systemName: "checkmark.circle.fill")
-              .font(.system(size: 11, weight: .bold))
-              .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
-              .offset(x: 3, y: -2)
-              .accessibilityLabel(badge).help(badge)
-          }
+      Group {
+        if let encoded = item.hostAvatar, let data = Data(base64Encoded: encoded),
+          let image = NSImage(data: data)
+        {
+          Image(nsImage: image).resizable()
+        } else {
+          Text(String(name.prefix(1)).uppercased())
+            .font(.caption.bold()).foregroundStyle(lime)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(lime.opacity(0.16), in: Circle())
         }
+      }
+      .frame(width: 22, height: 22)
+      .accessibilityHidden(true)
+      .overlay(alignment: .topTrailing) {
+        if let badge = item.hostBadge {
+          Image(systemName: "checkmark.circle.fill")
+            .font(.system(size: 11, weight: .bold))
+            .symbolRenderingMode(.palette).foregroundStyle(.white, Color.blue)
+            .offset(x: 3, y: -2)
+            .accessibilityLabel(badge).help(badge)
+        }
+      }
       Text(name).font(.callout.weight(.semibold)).lineLimit(1)
     }
   }
@@ -500,8 +509,24 @@ struct LibraryView: View {
           if let link, let url = URL(string: link) {
             if link.contains("#watch=") {
               Link("Watch in browser", destination: url)
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+                .background(.white.opacity(0.1), in: Capsule())
+            } else if item.kind == "session" {
+              Button(action: openItem) {
+                Label("Join", systemImage: "chevron.right")
+                  .font(.callout.weight(.semibold))
+                  .padding(.horizontal, 14).padding(.vertical, 7)
+                  .background(lime, in: Capsule())
+                  .foregroundStyle(night)
+              }
             } else {
-              Button("Open", action: openItem)
+              Button(action: openItem) {
+                Text("Open")
+                  .font(.callout.weight(.semibold))
+                  .padding(.horizontal, 14).padding(.vertical, 7)
+                  .background(.white.opacity(0.1), in: Capsule())
+              }
             }
           }
         }

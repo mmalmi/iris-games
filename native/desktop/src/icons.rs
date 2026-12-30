@@ -109,6 +109,25 @@ impl Line<'_> {
         );
     }
 
+    pub fn avatar(&mut self, texture: Option<u32>, x: f32, y: f32, side: f32, verified: bool) {
+        if let Some(tex) = texture {
+            self.sprite(tex, [x, y, side, side], [0., 0., 1., 1.], 0xffffffff);
+        } else {
+            self.placeholder(x, y, side);
+        }
+        if verified {
+            let badge_side = (side * 0.44).clamp(10., 13.).round();
+            let badge = [
+                x + side - badge_side + 2.,
+                y + side - badge_side + 2.,
+                badge_side,
+                badge_side,
+            ];
+            self.card(badge, 0xffed7629, (badge_side * 0.5).ceil() as usize);
+            self.center_icon(badge, (badge_side - 2.).max(8.), Icon::Check, 0xffffffff);
+        }
+    }
+
     pub fn center_icon(&mut self, [x, y, w, h]: [f32; 4], size: f32, icon: Icon, color: u32) {
         self.icon(
             x + (w - size) * 0.5,

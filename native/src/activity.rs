@@ -30,6 +30,10 @@ struct Row {
     #[serde(skip)]
     host_key: Option<PublicKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    host_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host_avatar: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     host_badge: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access: Option<&'static str>,
@@ -178,6 +182,8 @@ fn session(e: &Event, now: u64) -> Option<(PublicKey, Row)> {
         expires: expires(e, now, 150)?,
         host: Some(crate::names::fallback(e.pubkey)),
         host_key: (!anonymous).then_some(e.pubkey),
+        host_pubkey: (!anonymous).then(|| e.pubkey.to_hex()),
+        host_avatar: None,
         host_badge: None,
         access: Some(access),
         players: Some(players),
@@ -220,6 +226,8 @@ fn stream(e: &Event, now: u64) -> Option<(String, Row)> {
             expires: expires(e, now, LIVE_TTL)?,
             host: None,
             host_key: None,
+            host_pubkey: None,
+            host_avatar: None,
             host_badge: None,
             access: None,
             players: None,
@@ -319,6 +327,8 @@ fn chat(streams: &BTreeMap<String, Row>, events: &[Event], now: u64) -> Vec<Row>
                 expires: end.min(stream.expires),
                 host: None,
                 host_key: None,
+                host_pubkey: None,
+                host_avatar: None,
                 host_badge: None,
                 access: None,
                 players: None,
@@ -596,11 +606,11 @@ pub async fn load_with_progress(
         .collect();
     let hosts = activity.iter().filter_map(|row| row.host_key).collect();
     // Slow metadata relays should not hold up joining an available room.
-    let names = tokio::time::timeout(
+    let metas = tokio::time::timeout(
         std::time::Duration::from_millis(1600),
-        crate::names::profiles(r, hosts),
+        crate::names::profile_metas(r, hosts),
     );
-    let (profiles, messages) = tokio::join!(names, async {
+    let (profiles, messages) = tokio::join!(metas, async {
         if let Some(filter) = chat_filter(&streams, now) {
             chat(&streams, &r.query(filter).await, now)
         } else {
@@ -608,9 +618,53 @@ pub async fn load_with_progress(
         }
     });
     if let Ok(profiles) = profiles {
+        let mut picture_targets: Vec<(PublicKey, String)> = Vec::new();
+        let mut seen_hosts = HashSet::new();
         for row in &mut activity {
-            if let Some(name) = row.host_key.and_then(|key| profiles.get(&key)) {
-                row.host = Some(name.clone());
+            if let Some(key) = row.host_key
+                && let Some(meta) = profiles.get(&key)
+            {
+                row.host = Some(meta.name.clone());
+                if seen_hosts.insert(key)
+                    && let Some(url) = meta
+                        .picture
+                        .as_deref()
+                        .and_then(crate::net::roster::proxy_url)
+                {
+                    picture_targets.push((key, url));
+                }
+            }
+        }
+        if !picture_targets.is_empty()
+            && !control.is_some_and(crate::app::LoadControl::is_cancelled)
+            && let Some(client) = crate::net::roster::avatar_http_client()
+        {
+            use futures_util::{StreamExt, stream};
+            let mut avatars: HashMap<PublicKey, String> = HashMap::new();
+            let mut requests = stream::iter(picture_targets)
+                .map(|(key, url)| {
+                    let client = &client;
+                    async move {
+                        let avatar = crate::net::roster::download_avatar(client, &url).await?;
+                        Some((key, avatar.png().to_owned()))
+                    }
+                })
+                .buffer_unordered(4);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(1200), async {
+                while let Some(res) = requests.next().await {
+                    if control.is_some_and(crate::app::LoadControl::is_cancelled) {
+                        break;
+                    }
+                    if let Some((key, png)) = res {
+                        avatars.insert(key, png);
+                    }
+                }
+            })
+            .await;
+            for row in &mut activity {
+                if let Some(png) = row.host_key.and_then(|key| avatars.get(&key)) {
+                    row.host_avatar = Some(png.clone());
+                }
             }
         }
     }
@@ -962,13 +1016,20 @@ mod tests {
 
         let ranker = SocialRanker::from_events(Some(viewer.public_key()), &graph_events);
         let rows = ranker.rank_sessions(&sessions, NOW);
+        assert_eq!(rows[0].host_pubkey, Some(viewer.public_key().to_hex()));
         assert_eq!(rows[1].host_badge, Some("Following"));
+        assert_eq!(rows[1].host_pubkey, Some(follow_a.public_key().to_hex()));
         let guest = rows.last().unwrap();
         assert_eq!(
             guest.host,
             Some(crate::names::fallback(anon_host.public_key()))
         );
-        assert!(guest.host_key.is_none() && guest.host_badge.is_none());
+        assert!(
+            guest.host_key.is_none()
+                && guest.host_pubkey.is_none()
+                && guest.host_avatar.is_none()
+                && guest.host_badge.is_none()
+        );
         let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
         assert_eq!(
             titles,

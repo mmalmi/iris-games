@@ -143,8 +143,32 @@ pub struct MenuState<'a> {
     pub loading: Option<&'a LoadingView>,
     pub mic_test: MicTestInfo<'a>,
     pub covers: &'a HashMap<String, u32>,
+    pub avatars: &'a HashMap<String, u32>,
     pub hover: Option<Hit>,
     pub fullscreen: bool,
+}
+
+fn issue_action_rects(x: f32, bar_y: f32, w: f32) -> [(Hit, [f32; 4], &'static str, bool); 4] {
+    let base = [210., 140., 140., 130.];
+    let gap = if w >= 656. { 12. } else { 8. };
+    let total_base: f32 = base.iter().sum();
+    let avail = (w - gap * 3.).max(240.);
+    let scale = (avail / total_base).min(1.);
+    let widths = base.map(|bw| (bw * scale).floor());
+    let mut cx = x;
+    let r0 = [cx, bar_y, widths[0], 44.];
+    cx += widths[0] + gap;
+    let r1 = [cx, bar_y, widths[1], 44.];
+    cx += widths[1] + gap;
+    let r2 = [cx, bar_y, widths[2], 44.];
+    cx += widths[2] + gap;
+    let r3 = [cx, bar_y, (x + w - cx).min(widths[3]).max(80.), 44.];
+    [
+        (Hit::IssueHost, r0, "Host open game  (H)", true),
+        (Hit::IssueRetry, r1, "Try again  (R)", false),
+        (Hit::IssueSolo, r2, "Play solo  (P)", false),
+        (Hit::Home, r3, "Library  (Esc)", false),
+    ]
 }
 
 pub(crate) struct Line<'a> {
@@ -1005,10 +1029,9 @@ impl Layout {
             } else {
                 228. + issue.sessions.len() as f32 * 58.
             };
-            self.push_hit(Hit::IssueHost, [x, bar_y, 210., 44.]);
-            self.push_hit(Hit::IssueRetry, [x + 222., bar_y, 140., 44.]);
-            self.push_hit(Hit::IssueSolo, [x + 374., bar_y, 140., 44.]);
-            self.push_hit(Hit::Home, [x + 526., bar_y, 130., 44.]);
+            for (hit, rect, _, _) in issue_action_rects(x, bar_y, w) {
+                self.push_hit(hit, rect);
+            }
             return;
         }
         if lib.invitation().is_some() {
@@ -1401,7 +1424,14 @@ impl Layout {
             };
         }
         if lib.options {
-            self.draw_settings(&mut p, lib, state.mic_test, hover, state.fullscreen);
+            self.draw_settings(
+                &mut p,
+                lib,
+                state.mic_test,
+                state.avatars,
+                hover,
+                state.fullscreen,
+            );
             return Frame {
                 flags: 1,
                 hud: p.hud,
@@ -1409,7 +1439,7 @@ impl Layout {
             };
         }
         if let Some(issue) = lib.issue.as_ref() {
-            self.draw_issue(&mut p, issue, hover);
+            self.draw_issue(&mut p, issue, state.avatars, hover);
             return Frame {
                 flags: 1,
                 hud: p.hud,
@@ -1434,7 +1464,7 @@ impl Layout {
         }
 
         // Subheader (title, browser link, Friends with unread dot, Lobby, Account, Settings, Refresh).
-        self.draw_subheader(&mut p, lib, hover);
+        self.draw_subheader(&mut p, lib, state.avatars, hover);
 
         // Update banner.
         if let Some(b) = self.banner {
@@ -1495,7 +1525,7 @@ impl Layout {
                             self.draw_listing_detail(&mut p, lib, item, y, state);
                         }
                         y += 268.;
-                        self.draw_listing_sessions(&mut p, lib, y, hover);
+                        self.draw_listing_sessions(&mut p, lib, y, state.avatars, hover);
                     }
                 }
                 ViewKind::Publisher(_) => {
@@ -1552,7 +1582,7 @@ impl Layout {
                             let item = &lib.activity[idx];
                             let card_h = if item.kind == "session" { 112. } else { 96. };
                             if y + card_h >= self.content_top && y <= self.content_bottom {
-                                self.draw_activity_card(&mut p, idx, item, y, card_h, hover);
+                                self.draw_activity_card(&mut p, idx, item, y, card_h, state);
                             }
                             y += card_h + 12.;
                         }
@@ -1855,7 +1885,13 @@ impl Layout {
         p.center_icon(tb.add, 18., Icon::Plus, WHITE);
     }
 
-    fn draw_subheader(&self, p: &mut Line<'_>, lib: &Library, hover: Option<Hit>) {
+    fn draw_subheader(
+        &self,
+        p: &mut Line<'_>,
+        lib: &Library,
+        avatars: &HashMap<String, u32>,
+        hover: Option<Hit>,
+    ) {
         let sh = self.subheader;
         let sub_y = TOP_BAR_H + 10.;
         let title_max_w = sh.browser.unwrap_or(sh.friends)[0] - self.left - 12.;
@@ -1902,15 +1938,31 @@ impl Layout {
         }
         p.icon_label(sh.lobby, Icon::Chat, "Chat", 13., TEXT_SUB, WHITE);
         // Account / Sign in button.
-        let acct_name = lib
-            .settings
-            .prefs
-            .account()
-            .map_or("Sign in", |prof| prof.name.as_str());
+        let acct = lib.settings.prefs.account();
+        let acct_name = acct.map_or("Sign in", |prof| prof.name.as_str());
+        let acct_tex = acct
+            .and_then(|prof| iris_games::net::roster::pubkey_hex(&prof.npub))
+            .and_then(|hex| avatars.get(&hex).copied());
         if hover == Some(Hit::Account) {
             p.pill(sh.account, SURFACE);
         }
-        p.icon_label(sh.account, Icon::User, acct_name, 13., TEXT_SUB, WHITE);
+        if let Some(tex) = acct_tex {
+            let [ax, ay, aw, ah] = sh.account;
+            let available = (aw - 30.).max(0.);
+            let width = p.measure(13., acct_name).min(available);
+            let left = ax + (aw - width - 22.) * 0.5;
+            p.avatar(Some(tex), left, ay + (ah - 18.) * 0.5, 18., false);
+            p.strong(
+                left + 22.,
+                p.text_top(ay + ah * 0.5, 13.),
+                13.,
+                WHITE,
+                acct_name,
+                available,
+            );
+        } else {
+            p.icon_label(sh.account, Icon::User, acct_name, 13., TEXT_SUB, WHITE);
+        }
         // Settings gear icon button.
         if hover == Some(Hit::Settings) {
             p.pill(sh.settings, SURFACE);
@@ -2421,7 +2473,14 @@ impl Layout {
         }
     }
 
-    fn draw_listing_sessions(&self, p: &mut Line<'_>, lib: &Library, y: f32, hover: Option<Hit>) {
+    fn draw_listing_sessions(
+        &self,
+        p: &mut Line<'_>,
+        lib: &Library,
+        y: f32,
+        avatars: &HashMap<String, u32>,
+        hover: Option<Hit>,
+    ) {
         let card_h = if lib.listing_sessions.is_empty() {
             92.
         } else {
@@ -2461,29 +2520,28 @@ impl Layout {
             let hovered = hover == Some(Hit::JoinListingSession(i));
             p.card(row, if hovered { SURFACE_HOVER } else { SURFACE }, 12);
             let host = item.host.as_deref().unwrap_or(&item.title);
-            let initial = host
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".into());
-            let av = [row[0] + 12., row[1] + 15., 26., 26.];
-            p.pill(av, LIME_BG);
-            p.text_centered(av, 13., LIME, &initial, true);
+            let host_tex = item
+                .host_pubkey
+                .as_deref()
+                .and_then(|pk| avatars.get(pk).copied());
+            p.avatar(
+                host_tex,
+                row[0] + 12.,
+                row[1] + 15.,
+                26.,
+                item.host_badge.is_some(),
+            );
 
-            let mut host_label = host.to_owned();
-            if item.host_badge.is_some() {
-                host_label.push_str(" ✓");
-            }
             p.strong(
                 row[0] + 48.,
                 row[1] + 10.,
                 14.5,
                 WHITE,
-                &host_label,
-                row[2] - 220.,
+                host,
+                row[2] - 224.,
             );
             if let Some(acc) = item.access.as_deref() {
-                let hw = p.measure(14.5, &host_label).min(row[2] - 240.);
+                let hw = p.measure(14.5, host).min(row[2] - 244.);
                 let acc_w = (p.measure(11.5, acc) + 18.).max(48.);
                 let acc_r = [row[0] + 58. + hw, row[1] + 9., acc_w, 20.];
                 let (abg, afg) = if acc == "Open" {
@@ -2500,7 +2558,7 @@ impl Layout {
             };
             p.text(row[0] + 48., row[1] + 32., 12.5, MUTED, &sub, row[2] - 160.);
 
-            let join_r = [row[0] + row[2] - 88., row[1] + 13., 76., 30.];
+            let join_r = [row[0] + row[2] - 92., row[1] + 12., 80., 32.];
             p.pill(join_r, if hovered { LIME_HOVER } else { LIME });
             p.text_centered(join_r, 13.5, NIGHT, "Join", true);
             sy += 66.;
@@ -2656,7 +2714,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.text_centered(hr, 13., WHITE, host_label, false);
+            p.text_centered(hr, 13., WHITE, host_label, true);
 
             bx -= 68.;
             let jr = [bx, y + 32., 60., 34.];
@@ -2668,7 +2726,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.text_centered(jr, 13., LIME, "Join", false);
+            p.text_centered(jr, 13., WHITE, "Join", true);
         }
 
         let text_x = self.left + 100.;
@@ -2684,8 +2742,10 @@ impl Layout {
         item: &crate::library::ActivityItem,
         y: f32,
         card_h: f32,
-        hover: Option<Hit>,
+        state: &MenuState<'_>,
     ) {
+        let avatars = state.avatars;
+        let hover = state.hover;
         let rect = [self.left, y, self.width, card_h];
         let hovered = hover == Some(Hit::OpenActivity(idx)) && item.url.is_some();
         p.card(rect, if hovered { CARD_HOVER } else { CARD_BG }, 16);
@@ -2710,32 +2770,39 @@ impl Layout {
         let action_w = if item.url.as_deref().is_some_and(|u| u.contains("#watch=")) {
             142.
         } else if item.url.is_some() {
-            84.
+            80.
         } else {
             0.
         };
         let text_w = (self.width - 36. - action_w).max(120.);
-        p.strong(self.left + 16., y + 40., 17., WHITE, &item.title, text_w);
+        p.strong(self.left + 16., y + 38., 17., WHITE, &item.title, text_w);
 
         if item.kind == "session" {
             let host = item.host.as_deref().unwrap_or("Host");
             let mut host_line = host.to_owned();
-            if item.host_badge.is_some() {
-                host_line.push_str(" ✓");
-            }
             if let Some(acc) = item.access.as_deref() {
                 host_line.push_str(&format!("  ·  {acc}"));
             }
-            p.placeholder(self.left + 16., y + 64., 18.);
+            let host_tex = item
+                .host_pubkey
+                .as_deref()
+                .and_then(|pk| avatars.get(pk).copied());
+            p.avatar(
+                host_tex,
+                self.left + 16.,
+                y + 62.,
+                22.,
+                item.host_badge.is_some(),
+            );
             p.text(
-                self.left + 40.,
+                self.left + 44.,
                 y + 65.,
                 13.,
                 LIME,
                 &host_line,
-                text_w - 24.,
+                text_w - 28.,
             );
-            p.text(self.left + 16., y + 85., 13., MUTED, &item.detail, text_w);
+            p.text(self.left + 16., y + 88., 13., MUTED, &item.detail, text_w);
         } else {
             p.text(self.left + 16., y + 66., 13.5, MUTED, &item.detail, text_w);
         }
@@ -2751,9 +2818,9 @@ impl Layout {
             };
             let btn = [
                 self.left + self.width - action_w - 14.,
-                y + (card_h - 34.) * 0.5,
+                y + (card_h - 32.) * 0.5,
                 action_w,
-                34.,
+                32.,
             ];
             let primary = item.kind == "session" && !is_watch;
             p.pill(
@@ -2938,6 +3005,7 @@ impl Layout {
         p: &mut Line<'_>,
         lib: &Library,
         mic: MicTestInfo<'_>,
+        avatars: &HashMap<String, u32>,
         hover: Option<Hit>,
         fullscreen: bool,
     ) {
@@ -2961,7 +3029,11 @@ impl Layout {
                 }
             },
             Profiles => {
-                p.placeholder(x, 170., 36.);
+                let acct_tex = prefs
+                    .account()
+                    .and_then(|a| iris_games::net::roster::pubkey_hex(&a.npub))
+                    .and_then(|hex| avatars.get(&hex).copied());
+                p.avatar(acct_tex, x, 170., 36., false);
                 p.strong(
                     x + 48.,
                     176.,
@@ -3130,7 +3202,9 @@ impl Layout {
                 Hit::SelectProfile(i) => {
                     let profile = &prefs.profiles[i];
                     let selected = prefs.selected.as_ref() == Some(&profile.npub);
-                    p.placeholder(left + 10., t + 7., 26.);
+                    let prof_tex = iris_games::net::roster::pubkey_hex(&profile.npub)
+                        .and_then(|hex| avatars.get(&hex).copied());
+                    p.avatar(prof_tex, left + 10., t + 7., 26., false);
                     p.text(left + 46., t + 10., 15., WHITE, &profile.name, width - 154.);
                     if selected {
                         p.center_icon([end - 44., t, 40., height], 20., Icon::Check, LIME);
@@ -3181,6 +3255,7 @@ impl Layout {
         &self,
         p: &mut Line<'_>,
         issue: &crate::library::SessionIssue,
+        avatars: &HashMap<String, u32>,
         hover: Option<Hit>,
     ) {
         let (x, w) = (self.left, self.width);
@@ -3196,24 +3271,24 @@ impl Layout {
             for (i, s) in issue.sessions.iter().enumerate() {
                 let top = 216. + i as f32 * 58.;
                 let row = [x, top, w, 48.];
-                p.card(
-                    row,
-                    if hover == Some(Hit::IssueSession(i)) {
-                        CARD_HOVER
-                    } else {
-                        CARD_BG
-                    },
-                    12,
-                );
+                let hovered = hover == Some(Hit::IssueSession(i));
+                p.card(row, if hovered { CARD_HOVER } else { CARD_BG }, 12);
+                let host_tex = s
+                    .host_pubkey
+                    .as_deref()
+                    .and_then(|pk| avatars.get(pk).copied());
+                p.avatar(host_tex, x + 12., top + 11., 26., s.host_badge.is_some());
                 p.text(
-                    x + 16.,
+                    x + 48.,
                     top + 14.,
-                    15.5,
+                    15.,
                     WHITE,
                     &format!("[{}] {}  ·  {}", i + 1, s.host, s.detail),
-                    w - 110.,
+                    (w - 148.).max(80.),
                 );
-                p.strong(right - 72., top + 14., 14.5, LIME, "Join", 60.);
+                let join_r = [right - 92., top + 8., 80., 32.];
+                p.pill(join_r, if hovered { LIME_HOVER } else { LIME });
+                p.text_centered(join_r, 13.5, NIGHT, "Join", true);
             }
         }
         let bar_y = if issue.sessions.is_empty() {
@@ -3221,32 +3296,7 @@ impl Layout {
         } else {
             228. + issue.sessions.len() as f32 * 58.
         };
-        for (hit, rect, label, primary) in [
-            (
-                Hit::IssueHost,
-                [x, bar_y, 210., 44.],
-                "Host open game  (H)",
-                true,
-            ),
-            (
-                Hit::IssueRetry,
-                [x + 222., bar_y, 140., 44.],
-                "Try again  (R)",
-                false,
-            ),
-            (
-                Hit::IssueSolo,
-                [x + 374., bar_y, 140., 44.],
-                "Play solo  (P)",
-                false,
-            ),
-            (
-                Hit::Home,
-                [x + 526., bar_y, 130., 44.],
-                "Library  (Esc)",
-                false,
-            ),
-        ] {
+        for (hit, rect, label, primary) in issue_action_rects(x, bar_y, w) {
             let bg = if primary {
                 if hover == Some(hit) { LIME_HOVER } else { LIME }
             } else if hover == Some(hit) {
@@ -3257,7 +3307,7 @@ impl Layout {
             p.pill(rect, bg);
             p.text_centered(
                 rect,
-                14.5,
+                14.,
                 if primary { NIGHT } else { WHITE },
                 label,
                 primary,
@@ -3355,7 +3405,7 @@ impl Layout {
                 LIME
             },
         );
-        p.text_centered(sub_r, 15., NIGHT, "Continue", true);
+        p.text_centered(sub_r, 15., NIGHT, "Join", true);
         let can_r = [cx + 188., cy + 178., 118., 40.];
         p.pill(
             can_r,
@@ -3426,6 +3476,7 @@ mod tests {
                         loading: None,
                         mic_test: Default::default(),
                         covers: &HashMap::new(),
+                        avatars: &HashMap::new(),
                         hover: None,
                         fullscreen: false,
                     },
@@ -3484,6 +3535,7 @@ mod tests {
                         loading: Some(&loading),
                         mic_test: Default::default(),
                         covers: &HashMap::new(),
+                        avatars: &HashMap::new(),
                         hover: None,
                         fullscreen,
                     },
@@ -3515,6 +3567,115 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn open_sessions_render_host_avatars_and_issue_buttons_fit_minimum_width() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+        let host_pk = "cd".repeat(32);
+        let avatar_tex = iris_games::renderer::PLAYER_FACE_BASE + 2;
+        let mut avatars = HashMap::new();
+        avatars.insert(host_pk.clone(), avatar_tex);
+
+        lib.view = ViewKind::Activity("session".into());
+        lib.activity.push(crate::library::ActivityItem {
+            kind: "session".into(),
+            title: "Star Catch".into(),
+            detail: "Open · 1/4 players".into(),
+            url: Some("https://games.iris.to/npub1a/star-catch/play#join=abc".into()),
+            expires: now_unix_sec() + 120,
+            host: Some("Sirius".into()),
+            host_pubkey: Some(host_pk.clone()),
+            host_avatar: None,
+            host_badge: Some("Following".into()),
+            access: Some("Open".into()),
+            players: Some(1),
+            max_players: Some(4),
+        });
+        let layout = Layout::new((1024, 680), &lib);
+        let frame = layout.frame(
+            &lib,
+            &font,
+            &MenuState {
+                mini: None,
+                loading: None,
+                mic_test: Default::default(),
+                covers: &HashMap::new(),
+                avatars: &avatars,
+                hover: None,
+                fullscreen: false,
+            },
+        );
+        assert!(
+            frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Sprite { texture, .. } if *texture == avatar_tex)),
+            "Open sessions tab must draw host avatar texture"
+        );
+        assert!(
+            frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "Join")),
+            "Open sessions tab must show Join CTA"
+        );
+
+        // Session issue buttons must fit cleanly without overflow or overlap at 680x460.
+        lib.report_session_issue(
+            "a".repeat(64),
+            "Star Catch".into(),
+            "https://games.iris.to/npub1a/star-catch".into(),
+            "#join=old".into(),
+            "Host disconnected".into(),
+        );
+        if let Some(issue) = lib.issue.as_mut() {
+            issue.loading = false;
+            issue.sessions.push(crate::library::OpenSession {
+                host: "Sirius".into(),
+                host_pubkey: Some(host_pk),
+                host_badge: Some("Following".into()),
+                host_avatar: None,
+                detail: "Open · 1/4 players".into(),
+                token: "#join=next".into(),
+            });
+        }
+        let narrow = Layout::new((680, 460), &lib);
+        for (i, &(target, [x, y, w, h])) in narrow.hits.iter().enumerate() {
+            assert!(
+                x >= 0. && y >= 0. && x + w <= narrow.win_w && y + h <= narrow.win_h,
+                "{target:?} out of bounds at 680x460: [{x}, {y}, {w}, {h}]"
+            );
+            for &(other, [a, b, c, d]) in &narrow.hits[..i] {
+                assert!(
+                    x >= a + c || y >= b + d || x + w <= a || y + h <= b,
+                    "{target:?} overlaps {other:?}"
+                );
+            }
+        }
+        let issue_frame = narrow.frame(
+            &lib,
+            &font,
+            &MenuState {
+                mini: None,
+                loading: None,
+                mic_test: Default::default(),
+                covers: &HashMap::new(),
+                avatars: &avatars,
+                hover: None,
+                fullscreen: false,
+            },
+        );
+        assert!(
+            issue_frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Sprite { texture, .. } if *texture == avatar_tex)),
+            "Session issue Open sessions must draw host avatar texture"
+        );
         Ok(())
     }
 }

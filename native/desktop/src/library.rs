@@ -38,7 +38,7 @@ pub struct Item {
     pub cover: Option<CoverImage>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ActivityItem {
     pub kind: String,
     pub title: String,
@@ -46,6 +46,8 @@ pub struct ActivityItem {
     pub url: Option<String>,
     pub expires: u64,
     pub host: Option<String>,
+    pub host_pubkey: Option<String>,
+    pub host_avatar: Option<Arc<iris_games::net::roster::Avatar>>,
     pub host_badge: Option<String>,
     pub access: Option<String>,
     pub players: Option<u64>,
@@ -102,6 +104,9 @@ pub struct Launch {
 
 pub struct OpenSession {
     pub host: String,
+    pub host_pubkey: Option<String>,
+    pub host_badge: Option<String>,
+    pub host_avatar: Option<Arc<iris_games::net::roster::Avatar>>,
     pub detail: String,
     pub token: String,
 }
@@ -337,6 +342,14 @@ fn parse_activity_items(data: &Value) -> Vec<ActivityItem> {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let host_pubkey = row["hostPubkey"]
+                .as_str()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase());
+            let host_avatar = row["hostAvatar"]
+                .as_str()
+                .and_then(iris_games::net::roster::Avatar::from_png_base64)
+                .map(Arc::new);
             let host_badge = row["hostBadge"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -354,6 +367,8 @@ fn parse_activity_items(data: &Value) -> Vec<ActivityItem> {
                 url,
                 expires,
                 host,
+                host_pubkey,
+                host_avatar,
                 host_badge,
                 access,
                 players,
@@ -1479,17 +1494,29 @@ impl Library {
                 {
                     continue;
                 }
-                let mut host = item["host"]
+                let host = item["host"]
                     .as_str()
                     .filter(|s| !s.is_empty())
                     .unwrap_or("Guest")
                     .to_owned();
-                if item["hostBadge"].is_string() {
-                    host.push_str(" ✓");
-                }
+                let host_pubkey = item["hostPubkey"]
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(|s| s.to_ascii_lowercase());
+                let host_badge = item["hostBadge"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let host_avatar = item["hostAvatar"]
+                    .as_str()
+                    .and_then(iris_games::net::roster::Avatar::from_png_base64)
+                    .map(Arc::new);
                 let detail = item["detail"].as_str().unwrap_or("Open").to_owned();
                 issue.sessions.push(OpenSession {
                     host,
+                    host_pubkey,
+                    host_badge,
+                    host_avatar,
                     detail,
                     token: parsed.token,
                 });

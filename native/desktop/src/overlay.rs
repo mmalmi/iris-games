@@ -14,7 +14,10 @@ use sdl3::{
     keyboard::{Mod, Scancode as Key},
     mouse::MouseButton,
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 #[derive(Default, Clone, Copy)]
 pub struct VoiceSnapshot {
@@ -35,6 +38,7 @@ pub struct HudContext<'a> {
     pub update: Option<&'a iris_games::game_watch::GameUpdateInfo>,
     pub show_floating_update: bool,
     pub updating: bool,
+    pub avatars: &'a HashMap<String, u32>,
 }
 
 // HUD colors are ABGR.
@@ -46,6 +50,8 @@ const INK: u32 = 0xff1a0d0b;
 const PANEL: u32 = 0xfa2a1816;
 const WHITE: u32 = 0xfffffafa;
 const MUTED: u32 = 0xffd8c6c2;
+const DANGER_FG: u32 = 0xff9386ff;
+const DANGER_BG: u32 = 0x2c7171f8;
 
 fn latency_color(rtt_ms: Option<u32>, direct: Option<bool>) -> u32 {
     if let Some(rtt) = rtt_ms {
@@ -109,6 +115,8 @@ pub enum Action {
     World,
     Join,
     Session(usize),
+    RefreshSessions,
+    Back,
     Pin,
     ShowPlayers,
     ToggleMutePeer(u16),
@@ -547,21 +555,9 @@ struct Painter<'a, 'b> {
 
 impl Line<'_> {
     pub(crate) fn portrait(&mut self, index: usize, player: &PlayerRow, x: f32, y: f32, side: f32) {
-        if player.avatar.is_some() && index < 64 {
-            self.sprite(
-                PLAYER_FACE_BASE + index as u32,
-                [x, y, side, side],
-                [0., 0., 1., 1.],
-                WHITE,
-            );
-        } else {
-            self.placeholder(x, y, side);
-        }
-        if player.checked {
-            let badge = [x + side - 9., y + side - 9., 11., 11.];
-            self.card(badge, 0xffed7629, 6);
-            self.center_icon(badge, 9., Icon::Check, WHITE);
-        }
+        let tex =
+            (player.avatar.is_some() && index < 64).then_some(PLAYER_FACE_BASE + index as u32);
+        self.avatar(tex, x, y, side, player.checked);
     }
 
     pub(crate) fn pill(&mut self, rect: [f32; 4], color: u32) {
@@ -594,12 +590,27 @@ impl Line<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonTone {
+    Normal,
+    Primary,
+    Danger,
+}
+
 impl Painter<'_, '_> {
-    fn button(&mut self, id: Action, rect: [f32; 4], text: &str, hint: &str, primary: bool) {
+    fn sidebar_button(
+        &mut self,
+        id: Action,
+        rect: [f32; 4],
+        text: &str,
+        hint: &str,
+        primary: bool,
+    ) {
         let [x, y, w, h] = rect;
         self.ui.hits.push((id, rect));
         let selected = id == self.ui.selected;
-        let active = id == Action::Page(self.ui.page);
+        let active = id == Action::Page(self.ui.page)
+            || (id == Action::Page(Page::Multiplayer) && self.ui.page == Page::Sessions);
         let icon = match id {
             Action::Resume => Some(Icon::Play),
             Action::Page(Page::Chat) => Some(Icon::Chat),
@@ -627,13 +638,7 @@ impl Painter<'_, '_> {
         if selected && !primary {
             self.p.pill([x + 4., y + 8., 4., h - 16.], LIME);
         }
-        let xpad = if icon.is_some() {
-            42.
-        } else if w <= 42. {
-            (w - 9.) * 0.5
-        } else {
-            14.
-        };
+        let xpad = if icon.is_some() { 42. } else { 14. };
         let size = if w < 170. {
             14.
         } else if icon.is_some() && w < 230. {
@@ -642,22 +647,15 @@ impl Painter<'_, '_> {
             16.
         };
         let top = self.p.text_top(y + h * 0.5, size);
+        let chevron = hint == ">";
         let hint_w = if hint.is_empty() {
             0.
+        } else if chevron {
+            24.
         } else {
             self.p.measure(13., hint) + 14.
         };
-        let fg = if primary {
-            INK
-        } else if id == Action::Leave {
-            0xff9386ff
-        } else {
-            WHITE
-        };
-        if icon.is_none() && hint.is_empty() {
-            self.p.text_centered(rect, size, fg, text, true);
-            return;
-        }
+        let fg = if primary { INK } else { WHITE };
         if let Some(symbol) = icon {
             self.p.center_icon([x + 12., y, 20., h], 20., symbol, fg);
         }
@@ -670,7 +668,14 @@ impl Painter<'_, '_> {
         }
         self.p
             .strong(x + xpad, top, size, fg, text, w - xpad - hint_w - 6.);
-        if !hint.is_empty() {
+        if chevron {
+            self.p.center_icon(
+                [x + w - 28., y, 20., h],
+                12.,
+                Icon::Forward,
+                if primary { INK } else { MUTED },
+            );
+        } else if !hint.is_empty() {
             self.p.text(
                 x + w - hint_w,
                 self.p.text_top(y + h * 0.5, 13.),
@@ -680,6 +685,155 @@ impl Painter<'_, '_> {
                 hint_w,
             );
         }
+    }
+
+    fn button(&mut self, id: Action, rect: [f32; 4], text: &str, hint: &str, primary: bool) {
+        let tone = if primary {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Normal
+        };
+        self.panel_button(id, rect, text, hint, None, tone);
+    }
+
+    fn panel_button(
+        &mut self,
+        id: Action,
+        rect: [f32; 4],
+        text: &str,
+        hint: &str,
+        icon: Option<Icon>,
+        tone: ButtonTone,
+    ) {
+        let [x, y, w, h] = rect;
+        self.ui.hits.push((id, rect));
+        let selected = id == self.ui.selected;
+        let bg = match tone {
+            ButtonTone::Primary => LIME,
+            ButtonTone::Danger => {
+                if selected {
+                    0x66544f80
+                } else {
+                    DANGER_BG
+                }
+            }
+            ButtonTone::Normal => {
+                if selected {
+                    0x66544f80
+                } else {
+                    0x19ffffff
+                }
+            }
+        };
+        self.p.pill(rect, bg);
+        if selected && tone != ButtonTone::Primary {
+            self.p.pill([x + 4., y + 7., 4., (h - 14.).max(8.)], LIME);
+        }
+        let fg = match tone {
+            ButtonTone::Primary => INK,
+            ButtonTone::Danger => DANGER_FG,
+            ButtonTone::Normal => WHITE,
+        };
+        let size = if h <= 30. || w < 150. {
+            13.5
+        } else if w < 210. {
+            14.5
+        } else {
+            15.
+        };
+        if hint.is_empty() {
+            if let Some(symbol) = icon {
+                let icon_size = if h <= 32. { 15. } else { 16. };
+                let avail = (w - 36.).max(0.);
+                let tw = self.p.measure(size, text).min(avail);
+                let left = x + (w - tw - icon_size - 8.) * 0.5;
+                self.p
+                    .center_icon([left, y, icon_size, h], icon_size, symbol, fg);
+                self.p.strong(
+                    left + icon_size + 8.,
+                    self.p.text_top(y + h * 0.5, size),
+                    size,
+                    fg,
+                    text,
+                    avail,
+                );
+            } else {
+                self.p.text_centered(rect, size, fg, text, true);
+            }
+            return;
+        }
+        let chevron = hint == ">";
+        let xpad = if icon.is_some() { 38. } else { 14. };
+        let hint_w = if chevron {
+            24.
+        } else {
+            self.p.measure(13., hint) + 14.
+        };
+        if let Some(symbol) = icon {
+            self.p.center_icon([x + 12., y, 18., h], 16., symbol, fg);
+        }
+        self.p.strong(
+            x + xpad,
+            self.p.text_top(y + h * 0.5, size),
+            size,
+            fg,
+            text,
+            (w - xpad - hint_w - 6.).max(20.),
+        );
+        if chevron {
+            self.p.center_icon(
+                [x + w - 28., y, 20., h],
+                12.,
+                Icon::Forward,
+                if tone == ButtonTone::Primary {
+                    INK
+                } else {
+                    MUTED
+                },
+            );
+        } else {
+            self.p.text(
+                x + w - hint_w,
+                self.p.text_top(y + h * 0.5, 13.),
+                13.,
+                if tone == ButtonTone::Primary {
+                    INK
+                } else {
+                    MUTED
+                },
+                hint,
+                hint_w,
+            );
+        }
+    }
+
+    fn setting_row(&mut self, id: Action, rect: [f32; 4], label: &str, value: &str) {
+        let [x, y, w, h] = rect;
+        self.ui.hits.push((id, rect));
+        let selected = id == self.ui.selected;
+        self.p.pill(rect, if selected { 0x66544f80 } else { 0x19ffffff });
+        if selected {
+            self.p.pill([x + 4., y + 7., 4., (h - 14.).max(8.)], LIME);
+        }
+        let vw = self.p.measure(14., value).min((w - 130.).max(40.));
+        self.p.strong(
+            x + 14.,
+            self.p.text_top(y + h * 0.5, 14.5),
+            14.5,
+            WHITE,
+            label,
+            (w - vw - 52.).max(40.),
+        );
+        self.p.strong(
+            x + w - vw - 30.,
+            self.p.text_top(y + h * 0.5, 14.),
+            14.,
+            LIME,
+            value,
+            vw + 2.,
+        );
+        self.p
+            .center_icon([x + w - 28., y, 20., h], 12., Icon::Forward, MUTED);
     }
 
     fn controls(&mut self, [x, y, w, h]: [f32; 4], sensitivity: Option<f32>) {
@@ -809,7 +963,7 @@ impl Painter<'_, '_> {
             "",
             prefs.voice_speak,
         );
-        self.button(
+        self.panel_button(
             Action::VoiceListen,
             [x + bw + gap, top, bw, 30.],
             if prefs.voice_listen {
@@ -818,7 +972,12 @@ impl Painter<'_, '_> {
                 "Voice muted"
             },
             "",
-            false,
+            None,
+            if prefs.voice_listen {
+                ButtonTone::Normal
+            } else {
+                ButtonTone::Danger
+            },
         );
         self.button(
             Action::MicMode,
@@ -984,10 +1143,93 @@ impl Painter<'_, '_> {
         status: Option<&Status>,
         lib: &Library,
         local_talking: bool,
+        avatars: &HashMap<String, u32>,
     ) {
         use Action::*;
         let left = x;
         let right = x + w;
+        if status.is_none() && self.ui.page == crate::overlay::Page::Sessions {
+            let loading = lib.issue.as_ref().is_some_and(|i| i.loading);
+            self.p.strong(x, y, 22., WHITE, "Open sessions", w - 108.);
+            self.panel_button(
+                RefreshSessions,
+                [right - 100., y - 3., 100., 32.],
+                if loading { "Checking…" } else { "Refresh" },
+                "",
+                None,
+                ButtonTone::Normal,
+            );
+            let mut top = y + 42.;
+            let bottom = y + h - 38.;
+            if let Some(issue) = &lib.issue {
+                if issue.sessions.is_empty() {
+                    self.p.text(
+                        x,
+                        top + 4.,
+                        14.5,
+                        MUTED,
+                        if issue.loading {
+                            "Looking for open sessions…"
+                        } else {
+                            "No open sessions right now."
+                        },
+                        w,
+                    );
+                } else {
+                    let max_rows = ((bottom - 8. - top) / 58.).floor().max(1.) as usize;
+                    for (i, s) in issue.sessions.iter().take(max_rows).enumerate() {
+                        let rect = [x, top, w, 50.];
+                        let id = Session(i);
+                        self.ui.hits.push((id, rect));
+                        let selected = id == self.ui.selected;
+                        self.p.card(rect, if selected { 0x66544f80 } else { 0x19ffffff }, 12);
+                        if selected {
+                            self.p.pill([x + 4., top + 8., 4., 34.], LIME);
+                        }
+                        let host_tex = s
+                            .host_pubkey
+                            .as_deref()
+                            .and_then(|pk| avatars.get(pk).copied());
+                        self.p.avatar(
+                            host_tex,
+                            x + 12.,
+                            top + 12.,
+                            26.,
+                            s.host_badge.is_some(),
+                        );
+                        self.p.strong(
+                            x + 48.,
+                            top + 8.,
+                            14.5,
+                            WHITE,
+                            &s.host,
+                            (w - 140.).max(60.),
+                        );
+                        self.p.text(
+                            x + 48.,
+                            top + 28.,
+                            12.5,
+                            MUTED,
+                            &s.detail,
+                            (w - 140.).max(60.),
+                        );
+                        let join_r = [right - 84., top + 9., 74., 32.];
+                        self.p.pill(join_r, LIME);
+                        self.p.text_centered(join_r, 13.5, INK, "Join", true);
+                        top += 58.;
+                    }
+                }
+            }
+            self.panel_button(
+                Back,
+                [x, bottom, w, 38.],
+                "Back",
+                "",
+                Some(Icon::Back),
+                ButtonTone::Normal,
+            );
+            return;
+        }
         self.p.strong(
             x,
             y,
@@ -1000,12 +1242,15 @@ impl Painter<'_, '_> {
             "Multiplayer",
             if status.is_some() { w - 258. } else { w },
         );
-        let mut top = y + 42.;
-        let row = |y| [left, y, w, 38.];
+        let compact_panel = h < 330.;
+        let btn_h = if compact_panel { 36. } else { 38. };
+        let stride = if compact_panel { 43. } else { 46. };
+        let mut top = y + if compact_panel { 34. } else { 42. };
+        let row = |y| [left, y, w, btn_h];
         if let Some(status) = status {
             self.button(
                 ShowPlayers,
-                [right - 252., y - 4., 119., 35.],
+                [right - 252., y - 4., 120., 34.],
                 if lib.settings.prefs.show_players {
                     "Hide players"
                 } else {
@@ -1016,14 +1261,14 @@ impl Painter<'_, '_> {
             );
             self.button(
                 Pin,
-                [right - 127., y - 4., 127., 35.],
+                [right - 124., y - 4., 124., 34.],
                 if self.ui.pinned {
-                    "Unpin session"
+                    "Pinned"
                 } else {
                     "Pin session"
                 },
                 "",
-                false,
+                self.ui.pinned,
             );
             self.p.text(
                 x,
@@ -1033,24 +1278,23 @@ impl Painter<'_, '_> {
                 "Play continues while the overlay is open.",
                 w,
             );
-            top += 32.;
+            top += 30.;
             let hosting = !status.world && status.role == 1;
-            if hosting {
+            if hosting && self.ui.max > 2 {
                 self.p
                     .text(x, top + 8., 15., WHITE, "Max players", w - 160.);
-                self.button(Limit(-1), [right - 164., top, 38., 34.], "-", "", false);
-                self.p.strong(
-                    right - 111.,
-                    top + 8.,
+                self.button(Limit(-1), [right - 160., top, 36., 34.], "-", "", false);
+                self.p.text_centered(
+                    [right - 120., top, 80., 34.],
                     15.,
                     WHITE,
                     &format!("{} / {}", status.max_players, self.ui.max),
-                    72.,
+                    true,
                 );
-                self.button(Limit(1), [right - 38., top, 38., 34.], "+", "", false);
-                top += 50.;
+                self.button(Limit(1), [right - 36., top, 36., 34.], "+", "", false);
+                top += 46.;
             }
-            let rows = ((y + h - top - 48.) / 32.).floor().max(1.) as usize;
+            let rows = ((y + h - top - 46.) / 32.).floor().max(1.) as usize;
             let end = self.ui.players.len().saturating_sub(rows);
             self.ui.offset = self.ui.offset.min(end);
             let start = self.ui.offset;
@@ -1083,24 +1327,30 @@ impl Painter<'_, '_> {
                     );
                 if !is_self {
                     if hosting && peer_id > 0 {
-                        let kw = 48.;
+                        let kw = 52.;
                         end_x -= kw + 6.;
-                        self.button(
+                        self.panel_button(
                             KickPeer(peer_id),
                             [end_x, t - 2., kw, 28.],
                             "Kick",
                             "",
-                            false,
+                            None,
+                            ButtonTone::Danger,
                         );
                     }
-                    let mw = if peer_muted { 60. } else { 52. };
+                    let mw = if peer_muted { 62. } else { 54. };
                     end_x -= mw + 6.;
-                    self.button(
+                    self.panel_button(
                         ToggleMutePeer(peer_id),
                         [end_x, t - 2., mw, 28.],
                         if peer_muted { "Muted" } else { "Mute" },
                         "",
-                        peer_muted,
+                        None,
+                        if peer_muted {
+                            ButtonTone::Danger
+                        } else {
+                            ButtonTone::Normal
+                        },
                     );
                 }
                 if is_host {
@@ -1151,50 +1401,28 @@ impl Painter<'_, '_> {
                     false,
                 );
             }
-            let bottom = y + h - 40.;
+            let bottom = y + h - btn_h;
             if hosting {
                 let half = (w - 8.) * 0.5;
-                self.button(Leave, [x, bottom, half, 38.], "Stop hosting", "", false);
-                self.button(
+                self.panel_button(
+                    Leave,
+                    [x, bottom, half, btn_h],
+                    "Stop hosting",
+                    "",
+                    None,
+                    ButtonTone::Danger,
+                );
+                self.panel_button(
                     Solo,
-                    [right - half, bottom, half, 38.],
+                    [right - half, bottom, half, btn_h],
                     "Play solo",
                     "",
-                    false,
+                    None,
+                    ButtonTone::Danger,
                 );
             } else {
-                self.button(Solo, row(bottom), "Play solo", "", false);
+                self.panel_button(Solo, row(bottom), "Play solo", "", None, ButtonTone::Danger);
             }
-            return;
-        }
-        if self.ui.page == crate::overlay::Page::Sessions {
-            if let Some(issue) = &lib.issue {
-                if issue.sessions.is_empty() {
-                    self.p.text(
-                        x,
-                        top,
-                        15.,
-                        MUTED,
-                        if issue.loading {
-                            "Looking for sessions…"
-                        } else {
-                            "No open sessions right now."
-                        },
-                        w,
-                    );
-                }
-                for (i, s) in issue.sessions.iter().enumerate() {
-                    self.button(Session(i), row(top), &s.host, "Join", false);
-                    top += 46.;
-                }
-            }
-            self.button(
-                Page(crate::overlay::Page::Multiplayer),
-                row(y + h - 40.),
-                "Back",
-                "",
-                false,
-            );
             return;
         }
         if self.ui.host {
@@ -1204,40 +1432,68 @@ impl Painter<'_, '_> {
                 iris_games::net::Access::Follows => "People you follow",
                 iris_games::net::Access::Fof => "Friends of friends",
             };
-            self.button(
-                Access,
+            self.setting_row(Access, row(top), "Access", access);
+            top += stride;
+            if self.ui.max > 2 {
+                let step_h = if compact_panel { 32. } else { 34. };
+                self.p.text(
+                    x + 14.,
+                    self.p.text_top(top + step_h * 0.5, 14.5),
+                    14.5,
+                    WHITE,
+                    "Max players",
+                    w - 176.,
+                );
+                self.button(Limit(-1), [right - 160., top, 36., step_h], "-", "", false);
+                self.p.text_centered(
+                    [right - 120., top, 80., step_h],
+                    14.5,
+                    WHITE,
+                    &format!("{} / {}", self.ui.limit, self.ui.max),
+                    true,
+                );
+                self.button(Limit(1), [right - 36., top, 36., step_h], "+", "", false);
+                top += step_h + if compact_panel { 8. } else { 10. };
+            }
+            self.panel_button(
+                Host,
                 row(top),
-                &format!("Access    ·    {access}"),
-                "Change",
-                false,
+                "Host online",
+                "",
+                Some(Icon::People),
+                ButtonTone::Primary,
             );
-            top += 48.;
-            self.p
-                .text(x + 12., top + 8., 15., WHITE, "Max players", w - 160.);
-            self.button(Limit(-1), [right - 164., top, 38., 34.], "-", "", false);
-            self.p.strong(
-                right - 111.,
-                top + 8.,
-                15.,
-                WHITE,
-                &format!("{} / {}", self.ui.limit, self.ui.max),
-                72.,
-            );
-            self.button(Limit(1), [right - 38., top, 38., 34.], "+", "", false);
-            top += 47.;
-            self.button(Host, row(top), "Host online", "", true);
-            top += 46.;
+            top += stride;
         }
-        self.button(World, row(top), "Create shared world", "", !self.ui.host);
-        top += 46.;
-        self.button(Join, row(top), "Join from clipboard", "", false);
-        top += 46.;
-        self.button(
+        self.panel_button(
+            World,
+            row(top),
+            "Create shared world",
+            "",
+            Some(Icon::Globe),
+            if self.ui.host {
+                ButtonTone::Normal
+            } else {
+                ButtonTone::Primary
+            },
+        );
+        top += stride;
+        self.panel_button(
+            Join,
+            row(top),
+            "Join from clipboard",
+            "",
+            Some(Icon::Link),
+            ButtonTone::Normal,
+        );
+        top += stride;
+        self.panel_button(
             Page(crate::overlay::Page::Sessions),
             row(top),
             "Open sessions",
-            ">",
-            false,
+            "",
+            Some(Icon::People),
+            ButtonTone::Normal,
         );
     }
 }
@@ -1384,7 +1640,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             actions.push((Action::SocialGraph, title, "Public keys, names & links"));
         }
         actions.push((Action::Page(Page::Controls), "Controls", "C"));
-        actions.push((Action::Messages, "Messages", "F7"));
+        actions.push((Action::Messages, "Friends", "F7"));
         if !game.link.is_empty() {
             actions.push((Action::Browser, "Open in browser", ""));
         }
@@ -1434,7 +1690,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 painter.p.rect([margin, top + 2., side, 1.], 0x25ffffff);
                 top += if compact { 8. } else { 14. };
             }
-            painter.button(
+            painter.sidebar_button(
                 action,
                 [margin, top, side, stride - 4.],
                 title,
@@ -1536,11 +1792,11 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                     125. + (painter.ui.controls.len().div_ceil(columns) as f32) * 30.
                         + if game.capture { 61. } else { 0. }
                 }
-                Page::Sessions => 300.,
+                Page::Sessions => 340.,
                 _ => match status {
                     Some(s) => (228. + count(s) as f32 * 32.).max(260.),
-                    None if painter.ui.host => 382.,
-                    _ => 270.,
+                    None if painter.ui.host => 372.,
+                    _ => 260.,
                 },
             }
             .min((h - content_top - if compact { 14. } else { 62. }).max(180.));
@@ -1555,7 +1811,7 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             } else if page == Page::Chat {
                 painter.session_chat(area, lib, ctx.voice, ctx.voice_error);
             } else {
-                painter.multiplayer(area, status, lib, ctx.voice.local_talking);
+                painter.multiplayer(area, status, lib, ctx.voice.local_talking, ctx.avatars);
             }
         }
         p = painter.p;
@@ -2107,6 +2363,18 @@ impl Game {
                     page
                 });
             }
+            Action::Back => {
+                self.ui.show(Page::Multiplayer);
+            }
+            Action::RefreshSessions => {
+                lib.report_session_issue(
+                    self.id.clone(),
+                    self.title.clone(),
+                    self.link.clone(),
+                    String::new(),
+                    String::new(),
+                );
+            }
             Action::Copy => self.copy_invite(video),
             Action::Browser => {
                 let url = iris_games::address::normalize_stored_link(&self.link)
@@ -2385,6 +2653,7 @@ mod tests {
                         update: Some(&sample_update),
                         show_floating_update: false,
                         updating: false,
+                        avatars: &HashMap::new(),
                     },
                 );
                 assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Resume));
@@ -2450,6 +2719,7 @@ mod tests {
                     update: None,
                     show_floating_update: false,
                     updating: false,
+                    avatars: &HashMap::new(),
                 },
             );
             assert!(
@@ -2579,6 +2849,7 @@ mod tests {
                 update: None,
                 show_floating_update: false,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2610,6 +2881,7 @@ mod tests {
                 update: None,
                 show_floating_update: false,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(!game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2637,6 +2909,7 @@ mod tests {
                 update: None,
                 show_floating_update: false,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Copy));
@@ -2670,6 +2943,7 @@ mod tests {
                 update: None,
                 show_floating_update: false,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(matches!(game.frame.hud[1],Hud::Clip {xywh} if xywh==[0.;4]));
@@ -2715,6 +2989,7 @@ mod tests {
                 update: Some(&sample_update),
                 show_floating_update: true,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(
@@ -2750,6 +3025,7 @@ mod tests {
                 update: None,
                 show_floating_update: false,
                 updating: false,
+                avatars: &HashMap::new(),
             },
         );
         assert!(
@@ -2763,6 +3039,89 @@ mod tests {
         assert!(!game.ui.show_slow_banner(Some(Duration::from_secs(5))));
         game.ui.clear_slow_snooze();
         assert!(game.ui.show_slow_banner(Some(Duration::from_secs(5))));
+
+        // Page::Sessions shows host avatars, Refresh, Join, and distinct Action::Back without overlaps.
+        let host_pk = "ef".repeat(32);
+        let host_tex = PLAYER_FACE_BASE + 5;
+        let mut avatars = HashMap::new();
+        avatars.insert(host_pk.clone(), host_tex);
+        lib.report_session_issue(
+            game.id.clone(),
+            game.title.clone(),
+            game.link.clone(),
+            String::new(),
+            String::new(),
+        );
+        if let Some(issue) = lib.issue.as_mut() {
+            issue.loading = false;
+            issue.sessions.push(crate::library::OpenSession {
+                host: "Sirius".into(),
+                host_pubkey: Some(host_pk),
+                host_badge: Some("Following".into()),
+                host_avatar: None,
+                detail: "Open · 1/4 players".into(),
+                token: "#join=tok".into(),
+            });
+        }
+        for size in [(680, 460), (1024, 680)] {
+            game.overlay(Page::Sessions);
+            game.frame.clear();
+            draw(
+                &mut game,
+                &lib,
+                size,
+                &font,
+                HudContext {
+                    status: None,
+                    fullscreen: false,
+                    focused: true,
+                    locked: false,
+                    slow_banner: false,
+                    voice: VoiceSnapshot::default(),
+                    voice_error: None,
+                    update: None,
+                    show_floating_update: false,
+                    updating: false,
+                    avatars: &avatars,
+                },
+            );
+            assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Back));
+            assert!(
+                game.ui
+                    .hits
+                    .iter()
+                    .any(|(id, _)| *id == Action::RefreshSessions)
+            );
+            assert!(game.ui.hits.iter().any(|(id, _)| *id == Action::Session(0)));
+            assert_eq!(
+                game.ui
+                    .hits
+                    .iter()
+                    .filter(|(id, _)| *id == Action::Page(Page::Multiplayer))
+                    .count(),
+                1,
+                "Back must not duplicate sidebar Action::Page(Page::Multiplayer)"
+            );
+            assert!(
+                game.frame
+                    .hud
+                    .iter()
+                    .any(|h| matches!(h, Hud::Sprite { texture, .. } if *texture == host_tex)),
+                "Overlay Open sessions must draw host avatar texture"
+            );
+            for (i, &(id, [x, y, w, h])) in game.ui.hits.iter().enumerate() {
+                assert!(
+                    x >= 0. && y >= 0. && x + w <= size.0 as f32 && y + h <= size.1 as f32,
+                    "{id:?} outside {size:?}"
+                );
+                for &(other, [a, b, c, d]) in &game.ui.hits[..i] {
+                    assert!(
+                        x >= a + c || y >= b + d || x + w <= a || y + h <= b,
+                        "{id:?} overlaps {other:?}"
+                    );
+                }
+            }
+        }
         Ok(())
     }
 }

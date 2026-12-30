@@ -9,7 +9,7 @@ use base64::{
 use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use image::{ImageFormat, ImageReader};
-use nostr::{EventId, PublicKey, Timestamp};
+use nostr::{EventId, PublicKey, Timestamp, nips::nip19::FromBech32};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -22,6 +22,23 @@ pub const SIDE: u32 = 48;
 pub struct Avatar {
     pub rgba: Vec<u8>,
     png: String,
+}
+
+impl Avatar {
+    pub fn png(&self) -> &str {
+        &self.png
+    }
+
+    pub fn from_png_base64(encoded: &str) -> Option<Self> {
+        if encoded.len() > 96 * 1024 {
+            return None;
+        }
+        let bytes = STANDARD.decode(encoded).ok()?;
+        if bytes.len() > 65536 {
+            return None;
+        }
+        decode(&bytes)
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -480,6 +497,280 @@ fn resolve_inline_peer_tokens(text: &str, lookup: &dyn Fn(u16) -> Option<String>
     out
 }
 
+pub(crate) fn avatar_http_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent(concat!("Iris Games/", env!("CARGO_PKG_VERSION")))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()
+}
+
+fn parse_pubkey(raw: &str) -> Option<PublicKey> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        PublicKey::from_hex(trimmed).ok()
+    } else if trimmed.starts_with("npub1") {
+        PublicKey::from_bech32(trimmed).ok()
+    } else {
+        None
+    }
+}
+
+pub fn pubkey_hex(raw: &str) -> Option<String> {
+    parse_pubkey(raw).map(|k| k.to_hex())
+}
+
+/// Host-side Nostr kind-0 display-name and avatar cache shared by Friends,
+/// Open sessions, and Settings profile views. Never exposes profile data to games.
+pub struct ProfileCache {
+    offline: bool,
+    cache: Arc<Mutex<Cache>>,
+    failed_sources: Arc<Mutex<HashMap<PublicKey, (String, Instant)>>>,
+}
+
+impl ProfileCache {
+    pub fn new(offline: bool) -> Self {
+        Self {
+            offline,
+            cache: Default::default(),
+            failed_sources: Default::default(),
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.cache.lock().unwrap().revision
+    }
+
+    pub fn pending(&self) -> bool {
+        self.cache.lock().unwrap().fetching
+    }
+
+    pub fn avatar_for(&self, raw_key: &str) -> Option<Arc<Avatar>> {
+        let key = parse_pubkey(raw_key)?;
+        self.cache
+            .lock()
+            .unwrap()
+            .profiles
+            .get(&key)
+            .and_then(|p| p.avatar.clone())
+    }
+
+    pub fn name_for(&self, raw_key: &str) -> Option<String> {
+        let key = parse_pubkey(raw_key)?;
+        self.cache
+            .lock()
+            .unwrap()
+            .profiles
+            .get(&key)
+            .and_then(|p| p.name.clone())
+    }
+
+    pub fn seed_avatar(&self, raw_key: &str, avatar: Arc<Avatar>) {
+        let Some(key) = parse_pubkey(raw_key) else {
+            return;
+        };
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(existing) = cache.profiles.get_mut(&key) {
+            if existing.avatar.is_none() {
+                existing.avatar = Some(avatar);
+                cache.revision = cache.revision.saturating_add(1);
+            }
+            return;
+        }
+        if cache.profiles.len() >= MAX_CACHED_PROFILES {
+            let keep: std::collections::HashSet<PublicKey> =
+                cache.authors.iter().copied().collect();
+            cache.profiles.retain(|k, _| keep.contains(k));
+        }
+        cache.profiles.insert(
+            key,
+            Profile {
+                version: (
+                    Timestamp::from_secs(0),
+                    std::cmp::Reverse(EventId::all_zeros()),
+                ),
+                name: None,
+                source: None,
+                avatar: Some(avatar),
+            },
+        );
+        cache.revision = cache.revision.saturating_add(1);
+    }
+
+    pub fn ensure_pubkeys<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+        let parsed: Vec<PublicKey> = keys.into_iter().filter_map(parse_pubkey).collect();
+        self.ensure_keys(parsed);
+    }
+
+    pub fn ensure_keys(&self, keys: impl IntoIterator<Item = PublicKey>) {
+        if self.offline {
+            return;
+        }
+        let mut authors: Vec<PublicKey> = keys.into_iter().collect();
+        authors.sort_unstable();
+        authors.dedup();
+        authors.truncate(MAX_CACHED_PROFILES);
+        if authors.is_empty() {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap();
+        let has_new_author = authors.iter().any(|a| !cache.authors.contains(a));
+        if cache.fetching {
+            if has_new_author {
+                let pending = cache.pending_authors.get_or_insert_with(Vec::new);
+                pending.extend(authors);
+                pending.sort_unstable();
+                pending.dedup();
+                pending.truncate(MAX_CACHED_PROFILES);
+            }
+            return;
+        }
+        let has_uncached = authors.iter().any(|a| !cache.profiles.contains_key(a));
+        let retry_interval = if has_uncached {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(120)
+        };
+        let due = has_new_author || cache.last.is_none_or(|t| t.elapsed() >= retry_interval);
+        if !due {
+            return;
+        }
+        let batch: Vec<PublicKey> = if has_new_author {
+            authors
+                .iter()
+                .copied()
+                .filter(|a| !cache.authors.contains(a))
+                .collect()
+        } else {
+            authors.clone()
+        };
+        if batch.is_empty() {
+            return;
+        }
+        cache.fetching = true;
+        cache.last = Some(Instant::now());
+        for &a in &authors {
+            if !cache.authors.contains(&a) {
+                cache.authors.push(a);
+            }
+        }
+        if cache.authors.len() > MAX_CACHED_PROFILES {
+            let excess = cache.authors.len() - MAX_CACHED_PROFILES;
+            cache.authors.drain(..excess);
+        }
+        if cache.profiles.len() > MAX_CACHED_PROFILES {
+            let keep: std::collections::HashSet<PublicKey> =
+                cache.authors.iter().copied().collect();
+            cache.profiles.retain(|k, _| keep.contains(k));
+        }
+        let shared = self.cache.clone();
+        let failed = self.failed_sources.clone();
+        let spawned = std::thread::Builder::new()
+            .name("iris-avatars".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    shared.lock().unwrap().fetching = false;
+                    return;
+                };
+                let mut current = batch;
+                loop {
+                    rt.block_on(refresh_profile_cache(&shared, &failed, &current));
+                    let next = {
+                        let mut guard = shared.lock().unwrap();
+                        let pending = guard.pending_authors.take();
+                        if let Some(mut next_authors) = pending {
+                            next_authors.retain(|a| !guard.authors.contains(a));
+                            if !next_authors.is_empty() {
+                                for &a in &next_authors {
+                                    guard.authors.push(a);
+                                }
+                                if guard.authors.len() > MAX_CACHED_PROFILES {
+                                    let excess = guard.authors.len() - MAX_CACHED_PROFILES;
+                                    guard.authors.drain(..excess);
+                                }
+                                Some(next_authors)
+                            } else {
+                                guard.fetching = false;
+                                None
+                            }
+                        } else {
+                            guard.fetching = false;
+                            None
+                        }
+                    };
+                    match next {
+                        Some(next_authors) => current = next_authors,
+                        None => break,
+                    }
+                }
+            });
+        if spawned.is_err() {
+            cache.fetching = false;
+        }
+    }
+}
+
+async fn refresh_profile_cache(
+    shared: &Mutex<Cache>,
+    failed_sources: &Mutex<HashMap<PublicKey, (String, Instant)>>,
+    authors: &[PublicKey],
+) {
+    let events = query_social_lists(authors, &[0]).await;
+    let pending = {
+        let mut cache = shared.lock().unwrap();
+        cache.update(events);
+        let failed = failed_sources.lock().unwrap();
+        let now = Instant::now();
+        authors
+            .iter()
+            .filter_map(|k| {
+                let p = cache.profiles.get(k)?;
+                if p.avatar.is_some() {
+                    return None;
+                }
+                let url = p.source.clone()?;
+                if failed.get(k).is_some_and(|(u, at)| {
+                    *u == url && now.duration_since(*at) < Duration::from_secs(300)
+                }) {
+                    return None;
+                }
+                Some((*k, url))
+            })
+            .collect::<Vec<_>>()
+    };
+    if pending.is_empty() {
+        return;
+    }
+    let Some(client) = avatar_http_client() else {
+        return;
+    };
+    let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
+        let client = &client;
+        async move {
+            if let Some(avatar) = download_avatar(client, &url).await {
+                failed_sources.lock().unwrap().remove(&key);
+                let mut guard = shared.lock().unwrap();
+                if let Some(p) = guard.profiles.get_mut(&key) {
+                    p.avatar = Some(Arc::new(avatar));
+                    guard.revision = guard.revision.saturating_add(1);
+                }
+            } else {
+                let mut failed = failed_sources.lock().unwrap();
+                if failed.len() >= MAX_CACHED_PROFILES {
+                    failed.clear();
+                }
+                failed.insert(key, (url, Instant::now()));
+            }
+        }
+    });
+    let _ = tokio::time::timeout(Duration::from_secs(12), work).await;
+}
+
 async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
     let events = query_social_lists(authors, &[0]).await;
     let pending = {
@@ -495,19 +786,13 @@ async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
     if pending.is_empty() {
         return;
     }
-    let Ok(client) = reqwest::Client::builder()
-        .user_agent(concat!("Iris Games/", env!("CARGO_PKG_VERSION")))
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
+    let Some(client) = avatar_http_client() else {
         return;
     };
     let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
         let client = &client;
         async move {
-            if let Some(avatar) = download(client, &url).await {
+            if let Some(avatar) = download_avatar(client, &url).await {
                 let mut guard = shared.lock().unwrap();
                 if let Some(p) = guard.profiles.get_mut(&key) {
                     p.avatar = Some(Arc::new(avatar));
@@ -521,8 +806,9 @@ async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
 
 // Same public client defaults as @iris/svelte-ui/src/imgproxy.ts. A profile
 // supplies only the encoded image source, never our HTTP destination.
-fn proxy_url(source: &str) -> Option<String> {
-    if source.len() > 2048 || source.chars().any(char::is_control) {
+pub(crate) fn proxy_url(source: &str) -> Option<String> {
+    let source = source.trim();
+    if source.is_empty() || source.len() > 2048 || source.chars().any(char::is_control) {
         return None;
     }
     let url = url::Url::parse(source).ok()?;
@@ -552,7 +838,7 @@ fn proxy_url(source: &str) -> Option<String> {
     Some(format!("https://imgproxy.iris.to/{signature}{path}"))
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Option<Avatar> {
+pub(crate) async fn download_avatar(client: &reqwest::Client, url: &str) -> Option<Avatar> {
     let mut response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
@@ -958,7 +1244,35 @@ mod tests {
             cache.update(vec![ev]);
             let prof = cache.profiles.get(&second.public_key()).unwrap();
             assert_eq!(prof.name.as_deref(), Some("ImgUser"));
-            assert!(prof.source.as_deref().is_some_and(|s| s.starts_with("https://imgproxy.iris.to/")));
+            assert!(
+                prof.source
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("https://imgproxy.iris.to/"))
+            );
         }
+    }
+
+    #[test]
+    fn profile_cache_seeds_roundtrips_base64_avatar_and_matches_hex_or_npub() {
+        use nostr::nips::nip19::ToBech32;
+        let keys = Keys::generate();
+        let hex = keys.public_key().to_hex();
+        let npub = keys.public_key().to_bech32().unwrap();
+
+        let img = image::RgbaImage::from_pixel(SIDE, SIDE, image::Rgba([20, 200, 140, 255]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let encoded = STANDARD.encode(png.into_inner());
+        let decoded = Arc::new(Avatar::from_png_base64(&encoded).expect("valid avatar"));
+        assert!(Avatar::from_png_base64("not-base64!!!").is_none());
+
+        let cache = ProfileCache::new(true);
+        let before = cache.revision();
+        cache.seed_avatar(&hex, decoded.clone());
+        assert_eq!(cache.revision(), before + 1);
+        assert!(cache.avatar_for(&hex).is_some());
+        assert!(cache.avatar_for(&npub).is_some());
+        assert_eq!(pubkey_hex(&npub).as_deref(), Some(hex.as_str()));
+        assert!(proxy_url("  https://games.iris.to/icon-192.png  ").is_some());
     }
 }
