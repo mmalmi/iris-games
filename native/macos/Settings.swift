@@ -425,7 +425,7 @@ struct SettingsView: View {
           Text("Privacy")
         } footer: {
           Text(
-            "Only accepted friends see when you’re online. Turn off to appear invisible while still seeing online friends and nearby players. Visible on local network lets people on the same network find and add you."
+            "Only accepted friends see when you’re online. Turn off to appear invisible while still seeing online friends and nearby players. Visible on local network lets people on the same network find and message you directly."
           )
         }
         Section {

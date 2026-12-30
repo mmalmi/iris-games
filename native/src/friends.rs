@@ -63,14 +63,16 @@ pub struct Message {
     pub created_at: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct Thread {
     pub key: String,
     pub name: String,
     pub online: bool,
     pub status: String,
     pub lan: bool,
+    pub friend: bool,
     pub request: bool,
+    pub outgoing: bool,
     pub unread: usize,
     pub messages: Vec<Message>,
     #[serde(skip)]
@@ -587,7 +589,9 @@ impl Friends {
                 row.name = lan.name.clone();
             }
             if self.is_friend(&row.key) {
+                row.friend = true;
                 row.request = false;
+                row.outgoing = false;
                 let (online, status, lan) = self.status_text(&row.key, at);
                 row.online = online;
                 row.status = status;
@@ -595,10 +599,31 @@ impl Friends {
                 return true;
             }
             if self.contacts.incoming.contains_key(&row.key) {
+                let lan = self.is_lan_online(&row.key, at);
+                row.friend = false;
                 row.request = true;
-                row.online = false;
-                row.lan = self.is_lan_online(&row.key, at);
+                row.outgoing = false;
+                row.lan = lan;
+                row.online = lan;
                 row.status = "Friend request".into();
+                return true;
+            }
+            if self.is_lan_online(&row.key, at) {
+                row.friend = false;
+                row.request = false;
+                row.outgoing = self.contacts.outgoing.contains_key(&row.key);
+                row.lan = true;
+                row.online = true;
+                row.status = "Local network".into();
+                return true;
+            }
+            if !row.messages.is_empty() {
+                row.friend = false;
+                row.request = false;
+                row.outgoing = self.contacts.outgoing.contains_key(&row.key);
+                row.lan = false;
+                row.online = false;
+                row.status = "Offline".into();
                 return true;
             }
             false
@@ -621,9 +646,25 @@ impl Friends {
             }
             self.thread(&key, true, at);
         }
+        let mut lan_keys: Vec<String> = self
+            .lan_discovered
+            .keys()
+            .filter(|k| {
+                *k != &self.owner && !self.is_friend(k) && !self.contacts.incoming.contains_key(*k)
+            })
+            .cloned()
+            .collect();
+        lan_keys.sort_unstable();
+        for key in lan_keys {
+            if self.threads.len() >= MAX_THREADS {
+                break;
+            }
+            self.thread(&key, false, at);
+        }
         self.threads.sort_by(|a, b| {
             b.unread
                 .cmp(&a.unread)
+                .then_with(|| b.friend.cmp(&a.friend))
                 .then_with(|| a.request.cmp(&b.request))
                 .then_with(|| b.online.cmp(&a.online))
                 .then_with(|| b.lan.cmp(&a.lan))
@@ -663,7 +704,7 @@ impl Friends {
         if self
             .incoming_alert
             .as_ref()
-            .is_some_and(|key| !self.is_friend(key))
+            .is_some_and(|key| !self.is_friend(key) && !self.is_lan_online(key, at))
         {
             self.incoming_alert = None;
         }
@@ -681,10 +722,24 @@ impl Friends {
                 .position(|t| t.messages.is_empty() && !t.request && !t.online)?;
             self.threads.remove(index);
         }
+        let friend = self.is_friend(key);
+        let outgoing = !friend && self.contacts.outgoing.contains_key(key);
         let (online, status, lan) = if request {
-            (false, "Friend request".into(), self.is_lan_online(key, at))
-        } else {
+            let lan = self.is_lan_online(key, at);
+            (lan, "Friend request".into(), lan)
+        } else if friend {
             self.status_text(key, at)
+        } else {
+            let lan = self.is_lan_online(key, at);
+            (
+                lan,
+                if lan {
+                    "Local network".into()
+                } else {
+                    "Offline".into()
+                },
+                lan,
+            )
         };
         let name = self.display_name_for(key, pk);
         self.threads.push(Thread {
@@ -693,7 +748,9 @@ impl Friends {
             online,
             status,
             lan,
+            friend,
             request,
+            outgoing,
             unread: 0,
             messages: Vec::new(),
             updated: at,
@@ -719,9 +776,6 @@ impl Friends {
             read_sk: ch.read_sk.clone(),
             epoch: ch.epoch,
         };
-        let _ = link
-            .send
-            .try_send(transport::Send::DirectSignal(key.into(), signal.clone()));
         if let Ok(wrap) = build_friend_wrap(keys, recipient, &signal, at)
             && link
                 .send
@@ -770,14 +824,9 @@ impl Friends {
         if let Some(keys) = self.keys.as_ref()
             && let Some(link) = self.link.as_ref()
             && let Ok(recipient) = PublicKey::from_hex(key)
+            && let Ok(wrap) = build_friend_wrap(keys, recipient, &FriendSignal::FriendRequest, at)
         {
-            let _ = link.send.try_send(transport::Send::DirectSignal(
-                key.into(),
-                FriendSignal::FriendRequest,
-            ));
-            if let Ok(wrap) = build_friend_wrap(keys, recipient, &FriendSignal::FriendRequest, at) {
-                let _ = link.send.try_send(transport::Send::PublishWrap(wrap));
-            }
+            let _ = link.send.try_send(transport::Send::PublishWrap(wrap));
         }
         self.reconcile(at);
         self.persist()
@@ -981,8 +1030,16 @@ impl Friends {
         hourly < REQUEST_LIMIT
     }
 
-    fn receive(&mut self, key: &str, id: &str, text: &str, at: u64) -> bool {
-        if key == self.owner || !valid_key(key) || text.is_empty() || !self.is_friend(key) {
+    fn receive(&mut self, key: &str, id: &str, text: &str, from_lan: bool, at: u64) -> bool {
+        let lan_allowed = from_lan
+            && self.lan_enabled
+            && self.show_on_lan
+            && !recent(&self.contacts.dismissed, key, at);
+        if key == self.owner
+            || !valid_key(key)
+            || text.is_empty()
+            || (!self.is_friend(key) && !lan_allowed)
+        {
             return false;
         }
         if self.seen.iter().any(|(pk, m)| pk == key && m == id) {
@@ -996,10 +1053,10 @@ impl Friends {
             return false;
         }
         let notify = self.active.as_deref() != Some(key);
-        let Some(row) = self.thread(key, false, at) else {
+        let is_request = self.contacts.incoming.contains_key(key);
+        let Some(row) = self.thread(key, is_request, at) else {
             return false;
         };
-        row.request = false;
         row.burst = if row.updated == at {
             row.burst.saturating_add(1)
         } else {
@@ -1007,8 +1064,15 @@ impl Friends {
         };
         row.updated = at;
         row.online = true;
+        if from_lan {
+            row.lan = true;
+        }
         if row.status == "Offline" {
-            row.status = "Online".into();
+            row.status = if from_lan && !row.friend {
+                "Local network".into()
+            } else {
+                "Online".into()
+            };
         }
         if notify {
             row.unread = (row.unread + 1).min(99);
@@ -1058,11 +1122,22 @@ impl Friends {
             "Enter a short message without private keys."
         );
         ensure!(self.online_mode, "Switch to Online to send messages.");
-        ensure!(self.is_friend(key), "Add this player as a friend first.");
+        let at = now();
+        let on_lan = self.lan_enabled && self.is_lan_online(key, at);
         ensure!(
-            self.threads
-                .iter()
-                .any(|t| t.key == key && t.online && !t.request),
+            self.is_friend(key) || on_lan,
+            "Add this player as a friend first."
+        );
+        ensure!(
+            self.is_friend(key) || self.show_on_lan,
+            "Turn on Visible on local network to message nearby players, or add them as a friend."
+        );
+        ensure!(
+            on_lan
+                || self
+                    .threads
+                    .iter()
+                    .any(|t| t.key == key && t.online && !t.request),
             "Player is offline"
         );
         let id = format!("{:016x}", rand::random::<u64>());
@@ -1071,7 +1146,8 @@ impl Friends {
         link.send
             .try_send(transport::Send::Text(key.into(), id.clone(), value.clone()))
             .map_err(|_| anyhow::anyhow!("Try sending again later."))?;
-        if let Some(row) = self.thread(key, false, now()) {
+        let is_request = self.contacts.incoming.contains_key(key);
+        if let Some(row) = self.thread(key, is_request, at) {
             row.append(Message {
                 mine: true,
                 text: value,
@@ -1209,9 +1285,14 @@ impl Friends {
                 Update::Wrap(opened) => {
                     changed |= self.apply_wrap(opened, at);
                 }
-                Update::Message(key, id, value) => {
+                Update::Message {
+                    key,
+                    id,
+                    text,
+                    from_lan,
+                } => {
                     let duplicate = self.seen.iter().any(|(pk, m)| pk == &key && m == &id);
-                    if self.receive(&key, &id, &value, at) {
+                    if self.receive(&key, &id, &text, from_lan, at) {
                         changed |= !duplicate;
                         let _ = self
                             .link
@@ -1365,7 +1446,7 @@ mod tests {
         assert!(inbox.apply_wrap(req_wrap(&friend, "w1", at), at));
         inbox.decide(&friend, true).unwrap();
         assert!(inbox.is_friend(&friend));
-        assert!(inbox.receive(&friend, "m1", "hello", at));
+        assert!(inbox.receive(&friend, "m1", "hello", false, at));
         assert_eq!(inbox.incoming().as_deref(), Some(friend.as_str()));
 
         inbox.remove_friend(&friend).unwrap();
@@ -1373,7 +1454,7 @@ mod tests {
         let rotated = inbox.contacts.channel.as_ref().unwrap();
         assert_ne!(rotated.channel_pk, initial.channel_pk);
         assert!(rotated.epoch > initial.epoch);
-        assert!(!inbox.receive(&friend, "m2", "blocked", at + 1));
+        assert!(!inbox.receive(&friend, "m2", "blocked", false, at + 1));
     }
 
     #[test]
@@ -1389,7 +1470,10 @@ mod tests {
         let contact = person();
         assert!(s.friends.apply_wrap(req_wrap(&contact, "w1", now()), now()));
         s.friends.decide(&contact, true)?;
-        assert!(s.friends.receive(&contact, "first", "private body", now()));
+        assert!(
+            s.friends
+                .receive(&contact, "first", "private body", false, now())
+        );
         assert!(s.friends.threads[0].messages[0].created_at > 0);
         let data = std::fs::read_to_string(s.friends.path.as_ref().unwrap())?;
         assert!(!data.contains("private body"));
@@ -1448,6 +1532,21 @@ mod tests {
         assert_eq!(inbox.lan_peers[0].relation, "none");
         assert_eq!(inbox.lan_peers[1].name, "Maya");
         assert_eq!(inbox.lan_peers[1].relation, "none");
+
+        // Non-friend on LAN appears in threads as online and can exchange direct messages.
+        assert!(inbox.threads.iter().any(|t| {
+            t.key == peer_a && !t.friend && !t.request && t.lan && t.online && t.name == "Maya"
+        }));
+        assert!(inbox.receive(&peer_a, "lan-m1", "hey on lan", true, at));
+        assert_eq!(inbox.incoming().as_deref(), Some(peer_a.as_str()));
+        // Turning off LAN visibility rejects unsolicited non-friend LAN messages both ways.
+        inbox.show_on_lan = false;
+        assert!(!inbox.receive(&peer_b, "lan-m2", "blocked", true, at));
+        inbox.online_mode = true;
+        let send_err = inbox.send(&peer_b, "blocked").unwrap_err().to_string();
+        assert!(send_err.contains("Visible on local network"), "{send_err}");
+        inbox.online_mode = false;
+        inbox.show_on_lan = true;
 
         // Sending an outgoing friend request updates LAN relation immediately.
         inbox.add_friend(&peer_a).unwrap();
@@ -1575,62 +1674,75 @@ mod tests {
         settings.friends.set_browsing(true);
 
         if role == "alice" {
-            // Wait to discover Bob on LAN, then send a friend request.
+            // Wait to discover Bob on LAN, then chat directly WITHOUT adding as friend first.
             wait_until("alice sees bob on LAN", || {
                 settings.friends.poll();
                 !settings.friends.lan_peers.is_empty()
             });
             let bob_key = settings.friends.lan_peers[0].key.clone();
+            settings.friends.send(&bob_key, "hello over lan")?;
+            wait_until(
+                "alice receives delivery ack and bob reply before friend",
+                || {
+                    settings.friends.poll();
+                    settings.friends.threads.iter().any(|t| {
+                        t.key == bob_key
+                            && !t.friend
+                            && t.messages.iter().any(|m| m.mine && m.delivered)
+                            && t.messages
+                                .iter()
+                                .any(|m| !m.mine && m.text == "hi back on lan")
+                    })
+                },
+            );
+            // Now optionally add Bob as a permanent friend via standard NIP-59 wrap over LAN pubsub.
             settings.friends.add_friend(&bob_key)?;
-            // Wait until Bob accepts and becomes an online LAN friend.
-            wait_until("alice sees bob accepted and online", || {
+            wait_until("alice sees bob promoted to permanent friend", || {
                 settings.friends.poll();
                 settings
                     .friends
                     .threads
                     .iter()
-                    .any(|t| t.key == bob_key && !t.request && t.online && t.lan)
+                    .any(|t| t.key == bob_key && t.friend && !t.request && t.online && t.lan)
             });
-            settings.friends.send(&bob_key, "hello over lan")?;
-            wait_until("alice receives delivery ack and bob reply", || {
-                settings.friends.poll();
-                settings.friends.threads.iter().any(|t| {
-                    t.key == bob_key
-                        && t.messages.iter().any(|m| m.mine && m.delivered)
-                        && t.messages
-                            .iter()
-                            .any(|m| !m.mine && m.text == "hi back on lan")
-                })
-            });
-            // Turn off LAN visibility; keep process alive briefly so lan_bye reaches Bob.
+            // Turn off LAN visibility; keep process alive briefly so pubsub clear reaches Bob.
             settings.apply("lan_presence")?;
-            std::thread::sleep(Duration::from_millis(800));
+            std::thread::sleep(Duration::from_millis(1200));
         } else {
             assert_eq!(role, "bob");
-            // Wait for Alice's friend request over LAN, then accept.
-            wait_until("bob receives alice friend request over LAN", || {
-                settings.friends.poll();
-                settings.friends.threads.iter().any(|t| t.request && t.lan)
-            });
-            let alice_key = settings
-                .friends
-                .threads
-                .iter()
-                .find(|t| t.request)
-                .unwrap()
-                .key
-                .clone();
-            settings.friends.decide(&alice_key, true)?;
-            wait_until("bob receives alice LAN message", || {
+            // Receive Alice's direct LAN message before any friend request exists, and reply.
+            wait_until("bob receives direct LAN message from non-friend", || {
                 settings.friends.poll();
                 settings.friends.threads.iter().any(|t| {
-                    t.key == alice_key
+                    !t.friend
+                        && t.lan
                         && t.messages
                             .iter()
                             .any(|m| !m.mine && m.text == "hello over lan")
                 })
             });
+            let alice_key = settings
+                .friends
+                .threads
+                .iter()
+                .find(|t| t.messages.iter().any(|m| m.text == "hello over lan"))
+                .unwrap()
+                .key
+                .clone();
             settings.friends.send(&alice_key, "hi back on lan")?;
+            // Accept Alice's optional NIP-59 friend request over LAN pubsub.
+            wait_until(
+                "bob receives alice NIP-59 friend request over LAN pubsub",
+                || {
+                    settings.friends.poll();
+                    settings
+                        .friends
+                        .threads
+                        .iter()
+                        .any(|t| t.key == alice_key && t.request && t.lan)
+                },
+            );
+            settings.friends.decide(&alice_key, true)?;
             wait_until("bob sees alice leave LAN after hiding", || {
                 settings.friends.poll();
                 !settings

@@ -1,25 +1,39 @@
 use super::{
     Link, now,
     protocol::{
-        DecryptedPresence, DecryptedPresenceResult, FRIEND_WRAP_JITTER_SEC, FRIEND_WRAP_TTL_SEC,
-        FriendPresenceGrant, FriendSignal, OpenedFriendWrap, PresenceChannel,
-        build_direct_friend_signal, build_encrypted_presence, build_lan_card, decrypt_presence,
-        open_direct_friend_signal, open_friend_wrap, verify_lan_card,
+        DecryptedPresenceResult, FRIEND_WRAP_JITTER_SEC, FRIEND_WRAP_KIND, FRIEND_WRAP_TTL_SEC,
+        FriendPresenceGrant, LAN_PRESENCE_D_TAG, LanPresenceResult, OpenedFriendWrap,
+        PRESENCE_D_TAG, PRESENCE_KIND, PresenceChannel, build_encrypted_presence,
+        build_lan_presence, decrypt_presence, open_friend_wrap, verify_lan_presence,
     },
 };
-use crate::net::{
-    self,
-    announce::{publish_event_to_relays, query_friend_wraps, query_presence_channels},
+use crate::{
+    net::{
+        self,
+        announce::{publish_event_to_relays, query_friend_wraps, query_presence_channels},
+    },
+    store::bandwidth::is_lan_transport,
 };
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use fips_core::{
     FipsEndpoint, Identity, PeerIdentity, UdpConfig,
     config::{PeerConfig, TransportInstances, WebSocketConfig},
 };
-use nostr::{Event, Keys, PublicKey};
-use nostr_pubsub_fips::lan::{Advertisement, discover};
+use nostr::{Event, Filter, Keys, Kind, PublicKey};
+use nostr_pubsub::{
+    EventBus, EventPolicyContext, EventSource, MeshPeer, MeshPeerPolicy, PolicyDecision,
+    PubsubPolicy, SOURCE_PRIORITY_FIPS_ENDPOINT, SourcePolicyContext, VerifiedEvent,
+};
+use nostr_pubsub_fips::{
+    FipsPubsubClient, FipsPubsubClientOptions, FipsPubsubClientPolicies, FipsPubsubSubscription,
+    lan::{Advertisement, discover},
+};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, RwLock},
+};
 use tokio::{
     sync::{mpsc, watch},
     time::{Duration, Instant, MissedTickBehavior, interval, sleep_until},
@@ -32,9 +46,6 @@ const MAX_LAN_PEERS: usize = 32;
 const LAN_BROWSE_BUDGET: Duration = Duration::from_millis(1400);
 const LAN_BROWSE_ACTIVE_INTERVAL: Duration = Duration::from_secs(8);
 const LAN_BROWSE_IDLE_INTERVAL: Duration = Duration::from_secs(60);
-const LAN_PEER_STALE: Duration = Duration::from_secs(75);
-const LAN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
-const LAN_CARD_REFRESH_INTERVAL: Duration = Duration::from_secs(45);
 
 fn lan_scope() -> String {
     #[cfg(test)]
@@ -85,7 +96,6 @@ pub(super) enum Send {
     Ack(String, String),
     ClearChannel(PresenceChannel),
     PublishWrap(Event),
-    DirectSignal(String, FriendSignal),
     RefreshLan,
 }
 
@@ -95,7 +105,12 @@ pub(super) enum Update {
     Presence(Vec<DecryptedPresenceResult>),
     LanPeers(Vec<DiscoveredLanPeer>),
     Wrap(OpenedFriendWrap),
-    Message(String, String, String),
+    Message {
+        key: String,
+        id: String,
+        text: String,
+        from_lan: bool,
+    },
     Delivery(String, String, bool),
 }
 
@@ -115,6 +130,61 @@ pub(super) fn clean(raw: &str) -> String {
         })
         .take(500)
         .collect()
+}
+
+/// Restricts LAN pubsub strictly to verified local-network FIPS peers (never WebSocket seeds).
+struct LanOnlyPeerPolicy {
+    allowed: Arc<RwLock<HashSet<String>>>,
+}
+
+impl MeshPeerPolicy for LanOnlyPeerPolicy {
+    fn select_mesh_peer(&self, peer_id: &str) -> nostr_pubsub::Result<Option<MeshPeer>> {
+        let allowed = self.allowed.read().is_ok_and(|set| set.contains(peer_id));
+        Ok(allowed.then(|| MeshPeer::observed(peer_id, 100)))
+    }
+}
+
+/// Admits only bounded LAN/friend presence (`kind 30315`) and NIP-59 friend wraps (`kind 1059`).
+struct LanFriendsEventPolicy;
+
+#[async_trait]
+impl PubsubPolicy for LanFriendsEventPolicy {
+    async fn check_source(
+        &self,
+        _ctx: SourcePolicyContext<'_>,
+    ) -> nostr_pubsub::Result<PolicyDecision> {
+        Ok(PolicyDecision::allow_with_priority(
+            SOURCE_PRIORITY_FIPS_ENDPOINT,
+        ))
+    }
+
+    async fn check_event(
+        &self,
+        ctx: EventPolicyContext<'_>,
+    ) -> nostr_pubsub::Result<PolicyDecision> {
+        let ev = ctx.event.as_event();
+        let ok = match ev.kind.as_u16() {
+            PRESENCE_KIND => {
+                ev.content.len() <= 4096
+                    && ev.tags.len() <= 8
+                    && ev.tags.iter().any(|t| {
+                        let s = t.as_slice();
+                        s.len() >= 2
+                            && s[0] == "d"
+                            && (s[1] == PRESENCE_D_TAG || s[1] == LAN_PRESENCE_D_TAG)
+                    })
+            }
+            FRIEND_WRAP_KIND => ev.content.len() <= 16_384 && ev.tags.len() <= 8,
+            _ => false,
+        };
+        Ok(if ok {
+            PolicyDecision::allow_with_priority(SOURCE_PRIORITY_FIPS_ENDPOINT)
+        } else {
+            PolicyDecision::Drop {
+                reason: "unsupported LAN friends event".into(),
+            }
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +220,58 @@ async fn send(endpoint: &FipsEndpoint, peer: PeerIdentity, value: Value) {
     {
         let _ = endpoint.send_datagram(peer, PORT, PORT, bytes).await;
     }
+}
+
+async fn publish_to_pubsub(pubsub: Option<&FipsPubsubClient>, local_hex: &str, event: &Event) {
+    if let Some(client) = pubsub
+        && let Ok(verified) = VerifiedEvent::try_from(event.clone())
+    {
+        let _ = client
+            .publish(verified, EventSource::fips_endpoint(local_hex))
+            .await;
+    }
+}
+
+fn build_pubsub_filters(keys: Option<&Keys>, grants: &[FriendPresenceGrant]) -> Vec<Filter> {
+    let mut filters = vec![
+        Filter::new()
+            .kind(Kind::from(PRESENCE_KIND))
+            .identifier(LAN_PRESENCE_D_TAG),
+    ];
+    if let Some(keys) = keys {
+        filters.push(
+            Filter::new()
+                .kind(Kind::from(FRIEND_WRAP_KIND))
+                .pubkey(keys.public_key()),
+        );
+        let mut channel_pks: Vec<PublicKey> = grants
+            .iter()
+            .filter(|g| g.is_valid())
+            .filter_map(|g| PublicKey::from_hex(&g.channel_pk).ok())
+            .take(MAX_PEERS)
+            .collect();
+        channel_pks.sort();
+        channel_pks.dedup();
+        if !channel_pks.is_empty() {
+            filters.push(
+                Filter::new()
+                    .kind(Kind::from(PRESENCE_KIND))
+                    .authors(channel_pks)
+                    .identifier(PRESENCE_D_TAG),
+            );
+        }
+    }
+    filters
+}
+
+fn grant_set_key(grants: &[FriendPresenceGrant]) -> String {
+    let mut pks: Vec<String> = grants
+        .iter()
+        .filter(|g| g.is_valid())
+        .map(|g| format!("{}:{}", g.channel_pk, g.epoch))
+        .collect();
+    pks.sort();
+    pks.join(",")
 }
 
 async fn poll_directory(
@@ -211,14 +333,7 @@ async fn poll_directory(
                     if changed.is_err() {
                         return;
                     }
-                    let mut pks: Vec<String> = config_rx
-                        .borrow()
-                        .grants
-                        .iter()
-                        .map(|g| format!("{}:{}", g.channel_pk, g.epoch))
-                        .collect();
-                    pks.sort();
-                    let next_key = pks.join(",");
+                    let next_key = grant_set_key(&config_rx.borrow().grants);
                     if next_key != last_channel_set {
                         last_channel_set = next_key;
                         break;
@@ -321,7 +436,7 @@ impl Routes {
             .collect()
     }
 
-    fn verify_hello_result(
+    fn verify_hello(
         &mut self,
         packet: &Value,
         source: PeerIdentity,
@@ -372,19 +487,6 @@ impl Routes {
         }
     }
 
-    fn verify_hello(
-        &mut self,
-        packet: &Value,
-        source: PeerIdentity,
-        owner: PublicKey,
-        at: u64,
-    ) -> Option<DecryptedPresence> {
-        match self.verify_hello_result(packet, source, owner, at)? {
-            DecryptedPresenceResult::Presence(p) => Some(p),
-            DecryptedPresenceResult::Clear { .. } => None,
-        }
-    }
-
     fn sender(
         &mut self,
         packet: &Value,
@@ -393,9 +495,10 @@ impl Routes {
         at: u64,
     ) -> Option<String> {
         if packet.get("proof").is_some() {
-            return self
-                .verify_hello(packet, source, owner, at)
-                .map(|p| p.pubkey);
+            return match self.verify_hello(packet, source, owner, at)? {
+                DecryptedPresenceResult::Presence(p) => Some(p.pubkey),
+                DecryptedPresenceResult::Clear { .. } => None,
+            };
         }
         let mut matches = self
             .directory
@@ -433,11 +536,19 @@ impl Pending {
         self.sent + Duration::from_millis([1200, 3000, 6500][self.attempt])
     }
 
-    async fn transmit(&self, endpoint: &FipsEndpoint, proof: Option<&Event>) {
+    async fn transmit(
+        &self,
+        endpoint: &FipsEndpoint,
+        proof: Option<&Event>,
+        lan_proof: Option<&Event>,
+    ) {
         let mut packet = message(&self.id, &self.text);
+        let mut attached = false;
         if let Some(proof) = proof {
             packet["proof"] = json!(proof);
-            if packet.to_string().len() > LIMIT {
+            if packet.to_string().len() <= LIMIT {
+                attached = true;
+            } else {
                 send(
                     endpoint,
                     self.peer,
@@ -447,37 +558,20 @@ impl Pending {
                 packet = message(&self.id, &self.text);
             }
         }
+        if !attached && let Some(lan_ev) = lan_proof {
+            packet["lan_proof"] = json!(lan_ev);
+            if packet.to_string().len() > LIMIT {
+                send(
+                    endpoint,
+                    self.peer,
+                    json!({"v":1,"type":"hello","lan_proof":lan_ev}),
+                )
+                .await;
+                packet = message(&self.id, &self.text);
+            }
+        }
         send(endpoint, self.peer, packet).await;
     }
-}
-
-struct PendingSignal {
-    id: String,
-    peer: PeerIdentity,
-    event: Event,
-    attempt: usize,
-    sent: Instant,
-}
-
-impl PendingSignal {
-    fn deadline(&self) -> Instant {
-        self.sent + Duration::from_millis([600, 1500, 3200][self.attempt])
-    }
-
-    async fn transmit(&self, endpoint: &FipsEndpoint) {
-        send(
-            endpoint,
-            self.peer,
-            json!({"v":1,"type":"signal","event":self.event}),
-        )
-        .await;
-    }
-}
-
-struct PendingProbe {
-    peer: PeerIdentity,
-    attempt: usize,
-    next_at: Instant,
 }
 
 struct LanPeerRecord {
@@ -486,138 +580,27 @@ struct LanPeerRecord {
     peer: PeerIdentity,
     updated_at: u64,
     expires_at: u64,
-    last_seen: Instant,
-}
-
-struct LanConfigEntry {
-    config: PeerConfig,
-    peer: PeerIdentity,
-    seen_at: Instant,
 }
 
 #[derive(Default)]
-struct LanState {
-    configs: HashMap<[u8; 32], LanConfigEntry>,
+struct LanDirectory {
+    configs: HashMap<[u8; 32], (PeerConfig, Instant)>,
     peers: HashMap<String, LanPeerRecord>,
-    probes: Vec<PendingProbe>,
-    card_sent: HashMap<[u8; 32], Instant>,
-    hello_sent: HashMap<[u8; 32], Instant>,
-    cached_card: Option<(Event, Option<String>, Instant)>,
+    cleared_at: HashMap<String, u64>,
     last_emitted: Vec<DiscoveredLanPeer>,
 }
 
-impl LanState {
-    fn card(&mut self, keys: &Keys, local_fips: &str, name: Option<&str>) -> Option<Event> {
-        let now_inst = Instant::now();
-        if let Some((ev, cached_name, created)) = &self.cached_card
-            && cached_name.as_deref() == name
-            && created.elapsed() < LAN_CARD_REFRESH_INTERVAL
-        {
-            return Some(ev.clone());
-        }
-        let ev = build_lan_card(keys, local_fips, name, now()).ok()?;
-        self.cached_card = Some((ev.clone(), name.map(str::to_owned), now_inst));
-        Some(ev)
-    }
-
-    fn invalidate_card(&mut self) {
-        self.cached_card = None;
-    }
-
-    fn record_card(
-        &mut self,
-        pubkey: String,
-        name: String,
-        peer: PeerIdentity,
-        updated_at: u64,
-        expires_at: u64,
-    ) {
-        let now_inst = Instant::now();
-        // Keep one entry per Nostr pubkey (latest card wins) and drop stale bindings for this FIPS peer.
-        self.peers
-            .retain(|k, v| k == &pubkey || !same(v.peer, peer));
-        if self.peers.len() >= MAX_LAN_PEERS
-            && !self.peers.contains_key(&pubkey)
-            && let Some(oldest) = self
-                .peers
-                .iter()
-                .min_by_key(|(_, v)| v.last_seen)
-                .map(|(k, _)| k.clone())
-        {
-            self.peers.remove(&oldest);
-        }
-        if self
-            .peers
-            .get(&pubkey)
-            .is_some_and(|prev| prev.updated_at > updated_at)
-        {
-            return;
-        }
-        self.probes.retain(|p| !same(p.peer, peer));
-        self.peers.insert(
-            pubkey.clone(),
-            LanPeerRecord {
-                pubkey,
-                name,
-                peer,
-                updated_at,
-                expires_at,
-                last_seen: now_inst,
-            },
-        );
-    }
-
-    fn remove_by_peer(&mut self, peer: PeerIdentity) {
-        let bytes = peer.pubkey_bytes();
-        self.peers.retain(|_, v| !same(v.peer, peer));
-        self.probes.retain(|p| !same(p.peer, peer));
-        self.card_sent.remove(&bytes);
-        self.hello_sent.remove(&bytes);
-    }
-
-    fn peer_for_pubkey(&self, pubkey: &str, at: u64) -> Option<PeerIdentity> {
-        self.peers
-            .get(pubkey)
-            .filter(|r| r.expires_at > at && r.last_seen.elapsed() <= LAN_PEER_STALE)
-            .map(|r| r.peer)
-    }
-
-    fn pubkey_for_peer(&self, peer: PeerIdentity, at: u64) -> Option<&str> {
-        self.peers
-            .values()
-            .find(|r| {
-                same(r.peer, peer) && r.expires_at > at && r.last_seen.elapsed() <= LAN_PEER_STALE
-            })
-            .map(|r| r.pubkey.as_str())
-    }
-
-    fn all_peer_identities(&self) -> Vec<PeerIdentity> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for rec in self.peers.values() {
-            if seen.insert(rec.peer.pubkey_bytes()) {
-                out.push(rec.peer);
-            }
-        }
-        for cfg in self.configs.values() {
-            if seen.insert(cfg.peer.pubkey_bytes()) {
-                out.push(cfg.peer);
-            }
-        }
-        out
-    }
-
+impl LanDirectory {
     fn merge_discovered(
         &mut self,
         discovered: Vec<PeerConfig>,
         local_bytes: [u8; 32],
-    ) -> (Vec<PeerConfig>, Vec<PeerIdentity>) {
+    ) -> (Vec<PeerConfig>, Vec<String>) {
         let now_inst = Instant::now();
-        self.configs.retain(|bytes, entry| {
-            entry.seen_at.elapsed() < Duration::from_secs(90)
+        self.configs.retain(|bytes, (_, seen)| {
+            seen.elapsed() < Duration::from_secs(90)
                 || self.peers.values().any(|p| p.peer.pubkey_bytes() == *bytes)
         });
-        let mut to_probe = Vec::new();
         for cfg in discovered {
             let Ok(peer) = cfg.peer_identity() else {
                 continue;
@@ -629,73 +612,99 @@ impl LanState {
             if self.configs.len() >= MAX_LAN_PEERS && !self.configs.contains_key(&bytes) {
                 continue;
             }
-            let fresh_card = self
-                .peers
-                .values()
-                .any(|p| same(p.peer, peer) && p.last_seen.elapsed() < LAN_KEEPALIVE_INTERVAL);
-            self.configs.insert(
-                bytes,
-                LanConfigEntry {
-                    config: cfg,
-                    peer,
-                    seen_at: now_inst,
-                },
-            );
-            if !fresh_card {
-                to_probe.push(peer);
-                if !self.probes.iter().any(|p| same(p.peer, peer))
-                    && self.probes.len() < MAX_LAN_PEERS
+            self.configs.insert(bytes, (cfg, now_inst));
+        }
+        let mut merged = Vec::new();
+        let mut hexes = Vec::new();
+        for (cfg, _) in self.configs.values().take(MAX_LAN_PEERS) {
+            if let Ok(peer) = cfg.peer_identity() {
+                hexes.push(peer.pubkey_hex());
+            }
+            merged.push(cfg.clone());
+        }
+        (merged, hexes)
+    }
+
+    fn apply_presence(
+        &mut self,
+        result: LanPresenceResult,
+        peer: PeerIdentity,
+        own_pubkey: Option<&str>,
+    ) {
+        match result {
+            LanPresenceResult::Online(p) => {
+                if own_pubkey == Some(p.pubkey.as_str()) {
+                    return;
+                }
+                if self
+                    .cleared_at
+                    .get(&p.pubkey)
+                    .is_some_and(|&c| p.updated_at <= c)
                 {
-                    self.probes.push(PendingProbe {
+                    return;
+                }
+                if self
+                    .peers
+                    .get(&p.pubkey)
+                    .is_some_and(|prev| prev.updated_at > p.updated_at)
+                {
+                    return;
+                }
+                self.peers
+                    .retain(|k, v| k == &p.pubkey || !same(v.peer, peer));
+                if self.peers.len() >= MAX_LAN_PEERS
+                    && !self.peers.contains_key(&p.pubkey)
+                    && let Some(oldest) = self
+                        .peers
+                        .iter()
+                        .min_by_key(|(_, v)| v.updated_at)
+                        .map(|(k, _)| k.clone())
+                {
+                    self.peers.remove(&oldest);
+                }
+                self.peers.insert(
+                    p.pubkey.clone(),
+                    LanPeerRecord {
+                        pubkey: p.pubkey,
+                        name: p.name,
                         peer,
-                        attempt: 0,
-                        next_at: now_inst + Duration::from_millis(350),
-                    });
+                        updated_at: p.updated_at,
+                        expires_at: p.expires_at,
+                    },
+                );
+            }
+            LanPresenceResult::Clear { pubkey, updated_at } => {
+                let prev = self.cleared_at.get(&pubkey).copied().unwrap_or(0);
+                if updated_at > prev {
+                    self.cleared_at.insert(pubkey.clone(), updated_at);
+                }
+                if self
+                    .peers
+                    .get(&pubkey)
+                    .is_some_and(|r| r.updated_at <= updated_at)
+                {
+                    self.peers.remove(&pubkey);
                 }
             }
         }
-        let merged = self
-            .configs
+    }
+
+    fn peer_for_pubkey(&self, pubkey: &str, at: u64) -> Option<PeerIdentity> {
+        self.peers
+            .get(pubkey)
+            .filter(|r| r.expires_at > at)
+            .map(|r| r.peer)
+    }
+
+    fn pubkey_for_peer(&self, peer: PeerIdentity, at: u64) -> Option<String> {
+        self.peers
             .values()
-            .take(MAX_LAN_PEERS)
-            .map(|e| e.config.clone())
-            .collect();
-        (merged, to_probe)
-    }
-
-    fn next_probe_deadline(&self) -> Option<Instant> {
-        self.probes.iter().map(|p| p.next_at).min()
-    }
-
-    fn pop_due_probes(&mut self) -> Vec<PeerIdentity> {
-        let now_inst = Instant::now();
-        let mut due = Vec::new();
-        let mut i = 0;
-        while i < self.probes.len() {
-            if self.probes[i].next_at <= now_inst {
-                due.push(self.probes[i].peer);
-                if self.probes[i].attempt < 2 {
-                    self.probes[i].attempt += 1;
-                    let delay = if self.probes[i].attempt == 1 {
-                        Duration::from_millis(900)
-                    } else {
-                        Duration::from_millis(1800)
-                    };
-                    self.probes[i].next_at = now_inst + delay;
-                    i += 1;
-                } else {
-                    self.probes.swap_remove(i);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        due
+            .find(|r| same(r.peer, peer) && r.expires_at > at)
+            .map(|r| r.pubkey.clone())
     }
 
     fn snapshot_if_changed(&mut self, at: u64) -> Option<Vec<DiscoveredLanPeer>> {
-        self.peers
-            .retain(|_, r| r.expires_at > at && r.last_seen.elapsed() <= LAN_PEER_STALE);
+        self.peers.retain(|_, r| r.expires_at > at);
         let mut out: Vec<DiscoveredLanPeer> = self
             .peers
             .values()
@@ -721,9 +730,6 @@ impl LanState {
     fn clear(&mut self) -> bool {
         self.configs.clear();
         self.peers.clear();
-        self.probes.clear();
-        self.card_sent.clear();
-        self.hello_sent.clear();
         if self.last_emitted.is_empty() {
             false
         } else {
@@ -736,15 +742,6 @@ impl LanState {
 fn message_id(packet: &Value) -> Option<&str> {
     packet["id"].as_str().filter(|id| {
         (12..=32).contains(&id.len())
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-    })
-}
-
-fn signal_id(packet: &Value) -> Option<&str> {
-    packet["id"].as_str().filter(|id| {
-        id.len() == 64
             && id
                 .bytes()
                 .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
@@ -783,11 +780,51 @@ fn spawn_lan_scan(
     }));
 }
 
-async fn send_lan_bye_to_all(endpoint: &FipsEndpoint, lan: &LanState) {
-    let bye = json!({"v":1,"type":"lan_bye"});
-    for peer in lan.all_peer_identities() {
-        send(endpoint, peer, bye.clone()).await;
+async fn refresh_connected_lan_peers(
+    endpoint: &FipsEndpoint,
+    allowed: &Arc<RwLock<HashSet<String>>>,
+    discovered: &[String],
+) -> HashSet<String> {
+    let mut connected = HashSet::new();
+    if let Ok(peers) = endpoint.peers().await {
+        for p in peers {
+            if p.connected
+                && is_lan_transport(p.transport_type.as_deref(), p.transport_addr.as_deref())
+            {
+                connected.insert(p.pubkey_hex());
+            }
+        }
     }
+    if let Ok(mut guard) = allowed.write() {
+        guard.clear();
+        guard.extend(connected.iter().cloned());
+        guard.extend(discovered.iter().cloned());
+    }
+    connected
+}
+
+async fn start_lan_pubsub(
+    endpoint: Arc<FipsEndpoint>,
+    allowed: Arc<RwLock<HashSet<String>>>,
+) -> Option<FipsPubsubClient> {
+    let options = FipsPubsubClientOptions {
+        max_connected_peers: MAX_LAN_PEERS,
+        max_active_subscriptions: 8,
+        max_filters_per_subscription: 4,
+        max_replay_events: 48,
+        max_frame_bytes: 24 * 1024,
+        fanout: MAX_LAN_PEERS,
+        max_hops: 1,
+        ..Default::default()
+    };
+    let policies = FipsPubsubClientPolicies {
+        peers: Some(Arc::new(LanOnlyPeerPolicy { allowed })),
+        events: Some(Arc::new(LanFriendsEventPolicy)),
+        unknown_peer_reserve: 0,
+    };
+    FipsPubsubClient::start_with_policies(endpoint, options, policies)
+        .await
+        .ok()
 }
 
 async fn run(
@@ -799,7 +836,9 @@ async fn run(
     let identity = Identity::generate();
     let local = identity.pubkey_full().to_string();
     let local_bytes = identity.pubkey_bytes();
+    let local_hex = hex::encode(local_bytes);
     let has_keys = keys.is_some();
+    let own_pubkey = keys.as_ref().map(|k| k.public_key().to_hex());
 
     let mut config = net::base_config();
     config.transports.udp = TransportInstances::Single(UdpConfig {
@@ -815,7 +854,7 @@ async fn run(
             ..Default::default()
         });
     }
-    let endpoint = net::bind(identity, config).await?;
+    let endpoint = Arc::new(net::bind(identity, config).await?);
     let rx = endpoint.register_service_receiver(PORT).await?;
 
     let (dir_tx, mut directory) = mpsc::channel(4);
@@ -830,21 +869,51 @@ async fn run(
     } else {
         None
     };
-
     let directory_open = directory_task.is_some();
 
     let mut cfg = config_rx.borrow().clone();
     let mut routes = Routes::default();
     routes.set_friends(&cfg.friend_keys, &cfg.grants);
 
-    let mut lan = LanState::default();
+    let mut lan = LanDirectory::default();
+    let allowed_lan_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
+    let mut discovered_hexes = Vec::<String>::new();
+    let mut connected_lan_peers = HashSet::<String>::new();
+
+    let mut pubsub = if cfg.lan_enabled {
+        start_lan_pubsub(endpoint.clone(), allowed_lan_peers.clone()).await
+    } else {
+        None
+    };
+    let mut last_grant_key = grant_set_key(&cfg.grants);
+    let mut pubsub_sub: Option<FipsPubsubSubscription> = if let Some(ref client) = pubsub {
+        client
+            .subscribe(build_pubsub_filters(keys.as_ref(), &cfg.grants))
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let (lan_tx, mut lan_rx) = mpsc::channel::<Vec<PeerConfig>>(2);
     let mut lan_scan_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut lan_advert: Option<Advertisement> = None;
+    let mut lan_proof: Option<Event> = None;
+    let mut last_lan_created_at: u64 = 0;
 
     if cfg.should_advertise(has_keys) {
         lan_advert = Advertisement::start(&endpoint, &lan_scope()).await.ok();
         let _ = updates.try_send(Update::LanAdvertising(lan_advert.is_some()));
+        if let Some(ref k) = keys {
+            let ts = now().max(last_lan_created_at + 1);
+            last_lan_created_at = ts;
+            if let Ok(ev) =
+                build_lan_presence(k, false, Some(&local), cfg.display_name.as_deref(), ts)
+            {
+                publish_to_pubsub(pubsub.as_ref(), &local_hex, &ev).await;
+                lan_proof = Some(ev);
+            }
+        }
     }
     let mut last_lan_scan = Instant::now();
     if cfg.lan_enabled && (cfg.browsing || cfg.should_advertise(has_keys)) {
@@ -860,24 +929,22 @@ async fn run(
         && let Ok(ev) = build_encrypted_presence(ch, false, Some(&local), None, now())
     {
         last_created_at = ev.created_at.as_secs();
+        publish_to_pubsub(pubsub.as_ref(), &local_hex, &ev).await;
         proof = Some(ev);
+        published_channel = Some(ch.clone());
     }
+
     let mut ticker = interval(Duration::from_secs(90));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut lan_tick = interval(Duration::from_secs(4));
+    let mut lan_tick = interval(Duration::from_secs(1));
     lan_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut publishing: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending = Vec::<Pending>::new();
-    let mut pending_signals = Vec::<PendingSignal>::new();
     let mut batch = Vec::new();
     let mut quota = (now(), 0);
 
     loop {
-        let next_msg = pending.iter().map(Pending::deadline).min();
-        let next_sig = pending_signals.iter().map(PendingSignal::deadline).min();
-        let next_probe = lan.next_probe_deadline();
-        let next = [next_msg, next_sig, next_probe].into_iter().flatten().min();
-
+        let next = pending.iter().map(Pending::deadline).min();
         tokio::select! {
             biased;
             _ = updates.closed() => break,
@@ -895,7 +962,6 @@ async fn run(
                 cfg = next_cfg;
                 routes.set_friends(&cfg.friend_keys, &cfg.grants);
                 let at = now();
-                // Promote any already-discovered LAN peers that just became friends.
                 for (pk, rec) in &lan.peers {
                     if cfg.friend_keys.contains(pk) {
                         routes.apply_lan_friend(pk, rec.peer, rec.expires_at, rec.updated_at);
@@ -907,51 +973,92 @@ async fn run(
                     );
                 }
 
-                if name_changed {
-                    lan.invalidate_card();
-                }
-
                 if !cfg.lan_enabled && was_lan_enabled {
+                    if let Some(ref k) = keys && lan_proof.take().is_some() {
+                        let ts = now().max(last_lan_created_at + 1);
+                        last_lan_created_at = ts;
+                        if let Ok(clear) = build_lan_presence(k, true, None, None, ts) {
+                            publish_to_pubsub(pubsub.as_ref(), &local_hex, &clear).await;
+                        }
+                    }
                     if lan_advert.take().is_some() {
-                        send_lan_bye_to_all(&endpoint, &lan).await;
                         let _ = updates.try_send(Update::LanAdvertising(false));
                     }
                     if let Some(task) = lan_scan_task.take() {
                         task.abort();
                     }
+                    pubsub_sub = None;
+                    if let Some(client) = pubsub.take() {
+                        client.shutdown().await;
+                    }
+                    discovered_hexes.clear();
+                    connected_lan_peers.clear();
+                    if let Ok(mut guard) = allowed_lan_peers.write() {
+                        guard.clear();
+                    }
                     let _ = endpoint.update_peers(Vec::new()).await;
                     if lan.clear() {
                         let _ = updates.try_send(Update::LanPeers(Vec::new()));
                     }
-                } else {
+                } else if cfg.lan_enabled {
+                    if pubsub.is_none() {
+                        pubsub = start_lan_pubsub(endpoint.clone(), allowed_lan_peers.clone()).await;
+                        pubsub_sub = if let Some(ref client) = pubsub {
+                            client
+                                .subscribe(build_pubsub_filters(keys.as_ref(), &cfg.grants))
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        };
+                        last_grant_key = grant_set_key(&cfg.grants);
+                    } else {
+                        let next_grant_key = grant_set_key(&cfg.grants);
+                        if next_grant_key != last_grant_key {
+                            last_grant_key = next_grant_key;
+                            if let Some(ref client) = pubsub {
+                                pubsub_sub = client
+                                    .subscribe(build_pubsub_filters(keys.as_ref(), &cfg.grants))
+                                    .await
+                                    .ok();
+                            }
+                        }
+                    }
                     let now_advertising = cfg.should_advertise(has_keys);
-                    if now_advertising && !was_advertising {
-                        lan_advert = Advertisement::start(&endpoint, &lan_scope()).await.ok();
-                        let _ = updates.try_send(Update::LanAdvertising(lan_advert.is_some()));
-                        if let Some(ref k) = keys
-                            && let Some(card) = lan.card(k, &local, cfg.display_name.as_deref())
-                        {
-                            for peer in lan.all_peer_identities() {
-                                send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":card})).await;
-                                lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
+                    if now_advertising && (!was_advertising || name_changed) {
+                        if !was_advertising {
+                            lan_advert = Advertisement::start(&endpoint, &lan_scope()).await.ok();
+                            let _ = updates.try_send(Update::LanAdvertising(lan_advert.is_some()));
+                        }
+                        if let Some(ref k) = keys {
+                            let ts = now().max(last_lan_created_at + 1);
+                            last_lan_created_at = ts;
+                            if let Ok(ev) = build_lan_presence(
+                                k,
+                                false,
+                                Some(&local),
+                                cfg.display_name.as_deref(),
+                                ts,
+                            ) {
+                                publish_to_pubsub(pubsub.as_ref(), &local_hex, &ev).await;
+                                lan_proof = Some(ev);
                             }
                         }
                     } else if !now_advertising && was_advertising {
+                        if let Some(ref k) = keys {
+                            let ts = now().max(last_lan_created_at + 1);
+                            last_lan_created_at = ts;
+                            if let Ok(clear) = build_lan_presence(k, true, None, None, ts) {
+                                publish_to_pubsub(pubsub.as_ref(), &local_hex, &clear).await;
+                            }
+                        }
+                        lan_proof = None;
                         if lan_advert.take().is_some() {
-                            send_lan_bye_to_all(&endpoint, &lan).await;
                             let _ = updates.try_send(Update::LanAdvertising(false));
                         }
-                    } else if now_advertising && name_changed
-                        && let Some(ref k) = keys
-                        && let Some(card) = lan.card(k, &local, cfg.display_name.as_deref())
-                    {
-                        for peer in lan.all_peer_identities() {
-                            send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":card})).await;
-                            lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
-                        }
                     }
-                    if cfg.lan_enabled
-                        && ((cfg.browsing && !was_browsing) || (!was_lan_enabled && (cfg.browsing || now_advertising)))
+                    if (cfg.browsing && !was_browsing)
+                        || (!was_lan_enabled && (cfg.browsing || now_advertising))
                     {
                         last_lan_scan = Instant::now();
                         spawn_lan_scan(&mut lan_scan_task, &lan_tx);
@@ -968,11 +1075,7 @@ async fn run(
                             if let Ok(clear) =
                                 build_encrypted_presence(&old_ch, true, None, None, ts)
                             {
-                                for (pk, rec) in &lan.peers {
-                                    if cfg.friend_keys.contains(pk) {
-                                        send(&endpoint, rec.peer, json!({"v":1,"type":"hello","proof":clear})).await;
-                                    }
-                                }
+                                publish_to_pubsub(pubsub.as_ref(), &local_hex, &clear).await;
                                 if !offline_lan_test() {
                                     tokio::spawn(async move {
                                         let _ = publish_event_to_relays(&clear).await;
@@ -993,15 +1096,9 @@ async fn run(
                         if let Ok(event) =
                             build_encrypted_presence(ch, false, Some(&local), None, ts)
                         {
+                            publish_to_pubsub(pubsub.as_ref(), &local_hex, &event).await;
                             proof = Some(event.clone());
                             published_channel = Some(ch.clone());
-                            // Share fresh encrypted presence directly with accepted friends on LAN.
-                            for (pk, rec) in &lan.peers {
-                                if cfg.friend_keys.contains(pk) {
-                                    send(&endpoint, rec.peer, json!({"v":1,"type":"hello","proof":event})).await;
-                                    lan.hello_sent.insert(rec.peer.pubkey_bytes(), Instant::now());
-                                }
-                            }
                             if !offline_lan_test() {
                                 let updates = updates.clone();
                                 publishing = Some(tokio::spawn(async move {
@@ -1014,18 +1111,25 @@ async fn run(
                 }
             }
             _ = ticker.tick(), if has_keys && cfg.online => {
+                if cfg.should_advertise(has_keys)
+                    && let Some(ref k) = keys
+                {
+                    let ts = now().max(last_lan_created_at + 1);
+                    last_lan_created_at = ts;
+                    if let Ok(ev) =
+                        build_lan_presence(k, false, Some(&local), cfg.display_name.as_deref(), ts)
+                    {
+                        publish_to_pubsub(pubsub.as_ref(), &local_hex, &ev).await;
+                        lan_proof = Some(ev);
+                    }
+                }
                 if let Some(ch) = cfg.channel.as_ref() {
                     let ts = now().max(last_created_at + 1);
                     last_created_at = ts;
                     if let Ok(event) = build_encrypted_presence(ch, false, Some(&local), None, ts) {
+                        publish_to_pubsub(pubsub.as_ref(), &local_hex, &event).await;
                         proof = Some(event.clone());
                         published_channel = Some(ch.clone());
-                        for (pk, rec) in &lan.peers {
-                            if cfg.friend_keys.contains(pk) {
-                                send(&endpoint, rec.peer, json!({"v":1,"type":"hello","proof":event})).await;
-                                lan.hello_sent.insert(rec.peer.pubkey_bytes(), Instant::now());
-                            }
-                        }
                         if !offline_lan_test() {
                             let updates = updates.clone();
                             publishing = Some(tokio::spawn(async move {
@@ -1038,28 +1142,24 @@ async fn run(
             }
             _ = lan_tick.tick() => {
                 if cfg.lan_enabled {
+                    connected_lan_peers = refresh_connected_lan_peers(
+                        &endpoint,
+                        &allowed_lan_peers,
+                        &discovered_hexes,
+                    )
+                    .await;
                     let at = now();
                     if let Some(snapshot) = lan.snapshot_if_changed(at) {
                         let _ = updates.try_send(Update::LanPeers(snapshot));
                     }
-                    // Keepalive probes for known LAN peers approaching staleness.
-                    let stale_peers: Vec<PeerIdentity> = lan
-                        .peers
-                        .values()
-                        .filter(|r| r.last_seen.elapsed() >= LAN_KEEPALIVE_INTERVAL)
-                        .map(|r| r.peer)
-                        .collect();
-                    for peer in stale_peers {
-                        send(&endpoint, peer, json!({"v":1,"type":"lan_probe"})).await;
-                    }
-                    let interval = if cfg.browsing {
+                    let period = if cfg.browsing {
                         Some(LAN_BROWSE_ACTIVE_INTERVAL)
                     } else if has_keys && cfg.online && !cfg.friend_keys.is_empty() {
                         Some(LAN_BROWSE_IDLE_INTERVAL)
                     } else {
                         None
                     };
-                    if let Some(period) = interval
+                    if let Some(period) = period
                         && last_lan_scan.elapsed() >= period
                     {
                         last_lan_scan = Instant::now();
@@ -1069,22 +1169,79 @@ async fn run(
             }
             Some(discovered) = lan_rx.recv() => {
                 if cfg.lan_enabled {
-                    let (merged, to_probe) = lan.merge_discovered(discovered, local_bytes);
+                    let (merged, hexes) = lan.merge_discovered(discovered, local_bytes);
+                    discovered_hexes = hexes;
+                    connected_lan_peers = refresh_connected_lan_peers(
+                        &endpoint,
+                        &allowed_lan_peers,
+                        &discovered_hexes,
+                    )
+                    .await;
                     if !merged.is_empty() {
                         let _ = endpoint.update_peers(merged).await;
                     }
-                    let my_card = if cfg.should_advertise(has_keys) {
-                        keys.as_ref().and_then(|k| lan.card(k, &local, cfg.display_name.as_deref()))
-                    } else {
-                        None
-                    };
-                    for peer in to_probe {
-                        send(&endpoint, peer, json!({"v":1,"type":"lan_probe"})).await;
-                        if let Some(ref card) = my_card {
-                            send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":card})).await;
-                            lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
+                }
+            }
+            Some(delivery) = async {
+                match pubsub_sub.as_mut() {
+                    Some(sub) => sub.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if !cfg.lan_enabled {
+                    continue;
+                }
+                let at = now();
+                let source_hex = delivery.source.id.as_str();
+                if source_hex == local_hex {
+                    continue;
+                }
+                let ev = delivery.event.as_event();
+                match ev.kind.as_u16() {
+                    PRESENCE_KIND => {
+                        if let Ok(source_peer) = PeerIdentity::from_pubkey_str(source_hex)
+                            && let Some(res) = verify_lan_presence(ev, source_hex, at)
+                        {
+                            let online_pk = match &res {
+                                LanPresenceResult::Online(p) => {
+                                    Some((p.pubkey.clone(), p.expires_at, p.updated_at))
+                                }
+                                LanPresenceResult::Clear { .. } => None,
+                            };
+                            lan.apply_presence(res, source_peer, own_pubkey.as_deref());
+                            if let Some((pk, exp, updated)) = online_pk
+                                && cfg.friend_keys.contains(&pk)
+                            {
+                                routes.apply_lan_friend(&pk, source_peer, exp, updated);
+                                if has_keys {
+                                    crate::store::bandwidth::set_verified_friend_peers(
+                                        routes.verified_friend_peers(at),
+                                    );
+                                }
+                            }
+                            if let Some(snapshot) = lan.snapshot_if_changed(at) {
+                                let _ = updates.try_send(Update::LanPeers(snapshot));
+                            }
+                        } else if let Some(grant) = routes.grants.get(&ev.pubkey.to_hex()).cloned()
+                            && let Some(decoded) = decrypt_presence(&grant, ev, at)
+                        {
+                            routes.apply_presence(std::slice::from_ref(&decoded), at);
+                            if has_keys {
+                                crate::store::bandwidth::set_verified_friend_peers(
+                                    routes.verified_friend_peers(at),
+                                );
+                            }
+                            let _ = updates.try_send(Update::Presence(vec![decoded]));
                         }
                     }
+                    FRIEND_WRAP_KIND => {
+                        if let Some(ref k) = keys
+                            && let Some(opened) = open_friend_wrap(k, ev, at)
+                        {
+                            let _ = updates.try_send(Update::Wrap(opened));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some((presence_results, wraps)) = directory.recv(), if directory_open => {
@@ -1100,33 +1257,21 @@ async fn run(
             }
             _ = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                 let now_inst = Instant::now();
-                if let Some(i) = pending.iter().position(|p| p.deadline() <= now_inst) {
-                    let item = &mut pending[i];
-                    if item.attempt < 2 && routes.lookup(&item.key, now()).is_some_and(|p| same(p, item.peer)) {
-                        item.attempt += 1;
-                        item.transmit(&endpoint, proof.as_ref()).await;
-                    } else {
-                        let item = pending.swap_remove(i);
-                        let _ = updates.try_send(Update::Delivery(item.key, item.id, false));
-                    }
-                }
-                if let Some(i) = pending_signals.iter().position(|s| s.deadline() <= now_inst) {
-                    if pending_signals[i].attempt < 2 {
-                        pending_signals[i].attempt += 1;
-                        pending_signals[i].transmit(&endpoint).await;
-                    } else {
-                        pending_signals.swap_remove(i);
-                    }
-                }
-                for peer in lan.pop_due_probes() {
-                    send(&endpoint, peer, json!({"v":1,"type":"lan_probe"})).await;
-                    if cfg.should_advertise(has_keys)
-                        && let Some(ref k) = keys
-                        && let Some(card) = lan.card(k, &local, cfg.display_name.as_deref())
-                    {
-                        send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":card})).await;
-                        lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
-                    }
+                let Some(i) = pending.iter().position(|p| p.deadline() <= now_inst) else {
+                    continue;
+                };
+                let item = &mut pending[i];
+                let at = now();
+                let active_peer = lan
+                    .peer_for_pubkey(&item.key, at)
+                    .or_else(|| routes.lookup(&item.key, at));
+                if item.attempt < 2 && active_peer.is_some_and(|p| same(p, item.peer)) {
+                    item.attempt += 1;
+                    item.transmit(&endpoint, proof.as_ref(), lan_proof.as_ref())
+                        .await;
+                } else {
+                    let item = pending.swap_remove(i);
+                    let _ = updates.try_send(Update::Delivery(item.key, item.id, false));
                 }
             }
             command = out.recv() => {
@@ -1136,61 +1281,32 @@ async fn run(
                         if cfg.lan_enabled {
                             last_lan_scan = Instant::now();
                             spawn_lan_scan(&mut lan_scan_task, &lan_tx);
-                            for peer in lan.all_peer_identities() {
-                                send(&endpoint, peer, json!({"v":1,"type":"lan_probe"})).await;
-                            }
                         }
                     }
                     Some(Send::ClearChannel(ch)) => {
                         let ts = now().max(last_created_at + 1);
                         last_created_at = ts;
-                        if !offline_lan_test()
-                            && let Ok(clear) = build_encrypted_presence(&ch, true, None, None, ts)
-                        {
-                            tokio::spawn(async move {
-                                let _ = publish_event_to_relays(&clear).await;
-                            });
+                        if let Ok(clear) = build_encrypted_presence(&ch, true, None, None, ts) {
+                            publish_to_pubsub(pubsub.as_ref(), &local_hex, &clear).await;
+                            if !offline_lan_test() {
+                                tokio::spawn(async move {
+                                    let _ = publish_event_to_relays(&clear).await;
+                                });
+                            }
                         }
                     }
                     Some(Send::PublishWrap(wrap)) => {
+                        publish_to_pubsub(pubsub.as_ref(), &local_hex, &wrap).await;
                         if !offline_lan_test() {
                             tokio::spawn(async move {
                                 let _ = publish_event_to_relays(&wrap).await;
                             });
                         }
                     }
-                    Some(Send::DirectSignal(recipient_hex, signal)) => {
-                        if let Some(ref k) = keys
-                            && cfg.lan_enabled
-                            && pending_signals.len() < 16
-                            && let Ok(recipient_pk) = PublicKey::from_hex(&recipient_hex)
-                            && let Some(peer) = lan
-                                .peer_for_pubkey(&recipient_hex, now())
-                                .or_else(|| routes.lookup(&recipient_hex, now()))
-                            && let Ok(ev) = build_direct_friend_signal(
-                                k,
-                                recipient_pk,
-                                &local,
-                                &signal,
-                                now(),
-                            )
-                        {
-                            let item = PendingSignal {
-                                id: ev.id.to_hex(),
-                                peer,
-                                event: ev,
-                                attempt: 0,
-                                sent: Instant::now(),
-                            };
-                            item.transmit(&endpoint).await;
-                            pending_signals.push(item);
-                        }
-                    }
                     Some(Send::Ack(key, id)) => {
                         let at = now();
                         if let Some(peer) = lan
                             .peer_for_pubkey(&key, at)
-                            .filter(|_| cfg.friend_keys.contains(&key))
                             .or_else(|| routes.lookup(&key, at))
                         {
                             send(&endpoint, peer, json!({"v":1,"type":"ack","id":id})).await;
@@ -1204,7 +1320,6 @@ async fn run(
                         let at = now();
                         let Some(peer) = lan
                             .peer_for_pubkey(&key, at)
-                            .filter(|_| cfg.friend_keys.contains(&key))
                             .or_else(|| routes.lookup(&key, at))
                             .filter(|_| pending.len() < 32)
                         else {
@@ -1212,14 +1327,30 @@ async fn run(
                             continue;
                         };
                         endpoint.register_peer_identity(peer).await.ok();
-                        let item = Pending { key, id, peer, text, attempt: 0, sent: Instant::now() };
-                        item.transmit(&endpoint, proof.as_ref()).await;
+                        let item = Pending {
+                            key,
+                            id,
+                            peer,
+                            text,
+                            attempt: 0,
+                            sent: Instant::now(),
+                        };
+                        item.transmit(&endpoint, proof.as_ref(), lan_proof.as_ref())
+                            .await;
                         pending.push(item);
                     }
                 }
             }
             result = rx.recv_batch_into(&mut batch, 16) => {
                 result.context("Direct messages stopped")?;
+                let Some(ref k) = keys else {
+                    batch.clear();
+                    continue;
+                };
+                if !cfg.online {
+                    batch.clear();
+                    continue;
+                }
                 let at = now();
                 if quota.0 != at { quota = (at, 0); }
                 for frame in batch.drain(..) {
@@ -1228,137 +1359,72 @@ async fn run(
                     }
                     quota.1 += 1;
                     let peer = frame.source_peer;
-                    let peer_full = peer.pubkey_full().to_string();
+                    let peer_hex = peer.pubkey_hex();
                     let Ok(packet) = serde_json::from_slice::<Value>(&frame.data) else { continue; };
                     if packet["v"] != 1 { continue; }
+                    if cfg.lan_enabled
+                        && !connected_lan_peers.contains(&peer_hex)
+                        && lan.pubkey_for_peer(peer, at).is_none()
+                    {
+                        connected_lan_peers = refresh_connected_lan_peers(
+                            &endpoint,
+                            &allowed_lan_peers,
+                            &discovered_hexes,
+                        )
+                        .await;
+                    }
+                    let on_lan = cfg.lan_enabled
+                        && (connected_lan_peers.contains(&peer_hex)
+                            || lan.pubkey_for_peer(peer, at).is_some());
+                    if on_lan
+                        && let Some(raw_lan) = packet.get("lan_proof")
+                        && let Ok(ev) = serde_json::from_value::<Event>(raw_lan.clone())
+                        && let Some(res) = verify_lan_presence(&ev, &peer_hex, at)
+                    {
+                        lan.apply_presence(res, peer, own_pubkey.as_deref());
+                        if let Some(snapshot) = lan.snapshot_if_changed(at) {
+                            let _ = updates.try_send(Update::LanPeers(snapshot));
+                        }
+                    }
                     match packet["type"].as_str() {
-                        Some("lan_probe") => {
-                            if cfg.should_advertise(has_keys)
-                                && let Some(ref k) = keys
-                                && let Some(card) = lan.card(k, &local, cfg.display_name.as_deref())
-                            {
-                                send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":card})).await;
-                                lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
-                                if let Some(pk) = lan.pubkey_for_peer(peer, at)
-                                    && cfg.friend_keys.contains(pk)
-                                    && let Some(ref p) = proof
-                                {
-                                    send(&endpoint, peer, json!({"v":1,"type":"hello","proof":p})).await;
-                                    lan.hello_sent.insert(peer.pubkey_bytes(), Instant::now());
-                                }
-                            }
-                        }
-                        Some("lan_card") => {
-                            if !cfg.lan_enabled {
-                                continue;
-                            }
-                            let Some(raw) = packet.get("card") else { continue; };
-                            let Ok(ev) = serde_json::from_value::<Event>(raw.clone()) else { continue; };
-                            let Some(card) = verify_lan_card(&ev, &peer_full, at) else { continue; };
-                            if keys.as_ref().is_some_and(|k| k.public_key().to_hex() == card.pubkey) {
-                                continue;
-                            }
-                            let card_pk = card.pubkey.clone();
-                            lan.record_card(
-                                card.pubkey,
-                                card.name,
-                                peer,
-                                card.updated_at,
-                                card.expires_at,
-                            );
-                            if cfg.friend_keys.contains(&card_pk) {
-                                routes.apply_lan_friend(&card_pk, peer, card.expires_at, card.updated_at);
-                                if has_keys {
-                                    crate::store::bandwidth::set_verified_friend_peers(
-                                        routes.verified_friend_peers(at),
-                                    );
-                                }
-                                if cfg.online
-                                    && let Some(ref p) = proof
-                                    && lan
-                                        .hello_sent
-                                        .get(&peer.pubkey_bytes())
-                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-                                {
-                                    send(&endpoint, peer, json!({"v":1,"type":"hello","proof":p})).await;
-                                    lan.hello_sent.insert(peer.pubkey_bytes(), Instant::now());
-                                }
-                            }
-                            if cfg.should_advertise(has_keys)
-                                && let Some(ref k) = keys
-                                && lan
-                                    .card_sent
-                                    .get(&peer.pubkey_bytes())
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(15))
-                                && let Some(my_card) = lan.card(k, &local, cfg.display_name.as_deref())
-                            {
-                                send(&endpoint, peer, json!({"v":1,"type":"lan_card","card":my_card})).await;
-                                lan.card_sent.insert(peer.pubkey_bytes(), Instant::now());
-                            }
-                            if let Some(snapshot) = lan.snapshot_if_changed(at) {
-                                let _ = updates.try_send(Update::LanPeers(snapshot));
-                            }
-                        }
-                        Some("lan_bye") => {
-                            if !cfg.lan_enabled {
-                                continue;
-                            }
-                            lan.remove_by_peer(peer);
-                            if let Some(snapshot) = lan.snapshot_if_changed(at) {
-                                let _ = updates.try_send(Update::LanPeers(snapshot));
-                            }
-                        }
-                        Some("signal") => {
-                            let Some(ref k) = keys else { continue; };
-                            if !cfg.lan_enabled {
-                                continue;
-                            }
-                            let Some(raw) = packet.get("event") else { continue; };
-                            let Ok(ev) = serde_json::from_value::<Event>(raw.clone()) else { continue; };
-                            let Some(opened) = open_direct_friend_signal(k, &ev, &peer_full, at) else {
-                                continue;
-                            };
-                            send(&endpoint, peer, json!({"v":1,"type":"signal_ack","id":ev.id.to_hex()})).await;
-                            let _ = updates.try_send(Update::Wrap(opened));
-                        }
-                        Some("signal_ack") => {
-                            let Some(id) = signal_id(&packet) else { continue; };
-                            if let Some(i) = pending_signals
-                                .iter()
-                                .position(|s| s.id == id && same(s.peer, peer))
-                            {
-                                pending_signals.swap_remove(i);
-                            }
-                        }
                         Some("hello") if packet.get("proof").is_some() => {
-                            let Some(ref k) = keys else { continue; };
-                            if let Some(result) = routes.verify_hello_result(&packet, peer, k.public_key(), at) {
+                            if let Some(res) = routes.verify_hello(&packet, peer, k.public_key(), at) {
                                 crate::store::bandwidth::set_verified_friend_peers(
                                     routes.verified_friend_peers(at),
                                 );
-                                let _ = updates.try_send(Update::Presence(vec![result]));
+                                let _ = updates.try_send(Update::Presence(vec![res]));
                             }
                         }
                         Some("msg") => {
-                            let Some(ref k) = keys else { continue; };
-                            if !cfg.online {
-                                continue;
-                            }
                             let Some(id) = message_id(&packet) else { continue; };
                             let Some(text) = incoming_text(&packet) else { continue; };
                             if let Some(key) = routes.sender(&packet, peer, k.public_key(), at) {
                                 crate::store::bandwidth::set_verified_friend_peers(
                                     routes.verified_friend_peers(at),
                                 );
-                                let _ = updates.try_send(Update::Message(key, id.into(), text));
-                            } else if packet.get("proof").is_none() {
+                                let _ = updates.try_send(Update::Message {
+                                    key,
+                                    id: id.into(),
+                                    text,
+                                    from_lan: on_lan,
+                                });
+                            } else if on_lan
+                                && cfg.show_on_lan
+                                && let Some(key) = lan.pubkey_for_peer(peer, at)
+                            {
+                                let _ = updates.try_send(Update::Message {
+                                    key,
+                                    id: id.into(),
+                                    text,
+                                    from_lan: true,
+                                });
+                            } else if packet.get("proof").is_none()
+                                && packet.get("lan_proof").is_none()
+                            {
                                 send(&endpoint, peer, json!({"v":1,"type":"need_proof","id":id})).await;
                             }
                         }
                         Some(kind @ ("ack" | "need_proof")) => {
-                            if !has_keys || !cfg.online {
-                                continue;
-                            }
                             let Some(id) = message_id(&packet) else { continue; };
                             let Some(i) = pending.iter().position(|p| p.id == id && same(p.peer, peer)) else {
                                 continue;
@@ -1368,7 +1434,9 @@ async fn run(
                                 let _ = updates.try_send(Update::Delivery(item.key, item.id, true));
                             } else if pending[i].attempt == 0 {
                                 pending[i].attempt = 1;
-                                pending[i].transmit(&endpoint, proof.as_ref()).await;
+                                pending[i]
+                                    .transmit(&endpoint, proof.as_ref(), lan_proof.as_ref())
+                                    .await;
                             }
                         }
                         _ => {}
@@ -1378,8 +1446,18 @@ async fn run(
         }
     }
 
-    if lan_advert.take().is_some() {
-        send_lan_bye_to_all(&endpoint, &lan).await;
+    if let Some(ref k) = keys
+        && lan_proof.take().is_some()
+    {
+        let ts = now().max(last_lan_created_at + 1);
+        if let Ok(clear) = build_lan_presence(k, true, None, None, ts) {
+            publish_to_pubsub(pubsub.as_ref(), &local_hex, &clear).await;
+        }
+    }
+    drop(lan_advert);
+    drop(pubsub_sub);
+    if let Some(client) = pubsub {
+        client.shutdown().await;
     }
     if has_keys {
         crate::store::bandwidth::set_verified_friend_peers(HashSet::new());
@@ -1471,7 +1549,7 @@ mod tests {
         let mut batch = Vec::new();
         timeout(Duration::from_secs(15), async {
             loop {
-                item.transmit(&source, Some(&proof)).await;
+                item.transmit(&source, Some(&proof), None).await;
                 tokio::select! {
                     _ = sleep(Duration::from_millis(300)) => continue,
                     result = rx.recv_batch_into(&mut batch, 1) => { result.unwrap(); }
@@ -1527,8 +1605,8 @@ mod tests {
         let remote = Identity::generate();
         let local_peer = PeerIdentity::from_pubkey_full(local.pubkey_full());
         let remote_peer = PeerIdentity::from_pubkey_full(remote.pubkey_full());
-        let mut lan = LanState::default();
-        let (merged, to_probe) = lan.merge_discovered(
+        let mut lan = LanDirectory::default();
+        let (merged, hexes) = lan.merge_discovered(
             vec![
                 PeerConfig::for_peer_with_address(local_peer, "udp", "127.0.0.1:9001"),
                 PeerConfig::for_peer_with_address(remote_peer, "udp", "127.0.0.1:9002"),
@@ -1536,7 +1614,6 @@ mod tests {
             local.pubkey_bytes(),
         );
         assert_eq!(merged.len(), 1);
-        assert_eq!(to_probe.len(), 1);
-        assert!(same(to_probe[0], remote_peer));
+        assert_eq!(hexes, vec![remote_peer.pubkey_hex()]);
     }
 }

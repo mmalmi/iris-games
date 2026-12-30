@@ -128,24 +128,14 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
             boolean focused=draft!=null && draft.hasFocus();
             body.removeAllViews();
             JSONArray rows=state.optJSONArray("threads");
-            JSONArray lanPeers=state.optJSONArray("lan_peers");
             JSONObject current=null;
-            JSONObject currentLan=null;
             if(rows!=null && selected!=null)for(int i=0;i<rows.length();i++){
                 JSONObject row=rows.optJSONObject(i);
                 if(row!=null && selected.equals(row.optString("key")))current=row;
             }
-            if(current==null && lanPeers!=null && selected!=null)for(int i=0;i<lanPeers.length();i++){
-                JSONObject peer=lanPeers.optJSONObject(i);
-                String rel=peer==null?"":peer.optString("relation");
-                if(peer!=null && selected.equals(peer.optString("key"))
-                    && !"friend".equals(rel) && !"incoming".equals(rel))currentLan=peer;
-            }
-            if(current==null && currentLan==null){selected=null;draft=null;}
-            String title=current!=null?current.optString("name")
-                :(currentLan!=null?currentLan.optString("name"):"Friends & messages");
+            if(current==null){selected=null;draft=null;}
             LinearLayout header=ui.box(true);
-            header.addView(ui.label(title,19,WHITE,true),
+            header.addView(ui.label(current==null?"Friends & messages":current.optString("name"),19,WHITE,true),
                 new LinearLayout.LayoutParams(0,WRAP,1));
             header.addView(ui.button(selected==null?"Done":"Back",false,()->{
                 if(selected==null)dialog.dismiss();else back();
@@ -156,13 +146,13 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
             LinearLayout content=ui.box(false);
             scroll.addView(content,MATCH,WRAP);
             body.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
-            if(current==null && currentLan==null){
+            if(current==null){
                 boolean online=state.optBoolean("online");
                 boolean lanEnabled=state.optBoolean("lan_enabled",true);
                 boolean lanVisible=state.optBoolean("lan_visible",true);
                 content.addView(ui.label(online ? (state.optBoolean("connected")?"Online · Friends only":"Connecting…"):"Invisible",16,MINT,true));
                 ui.gap(content,8);
-                content.addView(ui.label("Only accepted friends see when you’re online. Visible on local network lets people on the same network find and add you. Leaving the app turns online status off.",14,DIM,false));
+                content.addView(ui.label("Only accepted friends see when you’re online. Visible on local network lets people on the same network find and message you directly. Leaving the app turns online status off.",14,DIM,false));
                 ui.gap(content,10);
                 content.addView(ui.button(online?"Appear invisible":"Go online",!online,()->update("presence")),MATCH,WRAP);
                 if (lanEnabled) {
@@ -187,7 +177,11 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                     boolean first=true;
                     for(int i=0;i<rows.length();i++){
                         JSONObject row=rows.optJSONObject(i);
-                        if(row==null||row.optBoolean("request")!=(j==1))continue;
+                        if(row==null)continue;
+                        boolean isReq=row.optBoolean("request");
+                        boolean isFriend=row.optBoolean("friend",!isReq);
+                        if(j==0 && (!isFriend || isReq))continue;
+                        if(j==1 && !isReq)continue;
                         if(first){ui.gap(content,20);content.addView(ui.label(j==1?"Friend requests":"Players",16,WHITE,true));first=false;}
                         ui.gap(content,7);
                         boolean onLan=row.optBoolean("lan");
@@ -210,16 +204,19 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                     lanHeader.addView(ui.button("Refresh",false,()->update("lan:refresh")));
                     content.addView(lanHeader,MATCH,WRAP);
                     int shown=0;
-                    if (lanPeers!=null) for(int i=0;i<lanPeers.length();i++){
-                        JSONObject peer=lanPeers.optJSONObject(i);
-                        if(peer==null)continue;
-                        String rel=peer.optString("relation");
-                        if("friend".equals(rel)||"incoming".equals(rel))continue;
+                    if (rows!=null) for(int i=0;i<rows.length();i++){
+                        JSONObject row=rows.optJSONObject(i);
+                        if(row==null)continue;
+                        if(row.optBoolean("friend")||row.optBoolean("request"))continue;
                         ui.gap(content,7);
-                        String detail="outgoing".equals(rel)?"Request sent":"On local network";
-                        String peerKey=peer.optString("key");
-                        content.addView(ui.button(peer.optString("name")+"   ·   "+detail,false,()->{
-                            selected=peerKey;render();
+                        String info;
+                        if(row.optInt("unread")>0)info="New message";
+                        else if(row.optBoolean("outgoing"))info="Request sent";
+                        else if(row.optBoolean("lan"))info="On local network";
+                        else info="Offline";
+                        String peerKey=row.optString("key");
+                        content.addView(ui.button(row.optString("name")+"   ·   "+info,false,()->{
+                            selected=peerKey;update("focus:"+selected);
                         }),MATCH,WRAP);
                         shown++;
                     }
@@ -232,28 +229,22 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                 }
                 return;
             }
-            if(currentLan!=null){
-                String peerKey=currentLan.optString("key");
-                String rel=currentLan.optString("relation");
-                boolean signedIn=state.optBoolean("signed_in");
-                content.addView(ui.label("On your local network",15,MINT,true));
-                ui.gap(content,10);
-                if(!signedIn){
-                    content.addView(ui.label("Go online to add friends and message directly on your local network.",14,DIM,false));
-                    ui.gap(content,14);
-                    content.addView(ui.button("Go online & add friend",true,()->{
-                        if(update("presence:online"))update("friend:add:"+peerKey);
-                    }),MATCH,WRAP);
-                }else if("outgoing".equals(rel)){
-                    content.addView(ui.label("Friend request sent. Waiting for them to accept.",14,DIM,false));
-                    ui.gap(content,14);
-                    content.addView(ui.button("Cancel request",false,()->update("friend:cancel:"+peerKey)),MATCH,WRAP);
-                }else{
-                    content.addView(ui.label("Add this player as a friend to see when they’re online and chat directly.",14,DIM,false));
-                    ui.gap(content,14);
-                    content.addView(ui.button("Add friend",true,()->update("friend:add:"+peerKey)),MATCH,WRAP);
+            boolean isFriend=current.optBoolean("friend",!current.optBoolean("request"));
+            boolean signedIn=state.optBoolean("signed_in");
+            boolean onlineMode=state.optBoolean("online");
+            String peerKey=current.optString("key");
+            if(!isFriend && !current.optBoolean("request")){
+                LinearLayout bar=ui.box(true);
+                bar.addView(ui.label(current.optBoolean("lan")?"On your local network":"Offline",14,MINT,true),
+                    new LinearLayout.LayoutParams(0,WRAP,1));
+                if(signedIn){
+                    if(current.optBoolean("outgoing"))
+                        bar.addView(ui.button("Cancel request",false,()->update("friend:cancel:"+peerKey)));
+                    else
+                        bar.addView(ui.button("Add friend",false,()->update("friend:add:"+peerKey)));
                 }
-                return;
+                content.addView(bar,MATCH,WRAP);
+                ui.gap(content,10);
             }
             JSONArray messages=current.optJSONArray("messages");
             if(messages!=null)for(int i=0;i<messages.length();i++){
@@ -272,8 +263,12 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                 ui.gap(content,8);
             }
             scroll.post(()->scroll.fullScroll(View.FOCUS_DOWN));
-            if(current.optBoolean("request")){
-                body.addView(ui.label("Accept this friend request to chat.",14,DIM,false));
+            if(!signedIn){
+                body.addView(ui.label("Go online to chat directly on your local network.",14,DIM,false));
+                ui.gap(body,8);
+                body.addView(ui.button("Go online",true,()->update("presence:online")),MATCH,WRAP);
+            }else if(current.optBoolean("request")){
+                body.addView(ui.label("Accept this friend request to save them in your friends list.",14,DIM,false));
                 ui.gap(body,8);
                 LinearLayout actions=ui.box(true);
                 actions.addView(ui.button("Decline",false,()->update("decline:"+selected)),new LinearLayout.LayoutParams(0,WRAP,1));
@@ -281,9 +276,13 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                 actions.addView(ui.button("Accept",true,()->update("accept:"+selected)),new LinearLayout.LayoutParams(0,WRAP,1));
                 body.addView(actions,MATCH,WRAP);
             }else{
+                boolean lanVisible=state.optBoolean("lan_visible",true);
+                boolean needsLanVisible=!isFriend && !lanVisible;
+                boolean canSend=current.optBoolean("online") && onlineMode && !needsLanVisible;
                 LinearLayout actions=ui.box(true);
                 draft=new EditText(ui.context);
-                draft.setHint(current.optBoolean("online")?"Message":"Offline");
+                draft.setHint(canSend?"Message":(!onlineMode?"Appear online to send":(needsLanVisible?"Turn on Visible on local network to message":"Offline")));
+                draft.setEnabled(canSend);
                 draft.setSingleLine(true);
                 draft.setText(input);
                 draft.setSelection(input.length());
@@ -291,7 +290,7 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                 draft.setOnEditorActionListener((v,a,e)->{if(a!=EditorInfo.IME_ACTION_SEND)return false; send();return true;});
                 actions.addView(draft,new LinearLayout.LayoutParams(0,WRAP,1));
                 Button send=ui.button("Send",true,this::send);
-                send.setEnabled(current.optBoolean("online"));
+                send.setEnabled(canSend);
                 actions.addView(send);
                 body.addView(actions,MATCH,WRAP);
                 if(focused)draft.requestFocus();

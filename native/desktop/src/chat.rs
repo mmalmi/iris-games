@@ -1,9 +1,6 @@
 use crate::{icons::Icon, library::Library, menu::Line, privacy};
 use fontdue::Font;
-use iris_games::{
-    frame::Frame,
-    friends::{Friends, LanPeer, Thread},
-};
+use iris_games::frame::Frame;
 use sdl3::{
     event::Event,
     gamepad::Button,
@@ -43,30 +40,6 @@ pub struct Chat {
     error: String,
 }
 
-enum SidebarEntry<'a> {
-    Thread(&'a Thread),
-    Lan(&'a LanPeer),
-}
-
-impl<'a> SidebarEntry<'a> {
-    fn key(&self) -> &'a str {
-        match self {
-            Self::Thread(t) => &t.key,
-            Self::Lan(p) => &p.key,
-        }
-    }
-}
-
-fn sidebar_entries(friends: &Friends) -> Vec<SidebarEntry<'_>> {
-    let mut out: Vec<SidebarEntry<'_>> = friends.threads.iter().map(SidebarEntry::Thread).collect();
-    for peer in &friends.lan_peers {
-        if peer.relation != "friend" && peer.relation != "incoming" {
-            out.push(SidebarEntry::Lan(peer));
-        }
-    }
-    out
-}
-
 fn done_button(width: f32) -> [f32; 4] {
     [width - 134., 24., 106., 36.]
 }
@@ -76,7 +49,10 @@ fn privacy_button(width: f32) -> [f32; 4] {
 fn refresh_lan_button(width: f32) -> [f32; 4] {
     [width - 442., 24., 130., 36.]
 }
-fn lan_action_button(height: f32) -> [f32; 4] {
+fn header_friend_button(width: f32) -> [f32; 4] {
+    [width - 166., 82., 138., 32.]
+}
+fn guest_profile_button(height: f32) -> [f32; 4] {
     [274., height - 95., 184., 46.]
 }
 fn privacy_rect(width: f32, i: usize) -> [f32; 4] {
@@ -103,18 +79,24 @@ impl Chat {
 
     pub fn conversation(&mut self, lib: &mut Library, sender: Option<String>) {
         self.open();
-        if let Some(i) = sidebar_entries(&lib.settings.friends)
+        if let Some(i) = lib
+            .settings
+            .friends
+            .threads
             .iter()
-            .position(|row| Some(row.key()) == sender.as_deref())
+            .position(|row| Some(row.key.as_str()) == sender.as_deref())
         {
             self.select(lib, i);
         }
     }
 
     fn select(&mut self, lib: &mut Library, i: usize) {
-        let key = sidebar_entries(&lib.settings.friends)
+        let key = lib
+            .settings
+            .friends
+            .threads
             .get(i)
-            .map(|entry| entry.key().to_owned());
+            .map(|row| row.key.clone());
         if let Some(key) = key {
             self.selected = Some(key);
             lib.settings.friends.focus(self.selected.as_deref());
@@ -207,16 +189,21 @@ impl Chat {
                 return;
             }
         }
-        let entries = sidebar_entries(&lib.settings.friends);
-        let rows = entries.len();
-        let pos = entries
+        let rows = lib.settings.friends.threads.len();
+        let pos = lib
+            .settings
+            .friends
+            .threads
             .iter()
-            .position(|entry| Some(entry.key()) == self.selected.as_deref());
-        let selected_is_lan =
-            matches!(pos.and_then(|i| entries.get(i)), Some(SidebarEntry::Lan(_)));
+            .position(|row| Some(row.key.as_str()) == self.selected.as_deref());
+        let signed_in = lib.settings.friends.signed_in();
+        let selected_non_friend = pos
+            .and_then(|i| lib.settings.friends.threads.get(i))
+            .is_some_and(|row| !row.friend && !row.request);
         let visible = (height as usize).saturating_sub(164) / 49;
         let mut submit = false;
         let mut reject = false;
+        let mut friend_toggle = false;
         let mut change = 0;
         match e {
             Event::KeyDown {
@@ -305,8 +292,13 @@ impl Chat {
                     }
                     return;
                 }
-                if selected_is_lan {
-                    if inside(lan_action_button(height as f32), *x, *y) {
+                if selected_non_friend
+                    && signed_in
+                    && inside(header_friend_button(width as f32), *x, *y)
+                {
+                    friend_toggle = true;
+                } else if !signed_in {
+                    if inside(guest_profile_button(height as f32), *x, *y) {
                         submit = true;
                     }
                 } else if *x >= 274. && *y >= height as f32 - 95. && *y < height as f32 - 49. {
@@ -325,32 +317,26 @@ impl Chat {
         let Some(pos) = pos else {
             return;
         };
-        let action = {
-            let entries = sidebar_entries(&lib.settings.friends);
-            match entries.get(pos) {
-                Some(SidebarEntry::Thread(row)) => {
-                    Some((row.key.clone(), false, row.request, String::new()))
-                }
-                Some(SidebarEntry::Lan(peer)) => {
-                    Some((peer.key.clone(), true, false, peer.relation.clone()))
-                }
-                None => None,
-            }
-        };
-        let Some((key, is_lan, is_request, relation)) = action else {
+        let Some((key, is_request, is_outgoing)) = lib
+            .settings
+            .friends
+            .threads
+            .get(pos)
+            .map(|row| (row.key.clone(), row.request, row.outgoing))
+        else {
             return;
         };
-        let result = if is_lan {
-            if !submit {
-                return;
-            }
-            if !lib.settings.friends.signed_in() {
-                lib.settings.apply("create")
-            } else if relation == "outgoing" {
+        let result = if friend_toggle {
+            if is_outgoing {
                 lib.settings.friends.cancel_request(&key)
             } else {
                 lib.settings.friends.add_friend(&key)
             }
+        } else if !signed_in {
+            if !submit {
+                return;
+            }
+            lib.settings.apply("create")
         } else if is_request && (submit || reject) {
             self.draft.clear();
             lib.settings.friends.decide(&key, submit)
@@ -441,7 +427,7 @@ impl Chat {
             let hint = if lib.settings.prefs.account().is_none() {
                 "Sign in under Settings → Profiles to use private friends and appear on your local network."
             } else {
-                "Online status is encrypted and shared only with accepted friends. Visible on local network lets people on the same network find and add you."
+                "Online status is encrypted and shared only with accepted friends. Visible on local network lets people on the same network find and message you directly."
             };
             p.wrap_text(x, hint_y, 14., 19., DIM, hint, width, 3);
             p.text(x, hint_y + 52., 14., LIME, &self.error, width);
@@ -451,56 +437,55 @@ impl Chat {
                 ..Default::default()
             };
         }
-        let entries = sidebar_entries(friends);
-        if !entries.is_empty() {
+        let rows = &friends.threads;
+        if !rows.is_empty() {
             p.card([28., 82., 222., h - 117.], PANEL, 14);
         }
         let visible = (height as usize).saturating_sub(164) / 49;
-        let start = self.offset.min(entries.len().saturating_sub(visible));
-        for (i, entry) in entries.iter().skip(start).take(visible).enumerate() {
+        let start = self.offset.min(rows.len().saturating_sub(visible));
+        for (i, row) in rows.iter().skip(start).take(visible).enumerate() {
             let y = 100. + 49. * i as f32;
-            let key = entry.key();
-            let chosen = self.selected.as_deref() == Some(key);
+            let chosen = self.selected.as_deref() == Some(row.key.as_str());
             if chosen {
                 p.card([32., y, 214., 46.], 0xff493332, 10);
             }
-            let (name, detail, accent) = match entry {
-                SidebarEntry::Thread(row) => {
-                    let detail = if row.request {
-                        if row.lan {
-                            "Friend request · LAN".into()
-                        } else {
-                            "Friend request".into()
-                        }
-                    } else if row.unread > 0 {
-                        "New message".into()
-                    } else if row.online {
-                        let base = if row.status.is_empty() {
-                            "Online"
-                        } else {
-                            &row.status
-                        };
-                        if row.lan {
-                            format!("{base} · LAN")
-                        } else {
-                            base.into()
-                        }
-                    } else {
-                        "Offline".into()
-                    };
-                    (&row.name[..], detail, !row.request && row.online)
+            let detail = if row.request {
+                if row.lan {
+                    "Friend request · LAN".into()
+                } else {
+                    "Friend request".into()
                 }
-                SidebarEntry::Lan(peer) => {
-                    let detail = if peer.relation == "outgoing" {
+            } else if row.unread > 0 {
+                "New message".into()
+            } else if !row.friend {
+                if row.outgoing {
+                    if row.lan {
                         "Request sent · LAN".into()
                     } else {
-                        "Local network".into()
-                    };
-                    (&peer.name[..], detail, peer.relation != "outgoing")
+                        "Request sent".into()
+                    }
+                } else if row.online && row.lan {
+                    "Local network".into()
+                } else {
+                    "Offline".into()
                 }
+            } else if row.online {
+                let base = if row.status.is_empty() {
+                    "Online"
+                } else {
+                    &row.status
+                };
+                if row.lan {
+                    format!("{base} · LAN")
+                } else {
+                    base.into()
+                }
+            } else {
+                "Offline".into()
             };
-            let label = display_name(key, name);
-            portrait(&mut p, key, 40., y + 7., 32.);
+            let accent = !row.request && row.online && !(!row.friend && row.outgoing);
+            let label = display_name(&row.key, &row.name);
+            portrait(&mut p, &row.key, 40., y + 7., 32.);
             p.text(82., y + 4., 16., WHITE, &label, 156.);
             p.text(
                 82.,
@@ -511,20 +496,34 @@ impl Chat {
                 156.,
             );
         }
-        let selected_entry = entries
+        let selected_row = rows
             .iter()
-            .find(|e| Some(e.key()) == self.selected.as_deref());
-        match selected_entry {
-            Some(SidebarEntry::Thread(row)) => {
+            .find(|r| Some(r.key.as_str()) == self.selected.as_deref());
+        match selected_row {
+            Some(row) => {
                 let title = display_name(&row.key, &row.name);
+                let show_friend_button = !row.friend && !row.request && friends.signed_in();
                 portrait(&mut p, &row.key, 274., 84., 30.);
-                p.text(314., 87., 19., WHITE, &title, w - 470.);
+                p.text(
+                    314.,
+                    87.,
+                    19.,
+                    WHITE,
+                    &title,
+                    if show_friend_button {
+                        (w - 606.).max(140.)
+                    } else {
+                        (w - 470.).max(140.)
+                    },
+                );
                 let status = if row.request {
                     if row.lan {
                         "Friend request · LAN".into()
                     } else {
                         "Friend request".into()
                     }
+                } else if !row.friend && row.online && row.lan {
+                    "Local network".into()
                 } else if row.online {
                     let base = if row.status.is_empty() {
                         "Online"
@@ -539,14 +538,46 @@ impl Chat {
                 } else {
                     "Offline".into()
                 };
-                p.text(
-                    w - 150.,
-                    91.,
-                    13.,
-                    if row.online { LIME } else { DIM },
-                    &status,
-                    124.,
-                );
+                if show_friend_button {
+                    p.text(
+                        w - 284.,
+                        91.,
+                        13.,
+                        if row.online { LIME } else { DIM },
+                        &status,
+                        110.,
+                    );
+                    let btn = header_friend_button(w);
+                    p.pill(btn, if row.outgoing { PANEL } else { LIME });
+                    p.text_centered(
+                        btn,
+                        13.,
+                        if row.outgoing { WHITE } else { INK },
+                        if row.outgoing {
+                            "Cancel request"
+                        } else {
+                            "Add friend"
+                        },
+                        true,
+                    );
+                } else {
+                    p.text(
+                        w - 150.,
+                        91.,
+                        13.,
+                        if row.online { LIME } else { DIM },
+                        &status,
+                        124.,
+                    );
+                }
+                if row.messages.is_empty() && !row.friend && !row.request {
+                    let hint = if friends.signed_in() {
+                        "Message directly on your local network, or click Add friend to stay connected anywhere."
+                    } else {
+                        "Sign in to chat directly with people on your local network."
+                    };
+                    p.wrap_text(274., 134., 14., 20., DIM, hint, w - 306., 3);
+                }
                 let mut lines = Vec::new();
                 for msg in row.messages.iter().rev() {
                     let clock = format_chat_clock(msg.created_at)
@@ -599,7 +630,11 @@ impl Chat {
                 }
                 let input_rect = [274., h - 95., w - 431., 46.];
                 let action_rect = [w - 147., h - 95., 113., 46.];
-                if row.request {
+                if !friends.signed_in() {
+                    let btn = guest_profile_button(h);
+                    p.pill(btn, LIME);
+                    p.text_centered(btn, 15., INK, "Create profile", true);
+                } else if row.request {
                     let decline_rect = [274., h - 95., 115., 46.];
                     p.pill(decline_rect, PANEL);
                     p.text_centered(decline_rect, 15., 0xff9386ff, "Decline", true);
@@ -607,10 +642,16 @@ impl Chat {
                     p.text_centered(action_rect, 15., INK, "Accept", true);
                 } else {
                     p.pill(input_rect, PANEL);
-                    let draft = if self.draft.is_empty() {
-                        "Write a message"
-                    } else {
+                    let draft = if !self.draft.is_empty() {
                         &self.draft
+                    } else if !friends.online_mode() {
+                        "Switch to Online to send"
+                    } else if !row.friend && !friends.lan_visible() {
+                        "Turn on Visible on local network to message"
+                    } else if !row.online {
+                        "Offline"
+                    } else {
+                        "Write a message"
                     };
                     p.text(
                         290.,
@@ -625,56 +666,12 @@ impl Chat {
                 }
                 p.text(274., h - 39., 14., DIM, &self.error, w - 306.);
             }
-            Some(SidebarEntry::Lan(peer)) => {
-                let title = display_name(&peer.key, &peer.name);
-                portrait(&mut p, &peer.key, 274., 84., 36.);
-                p.strong(322., 84., 20., WHITE, &title, w - 356.);
-                p.text(322., 110., 14., LIME, "On your local network", w - 356.);
-                let (copy, action_label) = if !friends.signed_in() {
-                    (
-                        "Sign in to add friends and message directly on your local network.",
-                        "Create profile",
-                    )
-                } else if peer.relation == "outgoing" {
-                    (
-                        "Friend request sent. Waiting for them to accept.",
-                        "Cancel request",
-                    )
-                } else {
-                    (
-                        "Add this player as a friend to see when they’re online and chat directly.",
-                        "Add friend",
-                    )
-                };
-                p.wrap_text(274., 154., 15., 22., DIM, copy, w - 306., 4);
-                let btn = lan_action_button(h);
-                p.pill(
-                    btn,
-                    if peer.relation == "outgoing" {
-                        PANEL
-                    } else {
-                        LIME
-                    },
-                );
-                p.text_centered(
-                    btn,
-                    15.,
-                    if peer.relation == "outgoing" {
-                        WHITE
-                    } else {
-                        INK
-                    },
-                    action_label,
-                    true,
-                );
-                p.text(274., h - 39., 14., DIM, &self.error, w - 306.);
-            }
             None => {
                 let (title, detail) = if !friends.enabled() {
                     if friends.lan_enabled() {
                         (
                             "Sign in to chat",
-                            "People on your local network appear here. Sign in under Settings → Profiles to add friends.",
+                            "People on your local network appear here. Sign in under Settings → Profiles to chat and add friends.",
                         )
                     } else {
                         (
@@ -682,14 +679,14 @@ impl Chat {
                             "Sign in under Settings → Profiles to add friends and see who’s online.",
                         )
                     }
-                } else if !friends.online_mode() && entries.is_empty() {
+                } else if !friends.online_mode() && rows.is_empty() {
                     (
                         "You’re invisible",
                         "You can still see online friends and nearby players. Switch to Online in Privacy settings to chat.",
                     )
                 } else if friends.online_mode() && !friends.connected {
                     ("Connecting…", "Checking friends’ online status")
-                } else if entries.is_empty() {
+                } else if rows.is_empty() {
                     (
                         "No friends nearby yet",
                         "Accepted friends, requests, and people on your local network appear here.",
@@ -700,7 +697,7 @@ impl Chat {
                         "Use ↑ and ↓ to select a friend or someone on your local network.",
                     )
                 };
-                let left = if entries.is_empty() { 28. } else { 270. };
+                let left = if rows.is_empty() { 28. } else { 270. };
                 let width = w - left - 28.;
                 let mid = h / 2.;
                 p.center_icon([left, mid - 62., width, 46.], 40., Icon::Chat, LIME);
@@ -726,7 +723,7 @@ mod tests {
     use super::{Chat, format_chat_clock};
     use crate::library::Library;
     use fontdue::Font;
-    use iris_games::{frame::Hud, friends::LanPeer, renderer::PLAYER_FACE_BASE};
+    use iris_games::{frame::Hud, friends::Thread, renderer::PLAYER_FACE_BASE};
     use std::collections::HashMap;
 
     #[test]
@@ -742,11 +739,12 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::new(dir.path().join("library"), true)?;
         let peer_key = "ab".repeat(32);
-        lib.settings.friends.lan_peers.push(LanPeer {
-            key: peer_key.clone(),
-            name: "Fallback Name".into(),
-            relation: "none".into(),
-        });
+        let mut row = Thread::default();
+        row.key = peer_key.clone();
+        row.name = "Fallback Name".into();
+        row.online = true;
+        row.lan = true;
+        lib.settings.friends.threads.push(row);
         let mut chat = Chat::default();
         chat.open();
         chat.selected = Some(peer_key.clone());
@@ -780,6 +778,12 @@ mod tests {
                 .hud
                 .iter()
                 .any(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "Done"))
+        );
+        assert!(
+            frame
+                .hud
+                .iter()
+                .any(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "Create profile"))
         );
         Ok(())
     }
