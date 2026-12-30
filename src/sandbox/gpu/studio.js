@@ -14,6 +14,7 @@ import {
   MESH_ALPHA_CUTOUT,
   MESH_MATERIAL_SHIFT,
   MESH_OP_INSTANCES,
+  MESH_SHADER_TAG_SHIFT,
   MESH_SKINNED,
   MESH_TANGENT,
   SCENE_GPU_TIER_SHIFT,
@@ -2052,7 +2053,7 @@ export class Studio {
           lean: (gFlags & DRAW_LEAN) !== 0,
           matSlot,
           mirrored: gFlags & 512,
-          pass: 0,
+          pass: ((mesh.flags >>> MESH_SHADER_TAG_SHIFT) << 16) >>> 0,
           offsetX: f[index + 16],
           offsetY: f[index + 17],
           offsetZ: f[index + 18],
@@ -2141,7 +2142,7 @@ export class Studio {
       item.k = k
       item.key = key
       item.mirrored = mirrored ? 1 : 0
-      item.pass = pass
+      item.pass = (pass | ((mesh.flags >>> MESH_SHADER_TAG_SHIFT) << 16)) >>> 0
       item.boneBase = skinned ? (flags >>> 16) & 0xffff : 0
       item.shadowKind = shadowKind
       item.spot = (flags & 8192) !== 0

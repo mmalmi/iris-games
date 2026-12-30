@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MESH_MATERIAL_MASK,
+  MESH_MATERIAL_SHIFT,
   MESH_OP_UPLOAD,
+  MESH_SHADER_TAG_MASK,
+  MESH_SHADER_TAG_SHIFT,
   MESH_SKINNED,
   MESH_TANGENT,
   SKINNED_TANGENT_VERTEX_BYTES,
@@ -90,11 +94,16 @@ test('ABI decodes MESH_TANGENT (52 B / 60 B) and compressed BC7/BC3/ASTC texture
 
   const mem = new Uint8Array(4096)
   const view = new DataView(mem.buffer)
-  // Upload 2 skinned+tangent vertices (120 bytes) at offset 256.
+  // Upload 2 skinned+tangent vertices (120 bytes) at offset 256 with a 16-bit semantic shader tag.
+  assert.equal(MESH_SHADER_TAG_SHIFT, 16)
+  assert.equal(MESH_SHADER_TAG_MASK, 0xffff0000)
+  assert.equal((MESH_SHADER_TAG_MASK & MESH_MATERIAL_MASK) >>> 0, 0)
+  const taggedFlags = (MESH_SKINNED | MESH_TANGENT | (3 << MESH_MATERIAL_SHIFT) | (0x80a5 << MESH_SHADER_TAG_SHIFT)) >>> 0
+  assert.equal(vertexStride(taggedFlags), SKINNED_TANGENT_VERTEX_BYTES)
   view.setUint16(0, MESH_OP_UPLOAD, true)
   view.setUint16(2, 1, true)
   view.setUint32(4, 7, true)
-  view.setUint32(8, MESH_SKINNED | MESH_TANGENT, true)
+  view.setUint32(8, taggedFlags, true)
   view.setUint32(12, 256, true)
   view.setUint32(16, 2, true)
   view.setUint32(20, 0, true)
@@ -103,6 +112,7 @@ test('ABI decodes MESH_TANGENT (52 B / 60 B) and compressed BC7/BC3/ASTC texture
   const meshes = readMeshOps(view, mem, 0, 28, transfer)
   assert.equal(meshes.length, 1)
   assert.equal(meshes[0]!.op === MESH_OP_UPLOAD && meshes[0]!.vertices.byteLength, 120)
+  assert.equal(meshes[0]!.op === MESH_OP_UPLOAD && (meshes[0]!.flags >>> MESH_SHADER_TAG_SHIFT), 0x80a5)
 
   // 8x8 BC7 with mipmap chain: 8x8 (4 blks=64B) + 4x4 (1 blk=16B) + 2x2 (1 blk=16B) + 1x1 (1 blk=16B) = 112 B.
   assert.equal(compressedTextureBytes(8, 8, false), 64)

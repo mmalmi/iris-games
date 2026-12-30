@@ -7,11 +7,16 @@ import {
   DRAW_ALPHA_CUTOUT,
   DRAW_ALT_SOLID,
   DRAW_BYTES,
+  DRAW_INDIRECT_GROUP,
+  DRAW_OVERLAY,
+  DRAW_TRANSLUCENT,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
   MAX_GPU_UNIFORMS,
   MAX_MESHES,
+  MESH_OP_INSTANCES,
   MESH_OP_UPLOAD,
+  MESH_SHADER_TAG_SHIFT,
   MESH_SKINNED,
   SCENE_GPU,
   SCENE_GPU_PALETTE,
@@ -2030,6 +2035,201 @@ test('tierVariants compiles only drawn MAX_TIER pipelines asynchronously and byp
     await Promise.resolve()
     assert.equal(renderer.studio.tierPipe('mist', 1, fallback, true, true), fallback)
     assert.equal(compiled.length, 2, 'failed tier compile must not retry')
+    renderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
+})
+
+test('Studio packs MeshUpload 16-bit shaderTag into Instance.info.w for direct and indirect draws', async () => {
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable', 'indirect-first-instance']),
+    limits: { maxStorageBufferBindingSize: 64 << 20 },
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    addEventListener() {},
+    destroy() {},
+    createShaderModule: () => ({}),
+    createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createComputePipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createRenderPipelineAsync: () => Promise.resolve({ getBindGroupLayout: () => ({}) }),
+    createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+    createTexture: ({ size }: { size: [number, number] }) => ({
+      width: size[0],
+      height: size[1],
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginComputePass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        dispatchWorkgroups() {},
+        end() {},
+      }),
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        setIndexBuffer() {},
+        setViewport() {},
+        draw() {},
+        drawIndexed() {},
+        drawIndirect() {},
+        drawIndexedIndirect() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {},
+      submit() {},
+      onSubmittedWorkDone: () => Promise.resolve(),
+    },
+  }
+  const fakePreview = {
+    width: 0,
+    height: 0,
+    dataset: {} as Record<string, string>,
+    style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = { width: 320, height: 180, style: { imageRendering: '' }, getContext: () => null, after() {} } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 320,
+    height: 180,
+    style: { display: '' },
+    getContext: () => ({ canvas: { width: 320, height: 180, style: { display: '' } }, fillText() {}, clearRect() {}, setTransform() {}, fillRect() {}, drawImage() {} }),
+  } as unknown as HTMLCanvasElement
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = class {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16, INDIRECT: 32 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { COPY_DST: 1, TEXTURE_BINDING: 2, RENDER_ATTACHMENT: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2, COMPUTE: 4 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable', 'indirect-first-instance']),
+          limits: { maxStorageBufferBindingSize: 64 << 20 },
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+  try {
+    const Cls = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+      splitSolid: false, tierVariants: false,
+    })
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas) as unknown as {
+      ready: Promise<void>
+      studio: { drawU: Uint32Array; indirect: { groupU: Uint32Array } }
+      render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
+      dispose: () => void
+    }
+    await renderer.ready
+    const draws = new ArrayBuffer(DRAW_BYTES * 4)
+    const u = new Uint32Array(draws)
+    // 0: mesh 1 (tag 0x0000, solid pass 0)
+    u[0] = 1
+    u[1] = 0
+    u[2] = 0xffffffff
+    // 1: mesh 2 (tag 0x80a5, translucent pass 1)
+    u[20] = 2
+    u[21] = DRAW_TRANSLUCENT
+    u[22] = 0xffffffff
+    // 2: mesh 3 (tag 0x1234, overlay pass 2)
+    u[40] = 3
+    u[41] = DRAW_OVERLAY
+    u[42] = 0xffffffff
+    // 3: indirect group 10 targeting mesh 4 (tag 0x00c3, solid pass 0)
+    u[60] = 10
+    u[61] = DRAW_INDIRECT_GROUP
+    u[62] = 0xffffffff
+
+    const instBuf = new ArrayBuffer(80)
+    const instF = new Float32Array(instBuf)
+    instF[0] = 1
+    instF[4] = 1
+    instF[9] = 1
+    instF[14] = 1
+    instF[19] = 1
+
+    const verts = () => new Float32Array(27).buffer
+    const idx = () => new Uint32Array([0, 1, 2]).buffer
+    renderer.render(
+      {
+        meshOps: [
+          { op: MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0, vertices: verts(), indices: idx() },
+          { op: MESH_OP_UPLOAD, meshId: 2, texId: 0, flags: (0x80a5 << MESH_SHADER_TAG_SHIFT) >>> 0, vertices: verts(), indices: idx() },
+          { op: MESH_OP_UPLOAD, meshId: 3, texId: 0, flags: (0x1234 << MESH_SHADER_TAG_SHIFT) >>> 0, vertices: verts(), indices: idx() },
+          { op: MESH_OP_UPLOAD, meshId: 4, texId: 0, flags: (0x00c3 << MESH_SHADER_TAG_SHIFT) >>> 0, vertices: verts(), indices: idx() },
+          { op: MESH_OP_INSTANCES, groupId: 10, texId: 0, auxId: 0, targetMeshId: 4, flags: 0, instanceCount: 1, instances: instBuf },
+        ],
+        texOps: [],
+        hudOps: [],
+        draws,
+        drawsCount: 4,
+        scene: {
+          viewProj: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+          cameraPos: [0, 0, 0] as [number, number, number],
+          flags: 256,
+          sunDir: [0, 1, 0] as [number, number, number],
+          fogNear: 10,
+          fogFar: 100,
+          skyTop: 0xffffffff,
+          skyHorizon: 0xffffffff,
+          fogColor: 0xffffffff,
+          sunColor: 0xffffffff,
+          ambientColor: 0xffffffff,
+          uniforms: new Uint8Array(64),
+        },
+      },
+      320,
+      180,
+      1,
+    )
+    const byId = new Map<number, number>()
+    for (let slot = 0; slot < 3; slot++) {
+      byId.set(renderer.studio.drawU[slot * 24 + 20]!, renderer.studio.drawU[slot * 24 + 23]!)
+    }
+    assert.equal(byId.get(1), 0)
+    assert.equal(byId.get(2), ((0x80a5 << 16) | 1) >>> 0)
+    assert.equal(byId.get(3), ((0x1234 << 16) | 2) >>> 0)
+    assert.equal(renderer.studio.indirect.groupU[3], (0x00c3 << 16) >>> 0)
     renderer.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext

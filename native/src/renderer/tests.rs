@@ -1982,3 +1982,274 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     );
     Ok(())
 }
+
+#[test]
+fn studio_forwards_mesh_shader_tag_into_instance_info_w() -> Result<()> {
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&gpu::RequestAdapterOptions {
+        power_preference: gpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .expect("Metal adapter");
+    if !adapter
+        .features()
+        .contains(gpu::Features::INDIRECT_FIRST_INSTANCE)
+    {
+        return Ok(());
+    }
+    let font = test_font()?;
+    let mut graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    let world_wgsl = r#"
+struct Scene { vp: mat4x4f, eye: vec4f, pad: vec4f }
+struct Draw { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<storage, read> draws: array<Draw>;
+@group(0) @binding(2) var shadowTex: texture_depth_2d;
+@group(0) @binding(3) var shadowSamp: sampler_comparison;
+@group(0) @binding(4) var mirrorTex: texture_2d<f32>;
+@group(0) @binding(5) var localShadowTex: texture_depth_2d;
+@group(0) @binding(6) var repSamp: sampler;
+@group(1) @binding(0) var albedoTex: texture_2d<f32>;
+@group(1) @binding(1) var albedoSamp: sampler;
+
+struct Vin {
+  @location(0) pos: vec3f,
+  @location(1) nrm: vec3f,
+  @location(2) uv: vec2f,
+  @location(3) col: vec4f,
+}
+struct Vout {
+  @builtin(position) pos: vec4f,
+  @location(0) encoded: vec4f,
+}
+
+@vertex fn shadow(v: Vin, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f {
+  let d = draws[ii];
+  return scene.vp * (d.model * vec4f(v.pos, 1.0));
+}
+@vertex fn vertex(v: Vin, @builtin(instance_index) ii: u32) -> Vout {
+  let d = draws[ii];
+  let tag = d.info.w >> 16u;
+  let pass_id = d.info.w & 0xffffu;
+  var o: Vout;
+  o.pos = scene.vp * (d.model * vec4f(v.pos, 1.0));
+  o.encoded = vec4f(
+    f32(tag & 0xffu) / 255.0,
+    f32((tag >> 8u) & 0xffu) / 255.0,
+    f32(pass_id * 100u) / 255.0,
+    1.0,
+  );
+  return o;
+}
+@fragment fn fragment(v: Vout) -> @location(0) vec4f {
+  let _a = textureSample(albedoTex, albedoSamp, vec2f(0.5, 0.5));
+  let _s = textureSampleCompare(shadowTex, shadowSamp, vec2f(0.5, 0.5), 0.99);
+  return vec4f(v.encoded.rgb + _a.rgb * 0.0 + _s * 0.0, 1.0);
+}
+@fragment fn skyFragment(v: Vout) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+@fragment fn mistFragment(v: Vout) -> @location(0) vec4f { return vec4f(v.encoded.rgb, 1.0); }
+"#;
+    let lens_wgsl = r#"
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var bloomTex: texture_2d<f32>;
+struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Vout {
+  var p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var o: Vout;
+  o.pos = vec4f(p[i], 0.0, 1.0);
+  o.uv = vec2f(p[i].x * 0.5 + 0.5, 0.5 - p[i].y * 0.5);
+  return o;
+}
+@fragment fn copy(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv); }
+@fragment fn tent(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv); }
+@fragment fn bright(v: Vout) -> @location(0) vec4f { return textureSample(srcTex, samp, v.uv) * 0.0; }
+@fragment fn lens(v: Vout) -> @location(0) vec4f {
+  let b = textureSample(bloomTex, samp, v.uv);
+  return textureSample(srcTex, samp, v.uv) + b * 0.0;
+}
+"#;
+    graphics.set_shaders(Some(&crate::runtime::lighting::GameShaders {
+        world: world_wgsl.into(),
+        lens: lens_wgsl.into(),
+        field: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: 64,
+        lights_bytes: 1024,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: Vec::new(),
+    }));
+    assert!(graphics.studio.is_some());
+
+    let quad = |x0: f32, x1: f32| -> (Vec<u8>, Vec<u8>) {
+        let mut verts = Vec::with_capacity(4 * 36);
+        for (x, y) in [(x0, -0.8f32), (x1, -0.8), (x1, 0.8), (x0, 0.8)] {
+            verts.extend_from_slice(&x.to_le_bytes());
+            verts.extend_from_slice(&y.to_le_bytes());
+            verts.extend_from_slice(&0.5f32.to_le_bytes());
+            verts.extend_from_slice(&0.0f32.to_le_bytes());
+            verts.extend_from_slice(&0.0f32.to_le_bytes());
+            verts.extend_from_slice(&1.0f32.to_le_bytes());
+            verts.extend_from_slice(&0.5f32.to_le_bytes());
+            verts.extend_from_slice(&0.5f32.to_le_bytes());
+            verts.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        let mut indices = Vec::with_capacity(6 * 4);
+        for ix in [0u32, 1, 2, 0, 2, 3] {
+            indices.extend_from_slice(&ix.to_le_bytes());
+        }
+        (verts, indices)
+    };
+
+    let mut frame = Frame::default();
+    frame.flags = 1;
+    frame.scene[0] = 1.0f32.to_bits();
+    frame.scene[5] = 1.0f32.to_bits();
+    frame.scene[10] = 1.0f32.to_bits();
+    frame.scene[15] = 1.0f32.to_bits();
+    frame.scene[19] = 256 | (1 << 10);
+    frame.uniforms = vec![0u8; 64];
+
+    // Mesh 1 (left): direct solid (pass=0), tag=0x28C8 (R=200, G=40, B=0)
+    let (v1, i1) = quad(-0.95, -0.35);
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0x28C8u32 << 16,
+        vertices: v1,
+        indices: i1,
+    });
+    // Mesh 2 (center): direct translucent (pass=1), tag=0xA050 (bit 31 set! R=80, G=160, B=100)
+    let (v2, i2) = quad(-0.30, 0.30);
+    frame.meshes.push(Mesh::Upload {
+        id: 2,
+        texture: 0,
+        flags: 0xA050u32 << 16,
+        vertices: v2,
+        indices: i2,
+    });
+    // Mesh 3 (right): indirect group 10 (pass=0), tag=0x46BE (R=190, G=70, B=0)
+    let (v3, i3) = quad(0.35, 0.95);
+    frame.meshes.push(Mesh::Upload {
+        id: 3,
+        texture: 0,
+        flags: 0x46BEu32 << 16,
+        vertices: v3,
+        indices: i3,
+    });
+    let mut inst_bytes = Vec::with_capacity(80);
+    inst_bytes.extend_from_slice(&2.0f32.to_le_bytes());
+    inst_bytes.extend_from_slice(&100.0f32.to_le_bytes());
+    inst_bytes.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+    inst_bytes.extend_from_slice(&0u32.to_le_bytes());
+    let mut ident = [0.0f32; 16];
+    ident[0] = 1.0;
+    ident[5] = 1.0;
+    ident[10] = 1.0;
+    ident[15] = 1.0;
+    for v in ident {
+        inst_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    frame.meshes.push(Mesh::Instances {
+        group_id: 10,
+        tex_id: 0,
+        aux_id: 0,
+        target_mesh_id: 3,
+        flags: 0,
+        instances: inst_bytes,
+    });
+
+    let make_draw = |id: u32, flags: u32| -> [u32; 20] {
+        let mut d = [0u32; 20];
+        d[0] = id;
+        d[1] = flags;
+        d[2] = 0xffff_ffff;
+        d[4] = 1.0f32.to_bits();
+        d[9] = 1.0f32.to_bits();
+        d[14] = 1.0f32.to_bits();
+        d[19] = 1.0f32.to_bits();
+        d
+    };
+    frame.draws.push(make_draw(1, 0));
+    frame.draws.push(make_draw(2, 1)); // DRAW_TRANSLUCENT => pass = 1
+    frame.draws.push(make_draw(10, 1 << 30)); // DRAW_INDIRECT_GROUP => pass = 0
+
+    graphics.upload(&frame)?;
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: Some("shader-tag target"),
+        size: gpu::Extent3d {
+            width: 64,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::Bgra8Unorm,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    graphics.draw(&frame, &view, None, [64, 32], [64.0, 32.0], 1.0)?;
+
+    let readback = graphics.device.create_buffer(&gpu::BufferDescriptor {
+        label: Some("shader-tag readback"),
+        size: 256 * 32,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = graphics.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        gpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: gpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(32),
+            },
+        },
+        target.size(),
+    );
+    graphics.queue.submit([enc.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(gpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = graphics.device.poll(gpu::PollType::Wait);
+    rx.recv().unwrap().unwrap();
+    let pixels = slice.get_mapped_range();
+    let sample = |x: usize| {
+        let off = 16 * 256 + x * 4;
+        (pixels[off + 2], pixels[off + 1], pixels[off]) // RGB from BGRA
+    };
+    let check = |label: &str, got: (u8, u8, u8), want: (u8, u8, u8)| {
+        assert!(
+            got.0.abs_diff(want.0) <= 3
+                && got.1.abs_diff(want.1) <= 3
+                && got.2.abs_diff(want.2) <= 3,
+            "{label}: got RGB={got:?}, want {want:?}"
+        );
+    };
+    check("direct solid (0x28C8, pass=0)", sample(12), (200, 40, 0));
+    check("direct mist (0xA050, pass=1)", sample(32), (80, 160, 100));
+    check("indirect solid (0x46BE, pass=0)", sample(52), (190, 70, 0));
+    Ok(())
+}

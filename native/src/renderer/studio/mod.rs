@@ -59,6 +59,7 @@ const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
 const MESH_TANGENT: u32 = 1 << 6;
 const MESH_MATERIAL_SHIFT: u32 = 8;
+const MESH_SHADER_TAG_SHIFT: u32 = 16;
 const INV255: f32 = 1.0 / 255.0;
 const HALTON_X: [f32; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
 const HALTON_Y: [f32; 8] = [
@@ -1628,7 +1629,7 @@ impl Studio {
                     lean: g_flags & DRAW_LEAN != 0,
                     mat_slot,
                     mirrored: u32::from(g_flags & 512 != 0),
-                    pass: 0,
+                    pass: (mesh.flags >> MESH_SHADER_TAG_SHIFT) << 16,
                     offset: [
                         f32::from_bits(d[16]),
                         f32::from_bits(d[17]),
@@ -1751,7 +1752,7 @@ impl Studio {
                 k: 0,
                 key,
                 mirrored: u32::from(mirrored),
-                pass,
+                pass: pass | ((mesh.flags >> MESH_SHADER_TAG_SHIFT) << 16),
                 bone_base: if skinned { flags >> 16 } else { 0 },
                 shadow_kind,
                 spot: flags & 8192 != 0,
