@@ -4068,6 +4068,21 @@
     pause(false)
   }
 
+  function toggleControlsModal() {
+    if (controlsModalOpen) {
+      closeControlsModal()
+    } else if (
+      !anyModalOpen &&
+      !failure &&
+      !showSessionIssue &&
+      !social?.isOpen() &&
+      !liveRef?.isOpen() &&
+      !profileRef?.isOpen()
+    ) {
+      openControlsModal()
+    }
+  }
+
   function setKey(code: string, down: boolean) {
     const mapped = resolvePhysicalKey(code, keyOverrides, escapeAlias)
     if (mapped === 'Escape') {
@@ -4150,6 +4165,12 @@
     if (e.code === 'CapsLock') {
       if (e.repeat) return
       capsLockOn = e.getModifierState('CapsLock')
+    }
+    // Games never receive F1, but a player may have chosen it as the Esc alias.
+    if (e.code === 'F1' && escapeAlias !== 'F1' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      e.preventDefault()
+      if (!e.repeat) toggleControlsModal()
+      return
     }
     if (controlsModalOpen && rebindingAction) {
       e.preventDefault()
@@ -5824,7 +5845,7 @@
               />
             </button>
           {/if}
-          <button aria-label="Controls" aria-keyshortcuts="C" onclick={openControlsModal}>
+          <button aria-label="Controls" aria-keyshortcuts="C F1" onclick={openControlsModal}>
             <Icon name="keyboard" size={19} />Controls{#if !touchMode}<kbd>C</kbd>{/if}
           </button>
           <button onclick={openSavesModal}><Icon name="folder" size={19} />Saves<Icon name="right" size={14} /></button>
@@ -6113,6 +6134,7 @@
       {voicePttStandby}
       {voicePermissionPending}
       onOpenOverlay={openOverlay}
+      onOpenControls={escapeAlias === 'F1' ? undefined : openControlsModal}
       onOpenLive={() => liveRef?.open()}
       onOpenLiveChat={() => liveRef?.openChat()}
       onCloseStreamChat={() => {
@@ -6771,6 +6793,8 @@
     }
   }}
   onclose={() => {
+    // The browser reports a close late. F1 may have opened Controls again by then.
+    if (controlsDialog.open) return
     controlsModalOpen = false
     rebindingAction = ''
     pause(false)
@@ -6786,9 +6810,9 @@
       Select an action and press a key. Assigned keys swap. Changes apply immediately on this device.
     {/if}
     {#if keyboardLockSupported}
-      Shift+Tab opens Iris Games. Fullscreen captures Esc taps for the game (hold Esc to exit).
+      Fullscreen captures Esc taps for the game (hold Esc to exit).
     {:else}
-      Shift+Tab opens Iris Games. Use the Esc alias or Send Esc when the browser captures Esc.
+      Use the Esc alias or Send Esc when the browser captures Esc.
     {/if}
   </p>
   {#if bundle.spec.pointerLock}
@@ -6838,6 +6862,16 @@
       </button>
     {/each}
   </div>
+  {#if !touchMode}
+    <div class="host-keys" data-testid="host-keys">
+      {#if escapeAlias !== 'F1'}<span><kbd>F1</kbd>Controls</span>{/if}
+      <span><kbd>Shift+Tab</kbd>Overlay</span>
+      {#if bundle.spec.multiplayer}
+        {#if !keyOverrides.KeyT && escapeAlias !== 'KeyT'}<span><kbd>T</kbd>Chat</span>{/if}
+        {#if micMode === 'ptt' && !keyOverrides.KeyV && escapeAlias !== 'KeyV'}<span><kbd>V</kbd>Push to talk</span>{/if}
+      {/if}
+    </div>
+  {/if}
   <div class="row">
     <button class="secondary" onclick={sendGameEscape}>Send Esc</button>
     <button class="secondary" onclick={resetKeyBindings}>Reset</button>
@@ -8546,6 +8580,27 @@
   .bind-row.listening {
     border-color: var(--green);
     background: #d5ff781a;
+  }
+  .host-keys {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin: 0 0 14px;
+    color: #b7bcd9;
+    font-size: 13px;
+  }
+  .host-keys span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .host-keys kbd {
+    padding: 2px 7px;
+    border-radius: 7px;
+    background: #080a16;
+    border: 1px solid #ffffff28;
+    font-size: 12px;
+    color: white;
   }
   .bind-row kbd {
     padding: 3px 9px;

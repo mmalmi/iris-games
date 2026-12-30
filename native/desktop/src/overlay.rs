@@ -8,7 +8,12 @@ use iris_games::{
     package::Control,
     renderer::{HOST_BRAND_TEXTURE, PLAYER_FACE_BASE},
 };
-use sdl3::{event::Event, gamepad::Button, keyboard::Scancode as Key, mouse::MouseButton};
+use sdl3::{
+    event::Event,
+    gamepad::Button,
+    keyboard::{Mod, Scancode as Key},
+    mouse::MouseButton,
+};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Copy)]
@@ -364,6 +369,15 @@ impl Overlay {
         self.selected = Action::Resume;
     }
 
+    /// F1 opens Controls from play or any overlay page, and returns to the game from Controls.
+    pub fn controls_key(&self) -> Action {
+        if self.page == Page::Controls {
+            Action::Resume
+        } else {
+            Action::Page(Page::Controls)
+        }
+    }
+
     pub fn hud_hit(&self, x: f32, y: f32) -> Option<Action> {
         self.hud_hits.iter().find_map(|&(id, [l, t, w, h])| {
             (x >= l && x < l + w && y >= t && y < t + h).then_some(id)
@@ -445,6 +459,23 @@ impl Overlay {
                 scancode: Some(Key::Space),
                 ..
             } if self.page == self::Page::Chat => return None,
+            Event::KeyDown {
+                scancode: Some(Key::C),
+                keymod,
+                repeat: false,
+                ..
+            } if self.page != self::Page::Chat
+                && !keymod.intersects(
+                    Mod::LCTRLMOD
+                        | Mod::RCTRLMOD
+                        | Mod::LALTMOD
+                        | Mod::RALTMOD
+                        | Mod::LGUIMOD
+                        | Mod::RGUIMOD,
+                ) =>
+            {
+                return Some(Page(self::Page::Controls));
+            }
             Event::KeyDown {
                 scancode: Some(Key::Return | Key::KpEnter | Key::Space),
                 repeat: false,
@@ -713,14 +744,16 @@ impl Painter<'_, '_> {
                 .text(x + gap, y + 4., 14., WHITE, &c.action, per_col - gap);
         }
         self.p.rect([x, bottom, w, 1.], 0x22ffffff);
-        self.p.text(
-            x,
-            bottom + 15.,
-            13.,
-            MUTED,
-            "Shift+Tab Menu  ·  T Chat  ·  V PTT  ·  F11 / Alt+Enter Fullscreen",
-            w - if end > 0 { 86. } else { 0. },
-        );
+        let room = w - if end > 0 { 86. } else { 0. };
+        let keys = [
+            "F1 Controls  ·  Shift+Tab Menu  ·  T Chat  ·  V PTT  ·  F11 Fullscreen",
+            "F1 Controls  ·  Shift+Tab Menu  ·  T Chat  ·  V PTT",
+            "F1 Controls  ·  Shift+Tab Menu",
+        ]
+        .into_iter()
+        .find(|keys| self.p.measure(13., keys) <= room)
+        .unwrap_or("F1 Controls");
+        self.p.text(x, bottom + 15., 13., MUTED, keys, room);
         if end > 0 {
             self.button(
                 Action::Scroll(-1),
@@ -1350,12 +1383,12 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
             };
             actions.push((Action::SocialGraph, title, "Public keys, names & links"));
         }
-        actions.push((Action::Page(Page::Controls), "Controls", ">"));
+        actions.push((Action::Page(Page::Controls), "Controls", "C"));
         actions.push((Action::Messages, "Messages", "F7"));
         if !game.link.is_empty() {
             actions.push((Action::Browser, "Open in browser", ""));
         }
-        actions.push((Action::Library, "Back to library", "F1"));
+        actions.push((Action::Library, "Back to library", ""));
         actions.push((Action::Quit, "Quit game", ""));
         let stride = if compact {
             if ctx.update.is_some() { 30. } else { 33. }
@@ -1567,9 +1600,9 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
         if lib.settings.prefs.show_overlay_hint {
             let prompt = (wants_lock && !ctx.locked) || !ctx.focused;
             let text = if prompt {
-                "Click to play  ·  Shift+Tab Overlay"
+                "Click to play  ·  Shift+Tab Overlay  ·  F1 Controls"
             } else {
-                "Shift+Tab Overlay"
+                "Shift+Tab Overlay  ·  F1 Controls"
             };
             let tw = text
                 .chars()
@@ -2387,6 +2420,18 @@ mod tests {
                         .any(|h| matches!(h,Hud::Text{text,..} if text=="F7"))
                 );
             }
+            // The last page drawn is Controls. Its key list must fit beside the scroll buttons.
+            let keys = game.frame.hud.iter().find_map(|h| match h {
+                Hud::Text { text, .. } if text.starts_with("F1 Controls") => Some(text.as_str()),
+                _ => None,
+            });
+            assert!(
+                keys.is_some_and(|k| !k.ends_with('…')),
+                "Controls keys are cut off at {size:?}: {keys:?}"
+            );
+            if size.0 >= 1024 {
+                assert!(keys.is_some_and(|k| k.ends_with("Fullscreen")));
+            }
             game.ui.scroll(24);
             game.frame.clear();
             draw(
@@ -2430,6 +2475,32 @@ mod tests {
             game.ui.event(&press(Button::South)),
             Some(Action::Page(Page::Multiplayer))
         );
+        // F1 toggles Controls from play and from every page. C opens it unless text is being typed.
+        let c = |keymod| Event::KeyDown {
+            timestamp: 0,
+            window_id: 0,
+            keycode: None,
+            scancode: Some(Key::C),
+            keymod,
+            repeat: false,
+            which: 0,
+            raw: 0,
+        };
+        for page in [Page::Hidden, Page::Menu, Page::Chat, Page::Multiplayer] {
+            game.overlay(page);
+            assert_eq!(game.ui.controls_key(), Action::Page(Page::Controls));
+        }
+        game.overlay(Page::Controls);
+        assert_eq!(game.ui.controls_key(), Action::Resume);
+        game.overlay(Page::Menu);
+        assert_eq!(
+            game.ui.event(&c(Mod::NOMOD)),
+            Some(Action::Page(Page::Controls))
+        );
+        assert_eq!(game.ui.event(&c(Mod::LCTRLMOD)), None);
+        game.overlay(Page::Chat);
+        assert_eq!(game.ui.event(&c(Mod::NOMOD)), None);
+        game.overlay(Page::Menu);
         assert_eq!(game.ui.event(&press(Button::East)), Some(Action::Resume));
         Ok(())
     }

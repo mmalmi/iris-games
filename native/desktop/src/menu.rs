@@ -480,7 +480,7 @@ pub fn waiting((w, h): (u32, u32), font: &Font, title: &str, detail: &str) -> Fr
         h - 44.,
         14.,
         MUTED,
-        "F1 returns to the library",
+        "Shift+Tab opens the game menu",
         w - 2. * x,
     );
     Frame {

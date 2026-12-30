@@ -726,6 +726,124 @@ test('menus release pointer capture and in-game key swaps persist', async ({ pag
   }
 })
 
+test('F1 opens and closes Controls from play, the overlay and a pending rebind', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  const overlay = page.getByTestId('iris-overlay-bar')
+  const locked = () => page.evaluate(() => Boolean(document.pointerLockElement))
+  const frames = async () => Number(await canvas.getAttribute('data-frames'))
+  const hint = page.getByTestId('overlay-hint')
+  await expect(hint).toContainText('F1')
+  if (process.env.CAPTURE_SHOTS) await page.screenshot({ path: `${process.env.CAPTURE_SHOTS}/f1-hint.png` })
+
+  // From captured play: the mouse is released, solo play stops, and the same key resumes.
+  await page.keyboard.press('Escape') // fixture enters gameplay
+  const start = await frames()
+  await expect.poll(frames).toBeGreaterThan(start + 3)
+  await canvas.click()
+  await expect.poll(locked).toBe(true)
+  await page.keyboard.press('F1')
+  await expect(controls).toBeVisible()
+  await expect.poll(locked).toBe(false)
+  await expect(controls.getByTestId('host-keys')).toHaveText(/F1\s*Controls\s*Shift\+Tab\s*Overlay\s*T\s*Chat/)
+  if (process.env.CAPTURE_SHOTS) await page.screenshot({ path: `${process.env.CAPTURE_SHOTS}/f1-controls.png` })
+  await page.keyboard.press('F1')
+  await expect(controls).toBeHidden()
+  await expect(canvas).toBeFocused()
+  const resumed = await frames()
+  await expect.poll(frames).toBeGreaterThan(resumed + 3)
+
+  // From the overlay it opens Controls, and closing goes back to the game.
+  await page.keyboard.press('Shift+Tab')
+  await expect(overlay.getByRole('button', { name: 'Resume game' })).toBeFocused()
+  await page.keyboard.press('F1')
+  await expect(controls).toBeVisible()
+  await page.keyboard.press('F1')
+  await expect(controls).toBeHidden()
+  await expect(overlay).not.toBeVisible()
+
+  // F1 is never taken as a binding. It closes the dialog and leaves the key as it was.
+  await page.keyboard.press('F1')
+  const up = controls.getByRole('button', { name: /Move up/ })
+  await up.click()
+  await expect(up).toContainText('Press key')
+  await page.keyboard.press('F1')
+  await expect(controls).toBeHidden()
+  await page.keyboard.press('F1')
+  await expect(up.locator('kbd')).toHaveText('W')
+  await page.keyboard.press('F1')
+
+  // Another open dialog keeps the screen.
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('j')
+  const invite = page.getByRole('dialog', { name: 'Invite' })
+  await expect(invite).toBeVisible()
+  await page.keyboard.press('F1')
+  await expect(invite).toBeVisible()
+  await expect(controls).toBeHidden()
+})
+
+test('reopening Controls at once ignores the late close event of the previous dialog', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  await page.keyboard.press('F1')
+  await expect(controls).toBeVisible()
+  // Close and reopen in one task, so the browser reports the first close after the second open.
+  // Microtasks between the presses let the page update. They run before the close event.
+  const reopened = await page.evaluate(async () => {
+    const dialog = document.querySelector<HTMLDialogElement>('dialog[aria-label="Controls"]')!
+    const closed = new Promise((resolve) => dialog.addEventListener('close', resolve, { once: true }))
+    const press = () =>
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'F1', key: 'F1', cancelable: true }))
+    press()
+    for (let i = 0; i < 20; i++) await Promise.resolve()
+    press()
+    const open = dialog.open
+    await closed
+    return open
+  })
+  expect(reopened).toBe(true)
+  await expect(controls).toBeVisible()
+  await page.keyboard.press('F1')
+  await expect(controls).toBeHidden()
+  await expect(canvas).toBeFocused()
+})
+
+test('a player who already uses F1 as the Esc alias keeps it', async ({ page }) => {
+  const { pin } = await setupHapsSandbox([page])
+  await page.goto('/' + pin)
+  const canvas = page.locator('canvas[data-sandbox]')
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  const controls = page.getByRole('dialog', { name: 'Controls' })
+  await page.evaluate(() => {
+    for (const key of Object.keys(localStorage)) if (key.startsWith('iris-games:esc-alias:')) localStorage.removeItem(key)
+  })
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('c')
+  const alias = controls.getByRole('button', { name: /Game Esc alias/ })
+  await alias.click()
+  await page.keyboard.press('F10')
+  await expect(alias.locator('kbd')).toHaveText('F10')
+  await page.evaluate(() => {
+    for (const key of Object.keys(localStorage)) if (key.startsWith('iris-games:esc-alias:')) localStorage.setItem(key, 'F1')
+  })
+  await page.reload()
+  await expect(canvas).toHaveAttribute('data-state', 'ready')
+  await expect(page.getByTestId('overlay-hint')).not.toContainText('F1')
+  await page.keyboard.press('F1')
+  await expect(controls).toBeHidden()
+  await page.keyboard.press('Shift+Tab')
+  await page.keyboard.press('c')
+  await expect(alias.locator('kbd')).toHaveText('F1')
+  await expect(controls.getByTestId('host-keys')).not.toContainText('F1')
+})
+
 test('a pinned game reopens from IndexedDB with HTTP block requests blocked', async ({ page }) => {
   const { pin } = await setupHapsSandbox([page])
   // Seed the previous cache format with one verified block. Older versions

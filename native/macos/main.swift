@@ -369,6 +369,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard isFullscreenPlaying, model.active?.manifest.multiplayer == true else { return }
     showOverlay(.multiplayer)
   }
+  /// F1 opens Controls from play or any overlay page, and returns to the game from Controls.
+  private func toggleControls() {
+    guard isFullscreenPlaying, session != nil, window.attachedSheet == nil else { return }
+    if overlay != nil && session?.page == .controls {
+      resume()
+    } else {
+      showOverlay(.controls)
+    }
+  }
   private func openChat() {
     guard isFullscreenPlaying, session?.status != nil, window.attachedSheet == nil else { return }
     if overlay != nil && session?.page == .chat {
@@ -566,6 +575,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !event.isARepeat { self.resume() }
         return nil
       }
+      if event.keyCode == 122 {
+        if !event.isARepeat { self.toggleControls() }
+        return nil
+      }
       guard !(self.window.firstResponder is NSTextView),
         event.modifierFlags.intersection([.command, .control, .option]).isEmpty
       else { return event }
@@ -576,6 +589,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if !event.isARepeat {
           self.activatePtt(true)
         }
+        return nil
+      }
+      if event.keyCode == 8 && (session.page == .menu || session.page == .controls) {
+        if !event.isARepeat { self.perform(.controls) }
         return nil
       }
       guard session.page == .menu else { return event }
@@ -744,6 +761,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       rootView: HudTopLeftView(
         session: session, settings: settings,
         onOpenOverlay: { [weak self] in self?.gameMenu() },
+        onOpenControls: { [weak self] in self?.toggleControls() },
         onClickToPlay: { [weak view] in view?.focusAndLock() }))
     topLeftHud.isInteractive = hudInteractive
     topLeftHud.translatesAutoresizingMaskIntoConstraints = false
@@ -924,6 +942,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     view.onExit = { [weak self] error in self?.handleExit(error) }
     view.onMenu = { [weak self] in self?.gameMenu() }
     view.onChat = { [weak self] in self?.openChat() }
+    view.onControls = { [weak self] in self?.toggleControls() }
     view.onMultiplayer = { [weak self] in self?.openMultiplayer() }
     view.voicePttActive = { [weak self, weak session] in
       guard let self, let session else { return false }
@@ -1313,6 +1332,50 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     session?.availableUpdate = nil
     session?.dismissedUpdateKey = ""
+    // F1 toggles Controls from play and from the overlay. C toggles it inside the overlay only.
+    func press(_ keyCode: UInt16, _ characters: String) {
+      guard
+        let event = NSEvent.keyEvent(
+          with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+          windowNumber: window.windowNumber, context: nil, characters: characters,
+          charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode)
+      else { fail("could not create key event") }
+      // AppKit drops keys for a window that is not key, but still calls the overlay's monitor.
+      if overlay == nil { player?.keyDown(with: event) } else { NSApp.sendEvent(event) }
+      pumpRunLoop(0.05)
+    }
+    resume()
+    press(8, "c")
+    guard overlay == nil else { fail("C opened the overlay during play") }
+    press(122, "\u{F704}")
+    guard overlay != nil, session?.page == .controls, player?.playing == false else {
+      fail("F1 did not open Controls during play")
+    }
+    if let shotDir = ProcessInfo.processInfo.environment["IRIS_GAMES_SELFTEST_SCREENSHOT_DIR"],
+      let contentView = window.contentView
+    {
+      pumpRunLoop(0.15)
+      contentView.layoutSubtreeIfNeeded()
+      if let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) {
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
+        try? rep.representation(using: .png, properties: [:])?.write(
+          to: URL(fileURLWithPath: shotDir).appendingPathComponent("macos-controls.png"))
+      }
+    }
+    press(122, "\u{F704}")
+    guard overlay == nil, player?.playing == true, window.firstResponder === player else {
+      fail("F1 did not return from Controls to the game")
+    }
+    showOverlay(.menu)
+    pumpRunLoop(0.05)
+    press(8, "c")
+    guard session?.page == .controls else { fail("C did not open Controls in the overlay") }
+    press(8, "c")
+    guard session?.page == .menu else { fail("C did not close Controls in the overlay") }
+    press(122, "\u{F704}")
+    guard session?.page == .controls else { fail("F1 did not open Controls in the overlay") }
+    press(122, "\u{F704}")
+    guard overlay == nil else { fail("F1 did not close Controls opened from the overlay") }
     dockPlayer()
     pumpRunLoop(0.15)
     guard docked, !isFullscreenPlaying, model.hasDockedGame,

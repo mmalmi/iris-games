@@ -240,6 +240,7 @@ final class PlayerView: NSView {
   var onExit: ((String?) -> Void)?
   var onMenu: (() -> Void)?
   var onChat: (() -> Void)?
+  var onControls: (() -> Void)?
   var onMultiplayer: (() -> Void)?
   var onPtt: ((Bool) -> Void)?
   var voicePttActive: (() -> Bool)?
@@ -566,6 +567,10 @@ final class PlayerView: NSView {
     }
     if e.keyCode == 48 && e.modifierFlags.contains(.shift) {
       onMenu?()
+      return
+    }
+    if e.keyCode == 122 {
+      onControls?()
       return
     }
     if e.keyCode == 53 && captured {

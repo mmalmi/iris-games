@@ -302,6 +302,7 @@ private struct ControlsView: View {
       Text("Iris Games").font(.headline).foregroundStyle(.secondary)
       bindings(
         [
+          Control(action: "Controls", key: "F1"),
           Control(action: "Game menu", key: "⇧ Tab"),
           Control(action: "Full screen", key: "⌃⌘F"),
         ]
@@ -610,7 +611,7 @@ struct GameOverlay: View {
       case .invite:
         return (session.status?.world == true ? "Copy world link" : "Copy invite", "link", "⌘K")
       case .multiplayer: return (session.status == nil ? "Multiplayer" : "Players & session", "person.2.fill", "")
-      case .controls: return ("Controls", "keyboard.fill", "")
+      case .controls: return ("Controls", "keyboard.fill", "C")
       case .browser: return ("Open in browser", "safari.fill", "⌘B")
       case .library: return ("Back to library", "square.stack.fill", "⌘W")
       case .quit: return ("Quit game", "rectangle.portrait.and.arrow.right", "")
@@ -1009,6 +1010,7 @@ struct HudTopLeftView: View {
   @ObservedObject var session: GameSession
   @ObservedObject var settings: GameSettings
   let onOpenOverlay: () -> Void
+  let onOpenControls: () -> Void
   let onClickToPlay: () -> Void
 
   var body: some View {
@@ -1054,7 +1056,22 @@ struct HudTopLeftView: View {
             .foregroundStyle(.white.opacity(prompt ? 0.94 : 0.72))
           }
           .buttonStyle(.plain)
+          Button(action: onOpenControls) {
+            HStack(spacing: 4) {
+              Text("F1")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .padding(.horizontal, 6).padding(.vertical, 1)
+                .background(.white.opacity(0.14), in: Capsule())
+              Text("Controls")
+                .font(.system(size: 11.5, weight: .medium))
+            }
+            .foregroundStyle(.white.opacity(prompt ? 0.94 : 0.72))
+          }
+          .buttonStyle(.plain)
+          .padding(.leading, 6)
         }
+        .lineLimit(1)
+        .fixedSize()
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(ink.opacity(prompt ? 0.88 : 0.62), in: Capsule())

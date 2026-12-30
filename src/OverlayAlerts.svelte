@@ -92,6 +92,7 @@
   export let voicePttStandby = false
   export let voicePermissionPending = false
   export let onOpenOverlay: () => void = () => {}
+  export let onOpenControls: (() => void) | undefined = undefined
   export let onOpenLive: () => void = () => {}
   export let onOpenLiveChat: () => void = () => {}
   export let onCloseStreamChat: () => void = () => {}
@@ -328,25 +329,41 @@
 
 {#if showAmbient}
   {#if ready && !touchMode && showOverlayHint}
-    <button
-      type="button"
+    <div
       class="top-left-hint"
       class:below-fps={showFps}
       class:urgent={hintUrgent}
       class:locked={pointerLocked}
-      tabindex="-1"
-      disabled={pointerLocked}
       data-testid="overlay-hint"
-      aria-label={hintUrgent ? 'Click game to play or press Shift+Tab for Iris overlay' : 'Press Shift+Tab for Iris overlay'}
-      onclick={onOpenOverlay}
     >
-      {#if hintUrgent}
-        <span class="hint-lead">Click to play</span>
-        <span class="hint-sep" aria-hidden="true">·</span>
+      <button
+        type="button"
+        tabindex="-1"
+        disabled={pointerLocked}
+        aria-label={hintUrgent ? 'Click game to play or press Shift+Tab for Iris overlay' : 'Press Shift+Tab for Iris overlay'}
+        onclick={onOpenOverlay}
+      >
+        {#if hintUrgent}
+          <span class="hint-lead">Click to play</span>
+          <span class="hint-sep" aria-hidden="true">·</span>
+        {/if}
+        <kbd>Shift+Tab</kbd>
+        <span>Overlay</span>
+      </button>
+      {#if onOpenControls}
+        <button
+          type="button"
+          class="hint-controls"
+          tabindex="-1"
+          disabled={pointerLocked}
+          aria-label="Press F1 for controls"
+          onclick={onOpenControls}
+        >
+          <kbd>F1</kbd>
+          <span>Controls</span>
+        </button>
       {/if}
-      <kbd>Shift+Tab</kbd>
-      <span>Overlay</span>
-    </button>
+    </div>
   {/if}
 
   {#if hudChatActive}
@@ -775,9 +792,7 @@
     z-index: 7;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: auto;
-    min-height: 0;
+    gap: 12px;
     padding: 5px 10px;
     border-radius: 999px;
     background: #10152ad6;
@@ -786,21 +801,43 @@
     font: 550 12.5px/1.2 var(--font-ui, 'Outfit Variable', 'Outfit Fallback', sans-serif);
     white-space: nowrap;
     opacity: 0.72;
-    cursor: pointer;
     pointer-events: auto;
     transition: opacity 160ms ease, border-color 160ms ease, background 160ms ease;
+  }
+  .top-left-hint button {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: auto;
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+    color: inherit;
+    font: inherit;
+    opacity: 1;
+    transform: none;
+    cursor: pointer;
+  }
+  @media (max-width: 560px) {
+    .top-left-hint .hint-controls {
+      display: none;
+    }
   }
   .top-left-hint.below-fps {
     top: calc(max(env(safe-area-inset-top), 12px) + 32px);
   }
-  .top-left-hint:hover:not(:disabled),
+  .top-left-hint:hover:not(.locked),
   .top-left-hint.urgent {
     opacity: 0.96;
     background: #10152ae0;
     border-color: #d5ff7866;
     color: white;
   }
-  .top-left-hint.locked {
+  .top-left-hint.locked,
+  .top-left-hint.locked button {
     pointer-events: none;
     cursor: default;
   }

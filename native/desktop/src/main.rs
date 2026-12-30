@@ -1935,7 +1935,7 @@ fn main() -> Result<()> {
                             scancode: Some(Key::F1),
                             repeat: false,
                             ..
-                        } => Some(Action::Library),
+                        } => Some(g.ui.controls_key()),
                         Event::KeyDown {
                             scancode: Some(Key::F2),
                             repeat: false,
