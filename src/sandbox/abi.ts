@@ -183,6 +183,8 @@ export const INPUT_TEX_ASTC = 1 << 20
 export const INPUT_MESH_TANGENT = 1 << 21
 export const INPUT_COMPUTE = 1 << 22
 export const INPUT_GPU_INDIRECT = 1 << 23
+/** The item picker returns a model with its skeleton (`IMD3`) to a game that asks for one. */
+export const INPUT_PICK_RIG = 1 << 24
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9

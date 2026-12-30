@@ -465,6 +465,7 @@ ${PUBLISHED_GAME_CHECK}
 - [WASM sandbox policy](${GAMES_ORIGIN}/docs/wasm-policy.txt) (\`src/wasm-policy.ts\`)
 - [Optional WebGPU/wgpu shader config](${GAMES_ORIGIN}/docs/lighting.txt) (\`src/sandbox/lighting.ts\`)
 - [GLB-to-IMDL converter & limits](${GAMES_ORIGIN}/docs/glb.txt) (\`src/items/glb.ts\`)
+- [Rigged GLB converter](${GAMES_ORIGIN}/docs/rig.txt) (\`src/items/rig.ts\`)
 
 ## Related Iris tools
 
@@ -488,6 +489,7 @@ ${PUBLISHED_GAME_CHECK}
     ['docs/wasm-policy.txt', readFileSync('src/wasm-policy.ts')],
     ['docs/lighting.txt', readFileSync('src/sandbox/lighting.ts')],
     ['docs/glb.txt', readFileSync('src/items/glb.ts')],
+    ['docs/rig.txt', readFileSync('src/items/rig.ts')],
     ['docs/games.md', enc.encode(normalizeMarkdownLinks(gamesMd))],
     ['docs/wasm-v1.md', enc.encode(normalizeMarkdownLinks(wasmAbiMd))],
     ['docs/items.md', enc.encode(normalizeMarkdownLinks(itemsMd))],

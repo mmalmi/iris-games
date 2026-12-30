@@ -48,14 +48,14 @@ type Scene = {
   materials?: { pbrMetallicRoughness?: { baseColorFactor?: number[] } }[]
 }
 
-function check(ok: unknown, message = 'Invalid GLB data.'): asserts ok {
+export function check(ok: unknown, message = 'Invalid GLB data.'): asserts ok {
   if (!ok) throw Error(message)
 }
 function index(i: number) {
   check(Number.isSafeInteger(i) && i >= 0)
   return i
 }
-function at<T>(a: T[] | undefined, i: number): T {
+export function at<T>(a: T[] | undefined, i: number): T {
   check(Array.isArray(a) && index(i) < a.length)
   return a[i]
 }
@@ -63,7 +63,7 @@ function vec(v: number[], n: number) {
   check(Array.isArray(v) && v.length === n && v.every(Number.isFinite))
   return v
 }
-function transform(node: Node) {
+export function transform(node: Node) {
   if (node.matrix !== undefined) {
     const m = vec(node.matrix, 16)
     check(!node.rotation && !node.scale && !node.translation && !m[3] && !m[7] && !m[11] && m[15] === 1)
@@ -89,7 +89,7 @@ function transform(node: Node) {
     1,
   ]
 }
-function product(a: number[], b: number[]) {
+export function product(a: number[], b: number[]) {
   return vec(
     b.map((_, i) => {
       const r = i % 4,
@@ -172,7 +172,7 @@ function parse(bytes: Uint8Array) {
   return { doc, accessor }
 }
 
-function srgb(c: number) {
+export function srgb(c: number) {
   check(c >= 0 && c <= 1)
   return Math.round(255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055))
 }
@@ -512,8 +512,9 @@ export const IMD3_FLAG_SKIN = 1 << 2
 export const IMD3_FLAG_MORPH = 1 << 3
 export const IMD3_FLAG_ANIM = 1 << 4
 export const IMD3_FLAG_SOCKETS = 1 << 5
+export const IMD3_FLAG_NAMES = 1 << 6
 
-const MAX_RICH_JOINTS = 64
+export const MAX_RICH_JOINTS = 64
 const MAX_RICH_MORPHS = 8
 const MAX_RICH_CLIPS = 16
 
@@ -563,7 +564,7 @@ type RichScene = {
   nodes: Node[]
   buffers: { byteLength: number; uri?: string }[]
   images?: { uri?: string }[]
-  meshes: { primitives: RichPrimitive[]; weights?: number[] }[]
+  meshes: { name?: string; primitives: RichPrimitive[]; weights?: number[] }[]
   skins?: RichSkin[]
   animations?: RichAnimation[]
   accessors: {
@@ -585,7 +586,7 @@ type RichScene = {
   }[]
 }
 
-function parseRich(bytes: Uint8Array) {
+export function parseRich(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
   const u32 = (i: number) => view.getUint32(i, true)
   check(

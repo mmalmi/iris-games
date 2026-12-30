@@ -34,7 +34,7 @@ test('buildCreateOutputs renders /create, /create.md, /llms.txt, robots.txt, sit
     [
       'create.html', 'create.md',
       'docs/games.md', 'docs/glb.txt', 'docs/items.md', 'docs/lighting.txt',
-      'docs/spec.txt', 'docs/wasm-abi.txt', 'docs/wasm-policy.txt', 'docs/wasm-v1.md',
+      'docs/rig.txt', 'docs/spec.txt', 'docs/wasm-abi.txt', 'docs/wasm-policy.txt', 'docs/wasm-v1.md',
       'examples/items/mesh.py', 'examples/star-catch/game.json', 'examples/star-catch/game.rs',
       'llms.txt', 'og-image.png', 'og-image.webp', 'robots.txt', 'sitemap.xml',
     ],

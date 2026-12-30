@@ -9,6 +9,7 @@
   import { expandCollections, indexItems } from './collections'
   import { shelf } from '../shelf'
   import { prepareGlb, GLB_LIMIT, MODEL_LIMIT } from './glb'
+  import { isRigged, prepareRig } from './rig'
   import { preview, renderSize, paintRender } from './preview'
   import { countProtectedItems, infiniteScroll, reconcileViewportSafeList } from '../list-stability'
   import icons from './starters.webp?url'
@@ -21,9 +22,16 @@
   import PublishItem from './PublishItem.svelte'
   export let account: Account | undefined = undefined
   export let game = ''
+  /** The game takes models with a skeleton. */
+  export let rigs = false
   export let finish: (model?: Uint8Array) => void
 
-  const itemPrompt =
+  const outfitPrompt =
+    'Read https://games.iris.to/docs/items.md (Outfits with a skeleton) and build one complete whole-body outfit as a rigged glTF 2.0 .glb for ' + game + ' ' +
+    '(+Y up, one skeleton with bones named Hips, Spine, Head, LeftArm, LeftForeArm, LeftHand, LeftUpLeg, LeftLeg, LeftFoot and the same for Right, ' +
+    'smooth skin weights at elbows and knees, vertex/base colors only, <= 240 KiB converted; optionally a second mesh so that one is named Man and one Woman). ' +
+    'Give me the .glb file so I can load it with Open GLB. My outfit idea is '
+  const itemPrompt = rigs ? outfitPrompt :
     'Use https://games.iris.to/docs/items.md and https://games.iris.to/examples/items/mesh.py to build a static glTF 2.0 .glb 3D item for Iris Games ' +
     '(metres, +Y up, vertex/base colors only, optional Snap_ empties, <= 240 KiB after IMDL conversion). ' +
     'Validate with `pnpm games model <item>.glb /tmp/check.pak` if available, and give me the .glb file so I can load it with Open GLB. My item idea is '
@@ -60,7 +68,8 @@
   $: active = pending ?? selected
   let query = ''
   let mesh: Uint8Array | undefined
-  let model: ReturnType<typeof prepareGlb> | undefined
+  let model: ReturnType<typeof prepareGlb> | ReturnType<typeof prepareRig> | undefined
+  $: rigged = !!model && 'rigged' in model
   let metres: number | undefined
   const rounded = (n: number) => Number(n.toPrecision(5))
   $: target = model && metres === rounded(model.initial) ? model.initial : metres
@@ -267,7 +276,7 @@
         bytes = new Uint8Array(await response.arrayBuffer())
       }
       signal.throwIfAborted()
-      const prepared = prepareGlb(bytes, item.title)
+      const prepared = (rigs && isRigged(bytes) ? prepareRig : prepareGlb)(bytes, item.title)
       const next = prepared.encode(prepared.initial)
       present(item)
       original = bytes
@@ -429,7 +438,9 @@
       <small>{selected.license}{#if selected.creator} · By <bdi>{selected.creator}</bdi>{:else if !selected.author && selected !== local} · Iris Games{/if}</small>
       {#if error}<p role="alert">{error}</p>{/if}
       {#if mesh}
-        {#if model}
+        {#if rigged}
+          <small>Bends with the body and takes its size.</small>
+        {:else if model}
           <div class="scale">
             <label>{['Width','Height','Depth'][model.axis]}
               <input type="number" step="any" inputmode="decimal" bind:value={metres}/> m
@@ -445,7 +456,7 @@
         {#if game}
           {#if mesh.length <= MODEL_LIMIT}
             <button class="use" disabled={!valid} onclick={() => output(false)}>Add to {game}</button>
-            <small>The game can save and share this mesh.</small>
+            <small>{rigged ? 'The game can save this outfit.' : 'The game can save and share this mesh.'}</small>
           {:else}
             <p>Reduce the mesh to 240 KiB to add it in game.</p>
           {/if}
@@ -454,7 +465,7 @@
         <p>Download only. A GLB is needed for placement.</p>
       {/if}
       {#if mesh}
-        <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · Static colors</p>
+        <p>{new DataView(mesh.buffer).getUint32(10,true)/3} triangles · {Math.ceil(mesh.length/1024)} KiB · {rigged ? 'With skeleton' : 'Static colors'}</p>
       {/if}
       {#if selected === local && original && mesh && !pending}
         {#key account?.pubkey}

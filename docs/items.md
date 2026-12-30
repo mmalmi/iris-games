@@ -8,12 +8,21 @@ Filter by mood, tag, collection, creator, license, format, or multi-word search.
 
 Create models in Blender or procedurally with a coding agent (canonical converter & limits: [glb.ts](https://games.iris.to/docs/glb.txt), source repo: [Iris Games Git](https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-games)):
 
-1. **Geometry:** static glTF 2.0 binary (`.glb`), **+Y up**, **metres** (longest side `0.1`–`64` m), single embedded binary buffer, no external URIs, no animations, skins, morphs, or compression (`extensionsRequired` empty). Apply modifiers and bake procedural/rigged geometry first.
+1. **Geometry:** static glTF 2.0 binary (`.glb`), **+Y up**, **metres** (longest side `0.1`–`64` m), single embedded binary buffer, no external URIs, no animations, skins, morphs, or compression (`extensionsRequired` empty). Apply modifiers and bake procedural/rigged geometry first, except for [outfits](#outfits-with-a-skeleton).
 2. **Colors & sockets:** use `COLOR_0` vertex colors and/or PBR `baseColorFactor` (textures are ignored during conversion). Name optional attachment empties `Snap_<Label>` (e.g. `Snap_Seat`).
 3. **Limits:** ≤ 8 MiB `.glb`, ≤ 65,535 vertices, ≤ 65,536 triangles (`196,608` indices), ≤ 32 `Snap_*` points within 65 m of the bottom-center base pivot, and ≤ **240 KiB** after conversion to `IMDL`/`IMD2` for in-game import (`15 + name_len + 18·verts + 6·tris + sockets` bytes).
 4. **Validate or pack:** run `pnpm games model chair.glb stage/assets/chair.pak [metres]` (warns if > 240 KiB). Pass `--rich` to pack an `IMD3` asset supporting UV0, tangents, PBR metallic/roughness scalars, skins (≤ 64 joints), sparse morph targets (≤ 8), keyframe animations (≤ 16 clips), and `Snap_*` sockets. For game packages, declare the `.pak` in `game.json` and parse `IMDL`/`IMD2`/`IMD3` ([wasm-v1.md](wasm-v1.md#item-picker)).
 
 For a zero-dependency Python 3 GLB writer, grab [mesh.py](https://games.iris.to/examples/items/mesh.py) (`curl -fsSLo mesh.py https://games.iris.to/examples/items/mesh.py`) or from a repo checkout run `python3 -B scripts/models/collection.py workshop && pnpm games item workshop/collection.json workshop.draft`.
+
+## Outfits with a skeleton
+
+Some games let you wear a rigged GLB that bends with the body (Planet B, solo on web: **Character → Import character → Open catalog or import GLB → Open GLB**). One file is one complete whole-body outfit. With a head and hands of its own it is worn as a whole character. Without them the player's own face, hands and skin show wherever the outfit leaves them bare.
+
+1. **Skeleton:** one humanoid armature with skin weights that blend at elbows and knees. Both upper arms, forearms, thighs and shins need recognizable names. Names from Mixamo (`LeftArm`, `LeftForeArm`, `LeftUpLeg`, `LeftLeg`), Unreal (`upperarm_l`, `calf_l`), Rigify (`DEF-upper_arm.L`), VRM and Biped work. `Hips`, `Spine`, `Head`, `LeftHand` and `LeftFoot` are used when present. Finger and helper bones move with the bone they hang on.
+2. **Women and men:** put `Woman` or `Man` (or `Female`/`Male`) in the name of a mesh or its parent to make it for one of them. A file with only one mesh fits both. The game adapts proportions, so size, facing and rest pose (T or A) do not matter.
+3. **Colors and limits:** vertex or base colors only (textures and animations are ignored), ≤ 8 MiB `.glb`, ≤ 64 bones kept (the finest fold into their parents), and ≤ **240 KiB** converted: about 26 B per vertex and 6 B per triangle.
+4. **Validate:** `pnpm games model hero.glb hero.pak --rig`.
 
 ## Publish an item listing or collection
 

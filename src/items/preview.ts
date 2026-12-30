@@ -78,7 +78,8 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
       current = mesh
       const view = new DataView(mesh.buffer, mesh.byteOffset, mesh.length)
       const n = view.getUint16(8, true),
-        offset = 15 + mesh[14]
+        rich = mesh[3] === 0x33,
+        offset = rich ? 18 + mesh[15] : 15 + mesh[14]
       count = view.getUint32(10, true)
       const vBytes = n * 20
       if (padded.length < vBytes || padded.length > Math.max(65536, vBytes * 4)) {
@@ -108,7 +109,11 @@ export function preview(canvas: HTMLCanvasElement, value: { mesh: Uint8Array; an
         vCap = vBytes
         gl.bufferData(gl.ARRAY_BUFFER, vSlice, gl.DYNAMIC_DRAW)
       }
-      const iSlice = mesh.subarray(offset + n * 18, offset + n * 18 + count * 2)
+      // UVs, tangents and skin weights lie between the vertices and the triangles of an IMD3 mesh.
+      const flags = rich ? mesh[14] : 0
+      const extra = (flags & 1 ? 8 : 0) + (flags & 2 ? 4 : 0) + (flags & 4 ? 8 : 0)
+      const iStart = offset + n * (18 + extra)
+      const iSlice = mesh.subarray(iStart, iStart + count * 2)
       if (iSlice.byteLength <= iCap && iCap <= Math.max(65536, iSlice.byteLength * 4)) {
         gl.bufferSubData(gl.ELEMENT_ARRAY_BUFFER, 0, iSlice)
       } else {

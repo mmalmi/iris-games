@@ -138,6 +138,7 @@
     STEP_RENDER,
     INPUT_QUIT,
     INPUT_PICK_MODEL,
+    INPUT_PICK_RIG,
     INPUT_MANY_REQUESTS,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
@@ -578,15 +579,17 @@
   let worldTreeSession: WorldTreeSession | undefined
   let publicWorldHub: PublicWorldHub | undefined
   let pickResolve: ((model?: Uint8Array) => void) | undefined
+  let pickRigs = false
   function finishPick(model?: Uint8Array) {
     if (!pickResolve) return
     pickResolve(model)
     pickResolve = undefined
     pause(false)
   }
-  function pickModel(): Promise<Uint8Array | undefined> {
+  function pickModel(rigs: boolean): Promise<Uint8Array | undefined> {
     if (pickResolve || uploadResolve || paused || minimized || anyModalOpen || !document.hasFocus()) return Promise.resolve(undefined)
     pause(true)
+    pickRigs = rigs
     return new Promise(resolve => { pickResolve = resolve })
   }
   let uploadResolve: ((payload?: Uint8Array) => void) | undefined
@@ -5002,6 +5005,7 @@
               (bundle.spec.multiplayer ? INPUT_MULTIPLAYER_MENU : 0) |
               (onQuit && !blocked ? INPUT_QUIT : 0) |
               INPUT_PICK_MODEL |
+              INPUT_PICK_RIG |
               INPUT_MANY_REQUESTS |
               INPUT_HUD_PEER_TOKENS |
               INPUT_TEX_INDEXED |
@@ -7140,7 +7144,7 @@
 
 {#if pickResolve}
   {#await import('../items/Items.svelte') then { default: Items }}
-    <Items {account} game={bundle.spec.title} finish={finishPick}/>
+    <Items {account} game={bundle.spec.title} rigs={pickRigs} finish={finishPick}/>
   {:catch}
     <dialog open><button onclick={() => finishPick()}>Item catalog unavailable · Return to game</button></dialog>
   {/await}

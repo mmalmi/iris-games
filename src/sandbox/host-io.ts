@@ -93,7 +93,7 @@ export interface SandboxHostIoOptions {
   getPermissions: () => GamePermissions
   requestPermission: (kind: PermissionKind) => Promise<boolean>
   deliverAsset: (slot: number, bytes: Uint8Array, path?: string) => Promise<boolean>
-  pickModel?: () => Promise<Uint8Array | undefined>
+  pickModel?: (rigs: boolean) => Promise<Uint8Array | undefined>
   uploadFile?: (req: UploadFileRequest) => Promise<Uint8Array | undefined>
   nostrProfiles?: (keys: string[]) => Uint8Array | undefined
   socialGraph?: (legacy: boolean, start: boolean) => Promise<Uint8Array | undefined>
@@ -260,7 +260,8 @@ export class SandboxHostIo {
       }
       if (req.op === IO_OP_PICK_MODEL) {
         const { reqId, op } = req
-        if (req.flags || req.payload.length) {
+        // One byte, 1, asks for skeletons too.
+        if (req.flags || req.payload.length > 1 || (req.payload.length && req.payload[0] !== 1)) {
           this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
           continue
         }
@@ -330,7 +331,7 @@ export class SandboxHostIo {
     try {
       if (req.op === IO_OP_PICK_MODEL) {
         const { reqId, op } = req
-        const payload = await this.opts.pickModel?.()
+        const payload = await this.opts.pickModel?.(req.payload[0] === 1)
         if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
         if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
         this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })

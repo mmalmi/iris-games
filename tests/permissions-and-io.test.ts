@@ -677,6 +677,7 @@ test('public graph snapshots are allowed by default without prompting and respec
 
 test('model picker accepts only a fresh, empty request and only returns the selected mesh', async () => {
   let picks = 0
+  const rigs: boolean[] = []
   let chosen: Uint8Array | undefined
   const io = new SandboxHostIo({
     gameId: 'picker', eagerAssetCount: 0, eagerBytes: 0, lazyAssetPaths: [],
@@ -684,7 +685,7 @@ test('model picker accepts only a fresh, empty request and only returns the sele
     getPermissions: () => DEFAULT_GAME_PERMISSIONS,
     requestPermission: async () => false,
     deliverAsset: async () => false,
-    pickModel: async () => { picks++; return chosen },
+    pickModel: async (rig) => { picks++; rigs.push(rig); return chosen },
   })
   const request = async (fresh: boolean, data?: Uint8Array, cap = 8192) => {
     io.handleIoOut(encodeIoRequest(44, IO_OP_PICK_MODEL, data), fresh)
@@ -692,12 +693,16 @@ test('model picker accepts only a fresh, empty request and only returns the sele
     return decodeIoIn(io.drainIoIn(cap)!)[0]
   }
   assert.equal((await request(false)).status, IO_STATUS_DENIED)
-  assert.equal((await request(true, new Uint8Array([0]))).status, IO_STATUS_INVALID)
+  for (const wrong of [[0], [2], [1, 1]])
+    assert.equal((await request(true, new Uint8Array(wrong))).status, IO_STATUS_INVALID)
   assert.equal(picks,0)
   assert.equal((await request(true)).status, IO_STATUS_DENIED)
   chosen = new Uint8Array(64).fill(42)
   assert.equal((await request(true, undefined, 32)).status, IO_STATUS_QUOTA)
   assert.deepEqual((await request(true)).payload, chosen)
+  assert.ok(!rigs.includes(true))
+  assert.deepEqual((await request(true, new Uint8Array([1]))).payload, chosen)
+  assert.equal(rigs.at(-1), true, 'the game asked for skeletons')
   chosen = new Uint8Array(250000)
   assert.equal((await request(true)).status, IO_STATUS_QUOTA)
   io.dispose()

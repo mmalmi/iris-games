@@ -68,7 +68,7 @@ All fields are `u32`. Multiple offsets list fields in order.
 | Byte offsets | Fields | Type and meaning |
 | --- | --- | --- |
 | 0, 4, 8 | width, height, dpr | `u32` CSS pixels, `f32` device pixel ratio |
-| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER`, `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O, `65536` `TouchState` valid, `131072` Public Worlds, `262144` 16 requests at once, `524288` `INPUT_TEX_BC`, `1048576` `INPUT_TEX_ASTC`, `2097152` `INPUT_MESH_TANGENT`, `4194304` `INPUT_COMPUTE`, `8388608` `INPUT_GPU_INDIRECT` |
+| 12 | flags | `u32` masks: `1` pointer locked, `2` touch mode, `4` active, `8` world-only load, `16` multiplayer menu, `32` quit supported, `64` inline HUD peer tokens, `128` `TEX_INDEXED`, `256` `INPUT_SKIP_RENDER`, `512` item picker, `2048` Unix seconds, `4096` `HUD_CLIP`, `8192` Unicode/IME text input, `16384` file upload, `32768` World Tree I/O, `65536` `TouchState` valid, `131072` Public Worlds, `262144` 16 requests at once, `524288` `INPUT_TEX_BC`, `1048576` `INPUT_TEX_ASTC`, `2097152` `INPUT_MESH_TANGENT`, `4194304` `INPUT_COMPUTE`, `8388608` `INPUT_GPU_INDIRECT`, `16777216` item picker with skeletons (`INPUT_PICK_RIG`) |
 | 16, 20 | keys_lo, keys_hi | `u32` held keys |
 | 24, 28 | keys_pressed_lo, keys_pressed_hi | `u32` new presses (`Space` = `16` in low word; `CapsLock` = bit `23` in high word) |
 | 32, 36, 40, 44, 48 | dx, dy, x, y, wheel | `f32` pointer deltas, position, wheel |
@@ -197,11 +197,19 @@ Send op `11` (`flags = 0`, 1–16 × 32 B pubkeys from a graph snapshot). Respon
 
 When `InputState.flags & 512` is set, send op `10` (empty payload, `flags = 0`) on fresh input; reserve `245,772` B inbox. Host opens the [3D item catalog](items.md) and returns the user-approved mesh (status `2` cancel, `3` invalid, `4` no space). Keep packaged/saved models working without bit `512`.
 
+When `flags & 16777216` is also set, a one-byte payload `1` asks for models with a skeleton: a rigged GLB then returns `IMD3` (below), and any other GLB `IMDL`/`IMD2` as before. Send the byte only if the game reads `IMD3`; hosts without the bit answer status `3`.
+
 Success payload and `pnpm games model` format (LE, packed, metres, +Y up, bottom-center pivot):
 - Header: `IMDL` (or `IMD2` with sockets), `u32 model_id` (≥ 256), `u16 vertex_count` (`3..65,535`), `u32 index_count` (`3..196,608`, multiple of 3), `u8 name_len` (`1..16`) + printable UTF-8.
 - Vertices (18 B each): `3 × f32` finite pos (≤ 64 m/axis), `3 × i8` nonzero normal (`×127`), `3 × u8` sRGB color. Indices: `u16` triples.
 - `IMD2` suffix: `u8 socket_count` (`1..32`) + `3 × f32` coordinates within 65 m of pivot.
 - Verify exact length, compare full bytes on ID collision, preserve existing models on error, check save budget, and use content hash for external identity.
+
+`IMD3` from the picker (`pnpm games model --rig`; [rig.ts](https://games.iris.to/docs/rig.txt)), at rest in the pose of the file:
+- Header as above, but `u8 flags` (`4` skin + `64` names) before `name_len`; after the name `u8 metallic`, `u8 roughness` (`×255`).
+- Vertices as above, then per vertex `4 × u8` joints and `4 × u8` weights (sum 255), then the indices.
+- `u8 joint_count` (`1..64`), then per joint (105 B, parents first): `i8 parent` (`-1` none), `f32` translation ×3, rotation ×4 (always `0 0 0 1`), scale ×3 (always 1), column-major inverse bind matrix ×16 (a translation).
+- `u8 joint_count` names, then `u8 part_count` meshes: name (its nodes from the root, joined by `/`), `u32 first_index`, `u32 index_count`. Every name is a `u8` length + UTF-8. A game may choose parts by name, such as `Man` and `Woman`.
 
 ### File upload
 
