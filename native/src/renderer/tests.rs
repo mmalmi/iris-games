@@ -286,6 +286,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -506,6 +507,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -727,6 +729,7 @@ struct F { @builtin(position) clip: vec4f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -797,6 +800,7 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -889,6 +893,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -929,6 +934,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1005,6 +1011,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1140,6 +1147,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: true,
         lean_variants: false,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1355,6 +1363,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: true,
         lean_variants: true,
+        tier_variants: false,
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1522,6 +1531,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         cutout_prepass: false,
         split_solid: false,
         lean_variants: false,
+        tier_variants: false,
     };
 
     let shaders_a = make_shaders(1.0);

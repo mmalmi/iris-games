@@ -1947,6 +1947,41 @@ impl Studio {
             } else {
                 depth_att(&targets.z, z_store)
             };
+            let tier_code = (frame.scene[19] >> 12) & 3;
+            let tier_idx = match tier_code {
+                1 => 0,
+                2 => 1,
+                3 => 2,
+                _ => 3,
+            };
+            let tier_pipes = self.pipes.tier_pipelines(device, tier_idx);
+            let tp = tier_pipes.as_deref();
+            let solid_pipe = tp.map_or(&self.pipes.solid, |t| &t.solid);
+            let solid_lean_pipe = tp
+                .and_then(|t| t.solid_lean.as_ref())
+                .or(self.pipes.solid_lean.as_ref());
+            let skin_solid_pipe = tp
+                .and_then(|t| t.skin_solid.as_ref())
+                .or(self.pipes.skin_solid.as_ref());
+            let alt_solid_pipe = tp
+                .and_then(|t| t.alt_solid.as_ref())
+                .or(self.pipes.alt_solid.as_ref());
+            let alt_solid_lean_pipe = tp
+                .and_then(|t| t.alt_solid_lean.as_ref())
+                .or(self.pipes.alt_solid_lean.as_ref());
+            let solid_cutout_pipe = tp
+                .and_then(|t| t.solid_cutout.as_ref())
+                .or(self.pipes.solid_cutout.as_ref());
+            let solid_cutout_lean_pipe = tp
+                .and_then(|t| t.solid_cutout_lean.as_ref())
+                .or(self.pipes.solid_cutout_lean.as_ref());
+            let skin_solid_cutout_pipe = tp
+                .and_then(|t| t.skin_solid_cutout.as_ref())
+                .or(self.pipes.skin_solid_cutout.as_ref());
+            let mist_pipe = tp.map_or(&self.pipes.mist, |t| &t.mist);
+            let mist_lean_pipe = tp
+                .and_then(|t| t.mist_lean.as_ref())
+                .or(self.pipes.mist_lean.as_ref());
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio world"),
                 color_attachments: att_slice,
@@ -1955,15 +1990,15 @@ impl Studio {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
             if has_prepass
-                && let Some(solid_cutout) = &self.pipes.solid_cutout
+                && let Some(solid_cutout) = solid_cutout_pipe
                 && !self.world_cutout_list.is_empty()
             {
                 ctx.batch_lean(
                     &mut pass,
                     solid_cutout,
-                    self.pipes.solid_cutout_lean.as_ref(),
+                    solid_cutout_lean_pipe,
                     &targets.world,
-                    self.pipes.skin_solid_cutout.as_ref(),
+                    skin_solid_cutout_pipe,
                     Some(&targets.world),
                     &self.world_cutout_list,
                     true,
@@ -1972,22 +2007,22 @@ impl Studio {
             }
             ctx.batch_lean(
                 &mut pass,
-                &self.pipes.solid,
-                self.pipes.solid_lean.as_ref(),
+                solid_pipe,
+                solid_lean_pipe,
                 &targets.world,
-                self.pipes.skin_solid.as_ref(),
+                skin_solid_pipe,
                 Some(&targets.world),
                 &self.world_list,
                 true,
                 false,
             );
-            if let Some(alt_solid) = &self.pipes.alt_solid
+            if let Some(alt_solid) = alt_solid_pipe
                 && !self.alt_world_list.is_empty()
             {
                 ctx.batch_lean(
                     &mut pass,
                     alt_solid,
-                    self.pipes.alt_solid_lean.as_ref(),
+                    alt_solid_lean_pipe,
                     &targets.world,
                     self.pipes.skin_alt_solid.as_ref(),
                     Some(&targets.world),
@@ -1997,15 +2032,15 @@ impl Studio {
                 );
             }
             if !has_prepass
-                && let Some(solid_cutout) = &self.pipes.solid_cutout
+                && let Some(solid_cutout) = solid_cutout_pipe
                 && !self.world_cutout_list.is_empty()
             {
                 ctx.batch_lean(
                     &mut pass,
                     solid_cutout,
-                    self.pipes.solid_cutout_lean.as_ref(),
+                    solid_cutout_lean_pipe,
                     &targets.world,
-                    self.pipes.skin_solid_cutout.as_ref(),
+                    skin_solid_cutout_pipe,
                     Some(&targets.world),
                     &self.world_cutout_list,
                     true,
@@ -2035,9 +2070,10 @@ impl Studio {
                 true,
                 false,
             );
-            ctx.batch(
+            ctx.batch_lean(
                 &mut pass,
-                &self.pipes.mist,
+                mist_pipe,
+                mist_lean_pipe,
                 &targets.world,
                 self.pipes.skin_mist.as_ref(),
                 Some(&targets.world),
@@ -2049,9 +2085,9 @@ impl Studio {
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 0.02);
                 ctx.batch(
                     &mut pass,
-                    &self.pipes.solid,
+                    solid_pipe,
                     &targets.world,
-                    self.pipes.skin_solid.as_ref(),
+                    skin_solid_pipe,
                     Some(&targets.world),
                     &self.overlay_list,
                     true,

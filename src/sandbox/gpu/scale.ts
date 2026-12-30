@@ -70,10 +70,15 @@ export class RenderScale {
     this.softPixels = Math.min(pixels, Math.max(this.minPixels, softPixels))
   }
 
-  static forDisplay(coarsePointer: boolean) {
-    return coarsePointer
-      ? new RenderScale(900000, 900000, 360000)
-      : new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720, 1600 * 900)
+  static forDisplay(coarsePointer: boolean, integratedGpu = false) {
+    if (coarsePointer) return new RenderScale(900000, 900000, 360000)
+    if (integratedGpu) {
+      // Mirror native `RenderScale::for_adapter(IntegratedGpu)` for non-Apple integrated GPUs
+      // (Intel Iris Xe / UHD, laptop AMD iGPUs): responsive default with smooth climb to 1440p
+      // on light scenes and deep crisis headroom under heavy shaders while HUD stays native.
+      return new RenderScale(1024 * 576, 2560 * 1440, 640 * 360, 800 * 450)
+    }
+    return new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720, 1600 * 900)
   }
 
   get currentScale() {

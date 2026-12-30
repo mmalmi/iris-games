@@ -36,6 +36,7 @@ pub struct GameShaders {
     pub cutout_prepass: bool,
     pub split_solid: bool,
     pub lean_variants: bool,
+    pub tier_variants: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +84,8 @@ struct RawShaders {
     split_solid: bool,
     #[serde(default)]
     lean_variants: bool,
+    #[serde(default)]
+    tier_variants: bool,
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -228,6 +231,7 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         cutout_prepass: raw.cutout_prepass && raw.cutout_solid,
         split_solid: raw.split_solid,
         lean_variants: raw.lean_variants,
+        tier_variants: raw.tier_variants,
     })
 }
 

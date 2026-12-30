@@ -153,6 +153,14 @@ export const SCENE_RES_AUTO = 0 << SCENE_RES_SHIFT
 export const SCENE_RES_NATIVE = 1 << SCENE_RES_SHIFT
 export const SCENE_RES_75 = 2 << SCENE_RES_SHIFT
 export const SCENE_RES_50 = 3 << SCENE_RES_SHIFT
+// 2-bit shader quality ceiling hint in SceneState.flags [12..14] for `tierVariants`:
+// 0 = Full/Ultra (MAX_TIER=3), 1 = Low (MAX_TIER=0), 2 = Med (MAX_TIER=1), 3 = High (MAX_TIER=2).
+export const SCENE_GPU_TIER_SHIFT = 12
+export const SCENE_GPU_TIER_MASK = 3 << SCENE_GPU_TIER_SHIFT
+export const SCENE_GPU_TIER_FULL = 0 << SCENE_GPU_TIER_SHIFT
+export const SCENE_GPU_TIER_LOW = 1 << SCENE_GPU_TIER_SHIFT
+export const SCENE_GPU_TIER_MED = 2 << SCENE_GPU_TIER_SHIFT
+export const SCENE_GPU_TIER_HIGH = 3 << SCENE_GPU_TIER_SHIFT
 
 const HUD_PEER_TOKEN_RE = /\x1e(\d{1,5}):([^\x1e\x1f]*)\x1f/g
 

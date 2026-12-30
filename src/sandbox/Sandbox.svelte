@@ -3702,7 +3702,7 @@
         if (!ready) ready = true
         frameCount++
         if (glCanvas) glCanvas.dataset.frames = String(frameCount)
-        if (showFps && frame.scene && !minimized) sampleFps(performance.now())
+        if (showFps && wantVisual && !minimized) sampleFps(performance.now())
         if (typeof frame.stepMs === 'number') {
           actLastStepMs = frame.stepMs
           if (showActivity && !minimized) {
@@ -5057,11 +5057,11 @@
                   return
                 }
                 // Foreground audio stall guard: if rAF is delayed by compositor/GPU load,
-                // step audio-only well inside the 64 ms worklet cushion so audio never underruns.
-                // Respect the ~20 fps docked mini-player preview cadence unless rAF actually stalls.
+                // step audio-only inside the 64 ms worklet cushion without stealing 30-50 fps
+                // visual frames (33 ms cadence). Respect the ~20 fps docked mini-player preview.
                 const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
                 const now = performance.now()
-                if (!muted && now - lastTime >= (preview ? 56 : 26)) {
+                if (!muted && now - lastTime >= (preview ? 56 : 42)) {
                   stepOnce(now, true)
                 }
               }, 16)

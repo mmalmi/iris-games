@@ -11,6 +11,7 @@ import {
   MAX_GPU_UNIFORMS,
   MESH_ALPHA_CUTOUT,
   MESH_SKINNED,
+  SCENE_GPU_TIER_SHIFT,
   SCENE_RES_SHIFT,
   SKINNED_VERTEX_BYTES,
   VERTEX_BYTES,
@@ -98,10 +99,11 @@ const makeItem = () => ({
 })
 
 export class Studio {
-  constructor(device, canvas, shaders) {
+  constructor(device, canvas, shaders, options = {}) {
     this.shaders = shaders
     this.device = device
     this.canvas = canvas
+    this.integratedGpu = Boolean(options?.integratedGpu)
     this.ctx = canvas.getContext('webgpu')
     this.output = navigator.gpu.getPreferredCanvasFormat()
     this.hdrRgb = device.features.has('rg11b10ufloat-renderable') ? 'rg11b10ufloat' : hdr
@@ -171,7 +173,7 @@ export class Studio {
     this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
     this.geometryBudget = (mobile ? 256 : 512) * 1024 * 1024
     const shadowSize = mobile ? 1024 : 2048
-    this.scale = RenderScale.forDisplay(mobile)
+    this.scale = RenderScale.forDisplay(mobile, this.integratedGpu)
     this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
     this.shadowView = this.shadow.createView()
     const localSize = shaders.localShadow ? shadowSize / 2 : 1
@@ -242,6 +244,7 @@ export class Studio {
     this.skyPipe = null
     this.mirrorSkyPipe = null
     this.mist = null
+    this.mistLean = null
     this.skinDepth = null
     this.skinSpot = null
     this.skinLampDepth = []
@@ -261,6 +264,13 @@ export class Studio {
     this.lens = null
     this.disposed = false
     this.lazyPipes = new Map()
+    this.tierDescs = new Map()
+    this.tierPipes = new Map()
+    this.tierQueue = []
+    this.tierCompiling = false
+    this.tierCompilingTier = -1
+    this.activeTier = 3
+    this.activeTierSince = 0
     this.stagedBitmaps = new Map()
     this.warmup = Promise.resolve()
     this.onBgError = null
@@ -269,6 +279,74 @@ export class Studio {
   dispose() {
     this.disposed = true
     this.stagedBitmaps.clear()
+    this.tierPipes.clear()
+    this.tierQueue.length = 0
+  }
+
+  tierPipe(name, tier, fallback, used = true, allowCompile = true) {
+    if (!fallback || tier >= 3 || !this.shaders.tierVariants || this.disposed) return fallback
+    const key = `${name}:${tier}`
+    const cached = this.tierPipes.get(key)
+    if (cached) {
+      if (cached.pipe) return cached.pipe
+      if (used && allowCompile && !cached.queued && !cached.pending && !cached.failed) {
+        cached.queued = true
+        this.tierQueue.push({ name, tier, entry: cached })
+        this.drainTierQueue()
+      }
+      return fallback
+    }
+    if (!used || !allowCompile) return fallback
+    if (!this.tierDescs.has(name)) return fallback
+    const entry = { pipe: null, queued: true, pending: false, failed: false }
+    this.tierPipes.set(key, entry)
+    this.tierQueue.push({ name, tier, entry })
+    this.drainTierQueue()
+    return fallback
+  }
+
+  drainTierQueue() {
+    if (this.disposed) return
+    // Never block the current tier (especially Low) behind a stale compile from an abandoned tier.
+    if (this.tierCompiling && this.tierCompilingTier === this.activeTier) return
+    while (this.tierQueue.length) {
+      const next = this.tierQueue.shift()
+      next.entry.queued = false
+      // Skip stale tier compilations if the active tier moved on (e.g. Auto dropping High -> Low).
+      if (next.tier !== this.activeTier || next.entry.pipe || next.entry.pending || next.entry.failed) continue
+      const base = this.tierDescs.get(next.name)
+      if (!base) continue
+      this.tierCompiling = true
+      this.tierCompilingTier = next.tier
+      next.entry.pending = true
+      const desc = {
+        ...base,
+        fragment: {
+          ...base.fragment,
+          constants: { ...(base.fragment.constants || {}), MAX_TIER: next.tier },
+        },
+      }
+      this.createPipe(desc).then(
+        (pipeline) => {
+          if (!this.disposed) next.entry.pipe = pipeline
+        },
+        () => {
+          // Optional MAX_TIER variant failed to compile: keep using the base pipeline without
+          // tearing down WebGPU or retrying this variant.
+          next.entry.failed = true
+        },
+      ).finally(() => {
+        next.entry.pending = false
+        if (this.tierCompilingTier === next.tier) {
+          this.tierCompiling = false
+          this.tierCompilingTier = -1
+        }
+        if (!this.disposed && this.tierQueue.length) {
+          setTimeout(() => this.drainTierQueue(), 16)
+        }
+      })
+      return
+    }
   }
 
   stageBitmap(slot, bitmap) {
@@ -510,13 +588,17 @@ export class Studio {
         },
       )
     }
+    const regTier = (name, desc) => {
+      if (this.shaders.tierVariants) this.tierDescs.set(name, desc)
+      return desc
+    }
     queuePipe(
-      {
+      regTier('solid', {
         layout,
         vertex,
         fragment: { module, entryPoint: solidEntry, targets: solidTargets },
         depthStencil: solidDepthStencil,
-      },
+      }),
       6 + 4.5 * worldScale,
       (p) => {
         this.solid = p
@@ -524,12 +606,12 @@ export class Studio {
     )
     if (this.shaders.splitSolid) {
       queuePipe(
-        {
+        regTier('altSolid', {
           layout,
           vertex,
           fragment: { module, entryPoint: 'altSolidFragment', targets: solidTargets },
           depthStencil: solidDepthStencil,
-        },
+        }),
         4 + 3 * worldScale,
         (p) => {
           this.altSolid = p
@@ -538,42 +620,16 @@ export class Studio {
     }
     if (this.shaders.leanVariants) {
       queueBg(
-        {
+        regTier('mistLean', {
           layout,
           vertex,
-          fragment: { module, entryPoint: solidEntry, constants: { LEAN: 1 }, targets: solidTargets },
-          depthStencil: solidDepthStencil,
-        },
+          fragment: { module, entryPoint: 'mistFragment', constants: { LEAN: 1 }, targets: mistTargets },
+          depthStencil: { ...depthStencil, depthWriteEnabled: false },
+        }),
         (p) => {
-          this.solidLean = p
+          this.mistLean = p
         },
       )
-      if (this.shaders.splitSolid) {
-        queueBg(
-          {
-            layout,
-            vertex,
-            fragment: { module, entryPoint: 'altSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
-            depthStencil: solidDepthStencil,
-          },
-          (p) => {
-            this.altSolidLean = p
-          },
-        )
-      }
-      if (this.shaders.cutoutSolid) {
-        queueBg(
-          {
-            layout,
-            vertex,
-            fragment: { module, entryPoint: 'cutoutSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
-            depthStencil: cutoutDepthStencil,
-          },
-          (p) => {
-            this.solidCutoutLean = p
-          },
-        )
-      }
       queueBg(
         {
           layout,
@@ -583,6 +639,43 @@ export class Studio {
         },
         (p) => {
           this.skyLean = p
+        },
+      )
+      if (this.shaders.splitSolid) {
+        queueBg(
+          regTier('altSolidLean', {
+            layout,
+            vertex,
+            fragment: { module, entryPoint: 'altSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
+            depthStencil: solidDepthStencil,
+          }),
+          (p) => {
+            this.altSolidLean = p
+          },
+        )
+      }
+      if (this.shaders.cutoutSolid) {
+        queueBg(
+          regTier('solidCutoutLean', {
+            layout,
+            vertex,
+            fragment: { module, entryPoint: 'cutoutSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
+            depthStencil: cutoutDepthStencil,
+          }),
+          (p) => {
+            this.solidCutoutLean = p
+          },
+        )
+      }
+      queueBg(
+        regTier('solidLean', {
+          layout,
+          vertex,
+          fragment: { module, entryPoint: solidEntry, constants: { LEAN: 1 }, targets: solidTargets },
+          depthStencil: solidDepthStencil,
+        }),
+        (p) => {
+          this.solidLean = p
         },
       )
     }
@@ -601,12 +694,12 @@ export class Studio {
     }
     if (this.shaders.cutoutSolid) {
       queueBg(
-        {
+        regTier('solidCutout', {
           layout,
           vertex,
           fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
           depthStencil: cutoutDepthStencil,
-        },
+        }),
         (p) => {
           this.solidCutout = p
         },
@@ -666,12 +759,12 @@ export class Studio {
       )
     }
     queuePipe(
-      {
+      regTier('mist', {
         layout,
         vertex,
         depthStencil: { ...depthStencil, depthWriteEnabled: false },
         fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
-      },
+      }),
       2 + 2.5 * worldScale,
       (p) => {
         this.mist = p
@@ -745,12 +838,12 @@ export class Studio {
         )
       }
       queueBg(
-        {
+        regTier('skinSolid', {
           layout,
           vertex: skinVertex,
           fragment: { module, entryPoint: solidEntry, targets: solidTargets },
           depthStencil: solidDepthStencil,
-        },
+        }),
         (p) => {
           this.skinSolid = p
         },
@@ -784,12 +877,12 @@ export class Studio {
       }
       if (this.shaders.cutoutSolid) {
         queueBg(
-          {
+          regTier('skinSolidCutout', {
             layout,
             vertex: skinVertex,
             fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
             depthStencil: cutoutDepthStencil,
-          },
+          }),
           (p) => {
             this.skinSolidCutout = p
           },
@@ -1780,15 +1873,70 @@ export class Studio {
       }
       zPass.end()
     }
+    const tierCode = ((scene.flags || 0) >>> SCENE_GPU_TIER_SHIFT) & 3
+    const tier = tierCode === 1 ? 0 : tierCode === 2 ? 1 : tierCode === 3 ? 2 : 3
+    const nowTier = performance.now()
+    if (tier !== this.activeTier || count < 20) {
+      this.activeTier = tier
+      this.activeTierSince = nowTier
+    }
+    // Compile Low (tier 0) variants immediately so weak/integrated GPUs recover fast.
+    // For Med/High (tier 1/2), skip trivial Orbit scenes (<20 draws) and wait 2.2 s of surface dwell
+    // so Auto dropping High -> Low never burns seconds compiling transient High pipelines first.
+    const tierDwellMs = nowTier - this.activeTierSince
+    const allowTierCompile = tier === 0 || (count >= 20 && tierDwellMs >= 2200)
+    // Solid/skinned uber-shaders only gain materially on Low/Med; on High they match Ultra closely
+    // while costing tens of seconds of cold Vulkan compiler register allocation.
+    const allowSolidTier = allowTierCompile && tier <= 1
+    let hasWorldStd = false, hasWorldLean = false, hasWorldSkin = false
+    for (let i = 0; i < world.length; i++) {
+      const it = world[i]
+      if (it.skinned) hasWorldSkin = true
+      else if (it.lean) hasWorldLean = true
+      else hasWorldStd = true
+    }
+    for (let i = 0; i < overlays.length; i++) {
+      if (overlays[i].skinned) hasWorldSkin = true
+      else hasWorldStd = true
+    }
+    let hasAltStd = false, hasAltLean = false
+    for (let i = 0; i < altWorld.length; i++) {
+      if (altWorld[i].lean) hasAltLean = true
+      else hasAltStd = true
+    }
+    let hasCutStd = false, hasCutLean = false, hasCutSkin = false
+    for (let i = 0; i < worldCutout.length; i++) {
+      const it = worldCutout[i]
+      if (it.skinned) hasCutSkin = true
+      else if (it.lean) hasCutLean = true
+      else hasCutStd = true
+    }
+    let hasMistStd = false, hasMistLean = false
+    for (let i = 0; i < mist.length; i++) {
+      const it = mist[i]
+      if (!it.skinned && it.lean) hasMistLean = true
+      else hasMistStd = true
+    }
+    // Queue heaviest world shaders first (terrain -> water/mist -> foliage -> solid -> lean/skin).
+    const altSolidLeanPipe = this.tierPipe('altSolidLean', tier, this.altSolidLean, hasAltLean, allowTierCompile)
+    const altSolidPipe = this.tierPipe('altSolid', tier, this.altSolid, hasAltStd, allowTierCompile)
+    const mistLeanPipe = this.tierPipe('mistLean', tier, this.mistLean, hasMistLean, allowTierCompile)
+    const mistPipe = this.tierPipe('mist', tier, this.mist, hasMistStd, allowTierCompile)
+    const solidCutoutPipe = this.tierPipe('solidCutout', tier, this.solidCutout, hasCutStd, allowTierCompile)
+    const solidCutoutLeanPipe = this.tierPipe('solidCutoutLean', tier, this.solidCutoutLean, hasCutLean, allowTierCompile)
+    const solidPipe = this.tierPipe('solid', tier, this.solid, hasWorldStd, allowSolidTier)
+    const solidLeanPipe = this.tierPipe('solidLean', tier, this.solidLean, hasWorldLean, allowSolidTier)
+    const skinSolidPipe = this.tierPipe('skinSolid', tier, this.skinSolid, hasWorldSkin, allowSolidTier)
+    const skinSolidCutoutPipe = this.tierPipe('skinSolidCutout', tier, this.skinSolidCutout, hasCutSkin, allowSolidTier)
     const pass = encoder.beginRenderPass(this.worldPassDesc)
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
     if (this.prepass && worldCutout.length && this.solidCutout && cutoutReady) {
-      const skinCut = !this.shaders.cutoutPrepass || this.skinCutoutPrepass ? this.skinSolidCutout : null
+      const skinCut = !this.shaders.cutoutPrepass || this.skinCutoutPrepass ? skinSolidCutoutPipe : null
       this.batch(
         pass,
-        this.solidCutout,
+        solidCutoutPipe,
         this.world,
         worldCutout,
         true,
@@ -1796,33 +1944,33 @@ export class Studio {
         skinCut,
         this.world,
         null,
-        this.solidCutoutLean,
+        solidCutoutLeanPipe,
       )
     }
-    this.batch(pass, this.solid, this.world, world, true, fallbackGroup, this.skinSolid, this.world, null, this.solidLean)
+    this.batch(pass, solidPipe, this.world, world, true, fallbackGroup, skinSolidPipe, this.world, null, solidLeanPipe)
     if (altWorld.length && this.altSolid) {
-      this.batch(pass, this.altSolid, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', this.altSolidLean)
+      this.batch(pass, altSolidPipe, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', altSolidLeanPipe)
     }
     if (!this.prepass && worldCutout.length) {
       this.batch(
         pass,
-        this.solidCutout,
+        solidCutoutPipe,
         this.world,
         worldCutout,
         true,
         fallbackGroup,
-        this.skinSolidCutout || this.skinSolid,
+        skinSolidCutoutPipe || skinSolidPipe,
         this.world,
         null,
-        this.solidCutoutLean,
+        solidCutoutLeanPipe,
       )
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
     this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup, null, this.world, null, this.skyLean)
-    this.batch(pass, this.mist, this.world, mist, true, fallbackGroup, this.skinMist, this.world, 'skinMist')
+    this.batch(pass, mistPipe, this.world, mist, true, fallbackGroup, this.skinMist, this.world, 'skinMist', mistLeanPipe)
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)
-      this.batch(pass, this.solid, this.world, overlays, true, fallbackGroup, this.skinSolid, this.world)
+      this.batch(pass, solidPipe, this.world, overlays, true, fallbackGroup, skinSolidPipe, this.world)
     }
     pass.end()
     if (this.radMip0PassDesc) {

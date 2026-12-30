@@ -15,6 +15,10 @@ import {
   MESH_SKINNED,
   SCENE_GPU,
   SCENE_GPU_PALETTE,
+  SCENE_GPU_TIER_FULL,
+  SCENE_GPU_TIER_HIGH,
+  SCENE_GPU_TIER_LOW,
+  SCENE_GPU_TIER_MED,
   SCENE_RES_50,
   SCENE_RES_75,
   SCENE_RES_NATIVE,
@@ -74,6 +78,8 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(gameShaders(pack(body, body, { cutoutSolid: true, cutoutPrepass: true }))!.cutoutPrepass, true)
   assert.equal(fullGen.splitSolid, false)
   assert.equal(gameShaders(pack(body, body, { splitSolid: true }))!.splitSolid, true)
+  assert.equal(fullGen.tierVariants, false)
+  assert.equal(gameShaders(pack(body, body, { tierVariants: true }))!.tierVariants, true)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -1792,6 +1798,224 @@ test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails 
     assert.equal(renderer.gpuBusy, false, 'fail-open timeout must prevent deadlocks on hung drivers')
     while (resolvers.length) resolvers.shift()!()
     await Promise.resolve()
+    renderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
+})
+
+test('integrated desktop GPUs start at 1024x576, climb toward 1440p with headroom, and drop to 640x360 under crisis', () => {
+  const scale = RenderScale.forDisplay(false, true)
+  let time = 1
+  const run = (w: number, h: number, dt = 16, frames = 1) => {
+    let size: number[] = []
+    for (let i = 0; i < frames; i++) size = scale.update((time += dt), w, h)
+    return size
+  }
+  assert.deepEqual(run(1920, 1080), [1024, 576])
+  // Sustained heavy load (>32 ms) sheds all the way to the 640x360 crisis floor.
+  assert.deepEqual(run(1920, 1080, 40, 260), [640, 360])
+  // Locked 60 Hz climbs smoothly back past 1024x576 toward native 1080p (capped at 1440p on larger screens).
+  const recovered = run(1920, 1080, 16, 8000)
+  assert.equal(recovered[0], 1920)
+  assert.equal(recovered[1], 1080)
+})
+
+test('tierVariants compiles only drawn MAX_TIER pipelines asynchronously and bypasses stale tiers for Low', async () => {
+  const compiled: Array<{ entry: string; constants: Record<string, number> }> = []
+  const asyncQueue: Array<{ resolve: (p: unknown) => void; reject: (e: Error) => void }> = []
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    limits: { maxStorageBufferBindingSize: 64 << 20 },
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    addEventListener() {},
+    destroy() {},
+    createShaderModule: () => ({}),
+    createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipeline: (desc: { fragment?: { entryPoint?: string; constants?: Record<string, number> } }) => ({
+      tag: `${desc.fragment?.entryPoint ?? 'v'}:${JSON.stringify(desc.fragment?.constants ?? {})}`,
+      getBindGroupLayout: () => ({}),
+    }),
+    createRenderPipelineAsync: (desc: { fragment?: { entryPoint?: string; constants?: Record<string, number> } }) => {
+      const constants = desc.fragment?.constants
+      if (!constants || constants.MAX_TIER === undefined) {
+        return Promise.resolve({
+          tag: `base:${desc.fragment?.entryPoint ?? 'v'}`,
+          getBindGroupLayout: () => ({}),
+        })
+      }
+      compiled.push({
+        entry: desc.fragment?.entryPoint ?? '',
+        constants: { ...constants },
+      })
+      return new Promise((resolve, reject) => {
+        asyncQueue.push({
+          resolve: () => resolve({ tag: `tier:${desc.fragment?.entryPoint}:${constants.MAX_TIER}`, getBindGroupLayout: () => ({}) }),
+          reject,
+        })
+      })
+    },
+    createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+    createTexture: ({ size }: { size: [number, number] }) => ({
+      width: size[0],
+      height: size[1],
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        setIndexBuffer() {},
+        setViewport() {},
+        draw() {},
+        drawIndexed() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {},
+      submit() {},
+      onSubmittedWorkDone: () => Promise.resolve(),
+    },
+  }
+  const fakePreview = {
+    width: 0,
+    height: 0,
+    dataset: {} as Record<string, string>,
+    style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = { width: 640, height: 360, style: { imageRendering: '' }, getContext: () => null, after() {} } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 640,
+    height: 360,
+    style: { display: '' },
+    getContext: () => ({ canvas: { width: 640, height: 360, style: { display: '' } }, fillText() {}, clearRect() {}, setTransform() {}, fillRect() {}, drawImage() {} }),
+  } as unknown as HTMLCanvasElement
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = class {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { COPY_DST: 1, TEXTURE_BINDING: 2, RENDER_ATTACHMENT: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable']),
+          limits: { maxStorageBufferBindingSize: 64 << 20 },
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+  try {
+    const Cls = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+      splitSolid: true, tierVariants: true,
+    })
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas) as unknown as {
+      ready: Promise<void>
+      studio: {
+        activeTier: number
+        tierPipe: (name: string, tier: number, fallback: unknown, used?: boolean, allowCompile?: boolean) => unknown
+      }
+      render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
+      dispose: () => void
+    }
+    await renderer.ready
+    const makeFrame = (tierFlag: number, uploadMesh: boolean, drawFlags: number) => {
+      const draws = new ArrayBuffer(DRAW_BYTES)
+      const u = new Uint32Array(draws)
+      u[0] = 1
+      u[1] = drawFlags
+      u[2] = 0xffffffff
+      u[3] = 1
+      return {
+        meshOps: uploadMesh
+          ? [{ op: MESH_OP_UPLOAD, meshId: 1, flags: 0, vertices: new Float32Array(30).buffer, indices: new Uint32Array([0, 1, 2]).buffer }]
+          : [],
+        texOps: [],
+        hudOps: [],
+        draws,
+        drawsCount: 1,
+        scene: {
+          viewProj: new Float32Array(16),
+          cameraPos: [0, 0, 0] as [number, number, number],
+          flags: 256 | tierFlag,
+          sunDir: [0, 1, 0] as [number, number, number],
+          fogNear: 10,
+          fogFar: 100,
+          skyTop: 0xffffffff,
+          skyHorizon: 0xffffffff,
+          fogColor: 0xffffffff,
+          sunColor: 0xffffffff,
+          ambientColor: 0xffffffff,
+          uniforms: new Uint8Array(64),
+        },
+      }
+    }
+    // Ultra/Full compiles zero tier variants.
+    renderer.render(makeFrame(SCENE_GPU_TIER_FULL, true, DRAW_ALT_SOLID), 640, 360, 1)
+    assert.equal(compiled.length, 0)
+    // High/Med do not compile on sparse Orbit-like frames (1 draw < 20).
+    renderer.render(makeFrame(SCENE_GPU_TIER_HIGH, false, DRAW_ALT_SOLID), 640, 360, 1)
+    renderer.render(makeFrame(SCENE_GPU_TIER_MED, false, DRAW_ALT_SOLID), 640, 360, 1)
+    assert.equal(compiled.length, 0)
+    // Low compiles immediately for the actually drawn altSolid pipeline (MAX_TIER = 0), skipping unused pipelines.
+    renderer.render(makeFrame(SCENE_GPU_TIER_LOW, false, DRAW_ALT_SOLID), 640, 360, 1)
+    assert.equal(compiled.length, 1)
+    assert.equal(compiled[0].entry, 'altSolidFragment')
+    assert.equal(compiled[0].constants.MAX_TIER, 0)
+    // Resolving the async compile swaps the active pipeline cleanly on the next query.
+    asyncQueue.shift()!.resolve(null)
+    await Promise.resolve()
+    const fallback = { tag: 'fallback' }
+    const resolved = renderer.studio.tierPipe('altSolid', 0, fallback, true, true) as { tag: string }
+    assert.equal(resolved.tag, 'tier:altSolidFragment:0')
+    // Failed compiles are recorded once and never retried in a loop.
+    renderer.studio.activeTier = 1
+    assert.equal(renderer.studio.tierPipe('mist', 1, fallback, true, true), fallback)
+    assert.equal(compiled.length, 2)
+    asyncQueue.shift()!.reject(new Error('driver rejected'))
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(renderer.studio.tierPipe('mist', 1, fallback, true, true), fallback)
+    assert.equal(compiled.length, 2, 'failed tier compile must not retry')
     renderer.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext

@@ -1,11 +1,52 @@
 //! Pipeline builders, bind-group layouts, and render-target pyramids for native Studio.
 use super::super::DEPTH;
 use crate::runtime::lighting::GameShaders;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use wgpu as gpu;
 
 pub(super) const HDR: gpu::TextureFormat = gpu::TextureFormat::Rgba16Float;
 pub(super) const GBUF: gpu::TextureFormat = gpu::TextureFormat::Rgba8Unorm;
+
+const STATIC_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
+    array_stride: 36,
+    step_mode: gpu::VertexStepMode::Vertex,
+    attributes: &gpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Unorm8x4
+    ],
+}];
+
+const SKIN_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
+    array_stride: 44,
+    step_mode: gpu::VertexStepMode::Vertex,
+    attributes: &gpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Unorm8x4,
+        4 => Uint8x4,
+        5 => Unorm8x4
+    ],
+}];
+
+fn depth_state(write: bool, constant: i32, slope: f32) -> gpu::DepthStencilState {
+    gpu::DepthStencilState {
+        format: DEPTH,
+        depth_write_enabled: write,
+        depth_compare: gpu::CompareFunction::LessEqual,
+        stencil: Default::default(),
+        bias: gpu::DepthBiasState {
+            constant,
+            slope_scale: slope,
+            clamp: 0.0,
+        },
+    }
+}
 
 pub(super) struct Targets {
     pub w: u32,
@@ -31,6 +72,174 @@ pub(super) struct Targets {
     pub final_groups: [gpu::BindGroup; 2],
     pub world: gpu::BindGroup,
     pub reflected: gpu::BindGroup,
+}
+
+pub(super) struct TierPipelines {
+    pub solid: gpu::RenderPipeline,
+    pub solid_lean: Option<gpu::RenderPipeline>,
+    pub alt_solid: Option<gpu::RenderPipeline>,
+    pub alt_solid_lean: Option<gpu::RenderPipeline>,
+    pub solid_cutout: Option<gpu::RenderPipeline>,
+    pub solid_cutout_lean: Option<gpu::RenderPipeline>,
+    pub mist: gpu::RenderPipeline,
+    pub mist_lean: Option<gpu::RenderPipeline>,
+    pub skin_solid: Option<gpu::RenderPipeline>,
+    pub skin_solid_cutout: Option<gpu::RenderPipeline>,
+}
+
+struct TierBuilder {
+    module: gpu::ShaderModule,
+    world_layout: gpu::PipelineLayout,
+    solid_entry: &'static str,
+    gbuffer: bool,
+    split_solid: bool,
+    cutout_solid: bool,
+    lean_variants: bool,
+    skinning: bool,
+    use_prepass: bool,
+    use_cutout_prepass: bool,
+}
+
+impl TierBuilder {
+    fn build(&self, device: &gpu::Device, tier: u32) -> TierPipelines {
+        let solid_depth = || {
+            if self.use_prepass {
+                depth_state(false, 0, 0.0)
+            } else {
+                depth_state(true, 0, 0.0)
+            }
+        };
+        let cutout_depth = || {
+            if self.use_cutout_prepass {
+                depth_state(false, 0, 0.0)
+            } else {
+                depth_state(true, 0, 0.0)
+            }
+        };
+        let hdr_only = [Some(gpu::ColorTargetState {
+            format: HDR,
+            blend: None,
+            write_mask: gpu::ColorWrites::ALL,
+        })];
+        let hdr_gbuf = [
+            hdr_only[0].clone(),
+            Some(gpu::ColorTargetState {
+                format: GBUF,
+                blend: None,
+                write_mask: gpu::ColorWrites::ALL,
+            }),
+        ];
+        let solid_targets: &[Option<gpu::ColorTargetState>] = if self.gbuffer {
+            &hdr_gbuf
+        } else {
+            &hdr_only
+        };
+        let mist_hdr = Some(gpu::ColorTargetState {
+            format: HDR,
+            blend: Some(gpu::BlendState {
+                color: gpu::BlendComponent {
+                    src_factor: gpu::BlendFactor::SrcAlpha,
+                    dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: gpu::BlendOperation::Add,
+                },
+                alpha: gpu::BlendComponent {
+                    src_factor: gpu::BlendFactor::Zero,
+                    dst_factor: gpu::BlendFactor::One,
+                    operation: gpu::BlendOperation::Add,
+                },
+            }),
+            write_mask: gpu::ColorWrites::ALL,
+        });
+        let mist_only = [mist_hdr.clone()];
+        let mist_gbuf = [
+            mist_hdr,
+            Some(gpu::ColorTargetState {
+                format: GBUF,
+                blend: Some(gpu::BlendState {
+                    color: gpu::BlendComponent {
+                        src_factor: gpu::BlendFactor::SrcAlpha,
+                        dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: gpu::BlendOperation::Add,
+                    },
+                    alpha: gpu::BlendComponent {
+                        src_factor: gpu::BlendFactor::One,
+                        dst_factor: gpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: gpu::BlendOperation::Add,
+                    },
+                }),
+                write_mask: gpu::ColorWrites::ALL,
+            }),
+        ];
+        let mist_targets: &[Option<gpu::ColorTargetState>] = if self.gbuffer {
+            &mist_gbuf
+        } else {
+            &mist_only
+        };
+        let tier_val = tier as f64;
+        let const_full = [("MAX_TIER", tier_val)];
+        let const_lean = [("LEAN", 1.0), ("MAX_TIER", tier_val)];
+        let make = |label: &'static str,
+                    vs: &'static str,
+                    buffers: &'static [gpu::VertexBufferLayout<'static>],
+                    fs: &'static str,
+                    lean: bool,
+                    targets: &[Option<gpu::ColorTargetState>],
+                    ds: gpu::DepthStencilState| {
+            let constants: &[(&str, f64)] = if lean { &const_lean } else { &const_full };
+            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&self.world_layout),
+                vertex: gpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                fragment: Some(gpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some(fs),
+                    compilation_options: gpu::PipelineCompilationOptions {
+                        constants,
+                        ..Default::default()
+                    },
+                    targets,
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(ds),
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        TierPipelines {
+            solid: make("solidTier", "vertex", &STATIC_VBUF, self.solid_entry, false, solid_targets, solid_depth()),
+            solid_lean: self.lean_variants.then(|| {
+                make("solidLeanTier", "vertex", &STATIC_VBUF, self.solid_entry, true, solid_targets, solid_depth())
+            }),
+            alt_solid: self.split_solid.then(|| {
+                make("altSolidTier", "vertex", &STATIC_VBUF, "altSolidFragment", false, solid_targets, solid_depth())
+            }),
+            alt_solid_lean: (self.split_solid && self.lean_variants).then(|| {
+                make("altSolidLeanTier", "vertex", &STATIC_VBUF, "altSolidFragment", true, solid_targets, solid_depth())
+            }),
+            solid_cutout: self.cutout_solid.then(|| {
+                make("solidCutoutTier", "vertex", &STATIC_VBUF, "cutoutSolidFragment", false, solid_targets, cutout_depth())
+            }),
+            solid_cutout_lean: (self.cutout_solid && self.lean_variants).then(|| {
+                make("solidCutoutLeanTier", "vertex", &STATIC_VBUF, "cutoutSolidFragment", true, solid_targets, cutout_depth())
+            }),
+            mist: make("mistTier", "vertex", &STATIC_VBUF, "mistFragment", false, mist_targets, depth_state(false, 0, 0.0)),
+            mist_lean: self.lean_variants.then(|| {
+                make("mistLeanTier", "vertex", &STATIC_VBUF, "mistFragment", true, mist_targets, depth_state(false, 0, 0.0))
+            }),
+            skin_solid: self.skinning.then(|| {
+                make("skinSolidTier", "skinVertex", &SKIN_VBUF, self.solid_entry, false, solid_targets, solid_depth())
+            }),
+            skin_solid_cutout: (self.skinning && self.cutout_solid).then(|| {
+                make("skinSolidCutoutTier", "skinVertex", &SKIN_VBUF, "cutoutSolidFragment", false, solid_targets, cutout_depth())
+            }),
+        }
+    }
 }
 
 pub(super) struct StudioPipelines {
@@ -59,6 +268,7 @@ pub(super) struct StudioPipelines {
     pub sky_lean: Option<gpu::RenderPipeline>,
     pub mirror_sky_pipe: Option<gpu::RenderPipeline>,
     pub mist: gpu::RenderPipeline,
+    pub mist_lean: Option<gpu::RenderPipeline>,
     pub skin_depth: Option<gpu::RenderPipeline>,
     pub skin_spot: Option<gpu::RenderPipeline>,
     pub skin_lamp_depth: Vec<gpu::RenderPipeline>,
@@ -76,6 +286,37 @@ pub(super) struct StudioPipelines {
     pub gi_pipe: Option<gpu::RenderPipeline>,
     pub resolve: Option<gpu::RenderPipeline>,
     pub lens: gpu::RenderPipeline,
+    tier_builder: Option<Arc<TierBuilder>>,
+    tier_pipes: Arc<Mutex<[Option<Arc<TierPipelines>>; 3]>>,
+    tier_started: [AtomicBool; 3],
+}
+
+impl StudioPipelines {
+    pub(super) fn tier_pipelines(
+        &self,
+        device: &gpu::Device,
+        tier: usize,
+    ) -> Option<Arc<TierPipelines>> {
+        if tier >= 3 {
+            return None;
+        }
+        if let Some(tp) = &self.tier_pipes.lock().unwrap()[tier] {
+            return Some(Arc::clone(tp));
+        }
+        let builder = self.tier_builder.as_ref()?;
+        if !self.tier_started[tier].swap(true, Ordering::AcqRel) {
+            let dev = device.clone();
+            let b = Arc::clone(builder);
+            let cache = Arc::clone(&self.tier_pipes);
+            let _ = std::thread::Builder::new()
+                .name(format!("studio-tier-{tier}"))
+                .spawn(move || {
+                    let built = Arc::new(b.build(&dev, tier as u32));
+                    cache.lock().unwrap()[tier] = Some(built);
+                });
+        }
+        None
+    }
 }
 
 pub(super) fn tex2d(
@@ -318,39 +559,6 @@ impl StudioPipelines {
         let prepass_layout = pipe_layout(&[&world_scene_layout]);
         let world_layout = pipe_layout(&[&world_scene_layout, &material_layout]);
 
-        const STATIC_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
-            array_stride: 36,
-            step_mode: gpu::VertexStepMode::Vertex,
-            attributes: &gpu::vertex_attr_array![
-                0 => Float32x3,
-                1 => Float32x3,
-                2 => Float32x2,
-                3 => Unorm8x4
-            ],
-        }];
-        const SKIN_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
-            array_stride: 44,
-            step_mode: gpu::VertexStepMode::Vertex,
-            attributes: &gpu::vertex_attr_array![
-                0 => Float32x3,
-                1 => Float32x3,
-                2 => Float32x2,
-                3 => Unorm8x4,
-                4 => Uint8x4,
-                5 => Unorm8x4
-            ],
-        }];
-        let depth_state = |write: bool, constant: i32, slope: f32| gpu::DepthStencilState {
-            format: DEPTH,
-            depth_write_enabled: write,
-            depth_compare: gpu::CompareFunction::LessEqual,
-            stencil: Default::default(),
-            bias: gpu::DepthBiasState {
-                constant,
-                slope_scale: slope,
-                clamp: 0.0,
-            },
-        };
         // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
         let use_prepass = shaders.cutout_solid && (shaders.cutout_prepass || shaders.split_solid);
         let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
@@ -613,7 +821,7 @@ impl StudioPipelines {
             "skinLampShadow2",
             "skinLampShadow3",
         ];
-        const N_SLOTS: usize = 41;
+        const N_SLOTS: usize = 42;
         const LEAN_CONST: [(&str, f64); 1] = [("LEAN", 1.0)];
         type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
@@ -680,6 +888,21 @@ impl StudioPipelines {
                         &LEAN_CONST,
                         solid_targets,
                         depth_state(true, 0, 0.0),
+                    )
+                }),
+            ));
+            jobs.push((
+                41,
+                Box::new(|| {
+                    make_world_const(
+                        "mistLean",
+                        &world_layout,
+                        "vertex",
+                        &STATIC_VBUF,
+                        Some("mistFragment"),
+                        &LEAN_CONST,
+                        mist_targets,
+                        depth_state(false, 0, 0.0),
                     )
                 }),
             ));
@@ -1126,6 +1349,7 @@ impl StudioPipelines {
                 }
             });
         }
+        drop(queue);
         if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
             return None;
         }
@@ -1171,6 +1395,7 @@ impl StudioPipelines {
             sky_lean: take(39),
             mirror_sky_pipe: take(9),
             mist: take(10)?,
+            mist_lean: take(41),
             skin_depth: take(11),
             skin_spot: take(12),
             skin_lamp_depth,
@@ -1188,6 +1413,22 @@ impl StudioPipelines {
             gi_pipe: take(22),
             resolve: take(23),
             lens: take(24)?,
+            tier_builder: shaders.tier_variants.then(|| {
+                Arc::new(TierBuilder {
+                    module,
+                    world_layout,
+                    solid_entry,
+                    gbuffer: shaders.gbuffer,
+                    split_solid: shaders.split_solid,
+                    cutout_solid: shaders.cutout_solid,
+                    lean_variants: shaders.lean_variants,
+                    skinning: skin_layouts.is_some(),
+                    use_prepass,
+                    use_cutout_prepass,
+                })
+            }),
+            tier_pipes: Arc::new(Mutex::new([None, None, None])),
+            tier_started: [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)],
         })
     }
 }
