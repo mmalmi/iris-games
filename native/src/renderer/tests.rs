@@ -281,6 +281,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -503,6 +506,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -726,6 +732,9 @@ struct F { @builtin(position) clip: vec4f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -798,6 +807,9 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -892,6 +904,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: true,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -934,6 +949,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: true,
         gi_half: true,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: true,
         cutout_solid: true,
         cutout_prepass: false,
@@ -1012,6 +1030,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: wide_lights,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -1149,6 +1170,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: true,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: true,
         cutout_prepass: false,
@@ -1366,6 +1390,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: true,
         cutout_prepass: false,
@@ -1535,6 +1562,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -1639,6 +1669,9 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         lights_bytes: DEFAULT_GPU_LIGHTS,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -1844,6 +1877,9 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
         lights_bytes: 1024,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: true,
         cutout_solid: false,
         cutout_prepass: false,
@@ -2087,6 +2123,9 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
         lights_bytes: 1024,
         temporal: false,
         gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
         lamp_cull: false,
         cutout_solid: false,
         cutout_prepass: false,
@@ -2251,5 +2290,269 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     check("direct solid (0x28C8, pass=0)", sample(12), (200, 40, 0));
     check("direct mist (0xA050, pass=1)", sample(32), (80, 160, 100));
     check("indirect solid (0x46BE, pass=0)", sample(52), (190, 70, 0));
+    Ok(())
+}
+
+#[test]
+fn studio_half_res_clouds_sky_and_cutout_prepass_modules_on_metal() -> Result<()> {
+    let font = test_font()?;
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let mut graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    let common_world = r#"
+struct Globals { vp: mat4x4f, eye: vec4f, pad: array<vec4f, 4> }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) @invariant clip: vec4f, @location(0) uv: vec2f, @location(1) tint: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F {
+    let o = objects[v.idx];
+    return F(vec4f(v.pos, 1.0), v.uv, o.tint);
+}
+"#;
+    let world_wgsl = format!(
+        "{common_world}
+@fragment fn fragment(f: F) -> @location(0) vec4f {{ return f.tint; }}
+@fragment fn cutoutSolidFragment(f: F) -> @location(0) vec4f {{
+    if (f.uv.x > 0.5) {{ discard; }}
+    return f.tint;
+}}
+@fragment fn cutoutPrepassFragment(f: F) {{
+    if (f.uv.x > 0.5) {{ discard; }}
+}}
+@fragment fn skyFragment(f: F) -> @location(0) vec4f {{ return vec4f(1.0, 0.0, 0.0, 1.0); }}
+@fragment fn mistFragment(f: F) -> @location(0) vec4f {{ return f.tint; }}
+"
+    );
+    let cutout_prepass_wgsl = format!(
+        "{common_world}
+@fragment fn cutoutPrepassFragment(f: F) {{
+    if (f.uv.x > 0.5) {{ discard; }}
+}}
+"
+    );
+    let sky_wgsl = format!(
+        "{common_world}
+@group(0) @binding(10) var cloudTex: texture_2d<f32>;
+struct CloudTemporal {{ curVp: mat4x4f, prevVp: mat4x4f, invVp: mat4x4f, info: vec4f }}
+@group(0) @binding(11) var<uniform> cloudTemporal: CloudTemporal;
+@group(0) @binding(12) var cloudDepthTex: texture_depth_2d;
+struct CloudScreen {{ @builtin(position) pos: vec4f }}
+@vertex fn cloudScreen(@builtin(vertex_index) i: u32) -> CloudScreen {{
+    let v = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return CloudScreen(vec4f(v * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0));
+}}
+@fragment fn clouds(f: CloudScreen) -> @location(0) vec4f {{
+    let dims = vec2i(textureDimensions(cloudDepthTex));
+    let base = vec2i(f.pos.xy) * 2;
+    let maxP = dims - vec2i(1);
+    let d00 = textureLoad(cloudDepthTex, clamp(base, vec2i(0), maxP), 0);
+    let d10 = textureLoad(cloudDepthTex, clamp(base + vec2i(1, 0), vec2i(0), maxP), 0);
+    let d01 = textureLoad(cloudDepthTex, clamp(base + vec2i(0, 1), vec2i(0), maxP), 0);
+    let d11 = textureLoad(cloudDepthTex, clamp(base + vec2i(1, 1), vec2i(0), maxP), 0);
+    let valid = select(0.0, 1.0, cloudTemporal.info.w >= 0.0);
+    if (max(max(d00, d10), max(d01, d11)) <= 0.9902) {{
+        return vec4f(0.0, 0.0, 0.0, -1.0);
+    }}
+    return vec4f(0.0, 0.8 * valid, 0.9 * valid, 0.5);
+}}
+@fragment fn skyFragment(f: F) -> @location(0) vec4f {{
+    let cMax = vec2i(textureDimensions(cloudTex)) - vec2i(1);
+    let gp = clamp(vec2i(f.clip.xy * 0.5), vec2i(0), cMax);
+    let c = textureLoad(cloudTex, gp, 0);
+    if (c.a < 0.0) {{ return vec4f(1.0, 0.0, 0.0, 1.0); }}
+    return vec4f(c.rgb, 1.0);
+}}
+"
+    );
+    let lens_wgsl = r#"
+struct Temporal { curVp: mat4x4f, prevVp: mat4x4f, invVp: mat4x4f, info: vec4f }
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var bloomTex: texture_2d<f32>;
+@group(0) @binding(6) var histTex: texture_2d<f32>;
+@group(0) @binding(7) var depthTex: texture_depth_2d;
+@group(0) @binding(8) var<uniform> temporal: Temporal;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let v = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Out(vec4f(v * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), v);
+}
+@fragment fn copy(f: Out) -> @location(0) vec4f { return textureSample(srcTex, samp, f.uv); }
+@fragment fn tent(f: Out) -> @location(0) vec4f { return textureSample(srcTex, samp, f.uv); }
+@fragment fn bright(f: Out) -> @location(0) vec4f { return textureSample(srcTex, samp, f.uv) * 0.0; }
+@fragment fn resolve(f: Out) -> @location(0) vec4f {
+    let _h = textureSample(histTex, samp, f.uv);
+    let _d = textureLoad(depthTex, vec2i(0), 0);
+    let _t = temporal.info.w;
+    return textureSample(srcTex, samp, f.uv);
+}
+@fragment fn lens(f: Out) -> @location(0) vec4f {
+    let _b = textureSample(bloomTex, samp, f.uv);
+    return textureSample(srcTex, samp, f.uv);
+}
+"#;
+    graphics.set_shaders(Some(&crate::runtime::lighting::GameShaders {
+        world: world_wgsl,
+        lens: lens_wgsl.into(),
+        field: false,
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: 64,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: true,
+        gi_half: false,
+        cloud_half: true,
+        sky_wgsl: Some(sky_wgsl),
+        cutout_prepass_wgsl: Some(cutout_prepass_wgsl),
+        lamp_cull: false,
+        cutout_solid: true,
+        cutout_prepass: true,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: Vec::new(),
+    }));
+    assert!(graphics.studio.is_some());
+
+    let make_quad = |z: f32| -> (Vec<u8>, Vec<u8>) {
+        let mut verts = Vec::with_capacity(4 * 36);
+        for (x, y, u) in [
+            (-1.0f32, -1.0f32, 0.0f32),
+            (1.0, -1.0, 1.0),
+            (1.0, 1.0, 1.0),
+            (-1.0, 1.0, 0.0),
+        ] {
+            verts.extend_from_slice(&x.to_le_bytes());
+            verts.extend_from_slice(&y.to_le_bytes());
+            verts.extend_from_slice(&z.to_le_bytes());
+            verts.extend_from_slice(&0.0f32.to_le_bytes());
+            verts.extend_from_slice(&0.0f32.to_le_bytes());
+            verts.extend_from_slice(&1.0f32.to_le_bytes());
+            verts.extend_from_slice(&u.to_le_bytes());
+            verts.extend_from_slice(&0.5f32.to_le_bytes());
+            verts.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        }
+        let mut idx = Vec::with_capacity(6 * 4);
+        for ix in [0u32, 1, 2, 0, 2, 3] {
+            idx.extend_from_slice(&ix.to_le_bytes());
+        }
+        (verts, idx)
+    };
+    let (v_cut, i_cut) = make_quad(0.5);
+    let (v_sky, i_sky) = make_quad(0.995);
+
+    let mut frame = Frame::default();
+    frame.flags = 1;
+    frame.scene[0] = 1.0f32.to_bits();
+    frame.scene[5] = 1.0f32.to_bits();
+    frame.scene[10] = 1.0f32.to_bits();
+    frame.scene[15] = 1.0f32.to_bits();
+    frame.scene[19] = 256 | (1 << 10);
+    frame.uniforms = vec![0u8; 64];
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 0,
+        flags: 0,
+        vertices: v_cut,
+        indices: i_cut,
+    });
+    frame.meshes.push(Mesh::Upload {
+        id: 2,
+        texture: 0,
+        flags: 0,
+        vertices: v_sky,
+        indices: i_sky,
+    });
+    let make_draw = |id: u32, flags: u32, tint: u32| -> [u32; 20] {
+        let mut d = [0u32; 20];
+        d[0] = id;
+        d[1] = flags;
+        d[2] = tint;
+        d[4] = 1.0f32.to_bits();
+        d[9] = 1.0f32.to_bits();
+        d[14] = 1.0f32.to_bits();
+        d[19] = 1.0f32.to_bits();
+        d
+    };
+    // Cutout quad covers left half (uv.x <= 0.5) in green; right half discarded -> sky reads half-res cloud cyan.
+    frame.draws.push(make_draw(1, 1 << 4, 0xff00_ff00)); // GPU_ALPHA_CUTOUT = 1 << 4
+    frame.draws.push(make_draw(2, 1 << 8, 0xffff_ffff)); // GPU_SKY = 1 << 8
+
+    graphics.upload(&frame)?;
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: Some("cloud-half target"),
+        size: gpu::Extent3d {
+            width: 64,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::Bgra8Unorm,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT | gpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    graphics.draw(&frame, &view, None, [64, 32], [64.0, 32.0], 1.0)?;
+
+    let readback = graphics.device.create_buffer(&gpu::BufferDescriptor {
+        label: Some("cloud-half readback"),
+        size: 256 * 32,
+        usage: gpu::BufferUsages::COPY_DST | gpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = graphics.device.create_command_encoder(&Default::default());
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        gpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: gpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(32),
+            },
+        },
+        target.size(),
+    );
+    graphics.queue.submit([enc.finish()]);
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(gpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = graphics.device.poll(gpu::PollType::Wait);
+    rx.recv().unwrap().unwrap();
+    let pixels = slice.get_mapped_range();
+    let sample = |x: usize| {
+        let off = 16 * 256 + x * 4;
+        (pixels[off + 2], pixels[off + 1], pixels[off])
+    };
+    let left = sample(12);
+    let right = sample(52);
+    assert!(
+        left.0 <= 4 && left.1 >= 250 && left.2 <= 4,
+        "left cutout solid should be green, got {left:?}"
+    );
+    assert!(
+        right.0 <= 4 && right.1 >= 195 && right.2 >= 220,
+        "right sky should sample half-res cyan cloudTex, got {right:?}"
+    );
     Ok(())
 }

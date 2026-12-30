@@ -102,6 +102,8 @@ pub(super) struct Targets {
     pub mirror_z: gpu::TextureView,
     pub glow: gpu::TextureView,
     pub radiance_mip0: Option<gpu::TextureView>,
+    pub cloud_view: Option<gpu::TextureView>,
+    pub cloud_group: Option<gpu::BindGroup>,
     pub gi_view: Option<gpu::TextureView>,
     pub hist: Option<[gpu::TextureView; 2]>,
     pub refl_steps: Vec<(gpu::TextureView, gpu::BindGroup)>,
@@ -374,6 +376,7 @@ pub(super) struct StudioPipelines {
     pub shadow_scene_layout: gpu::BindGroupLayout,
     pub skin_shadow_scene_layout: Option<gpu::BindGroupLayout>,
     pub world_scene_layout: gpu::BindGroupLayout,
+    pub cloud_layout: Option<gpu::BindGroupLayout>,
     pub gi_layout: Option<gpu::BindGroupLayout>,
     pub resolve_layout: Option<gpu::BindGroupLayout>,
     pub lens_layout: Option<gpu::BindGroupLayout>,
@@ -410,6 +413,7 @@ pub(super) struct StudioPipelines {
     pub copy_light: gpu::RenderPipeline,
     pub tent_light: gpu::RenderPipeline,
     pub bright: gpu::RenderPipeline,
+    pub cloud_pipe: Option<gpu::RenderPipeline>,
     pub gi_pipe: Option<gpu::RenderPipeline>,
     pub resolve: Option<gpu::RenderPipeline>,
     pub lens: gpu::RenderPipeline,
@@ -606,6 +610,20 @@ impl StudioPipelines {
             label: Some("iris.gpu.v1 world"),
             source: gpu::ShaderSource::Wgsl(shaders.world.as_str().into()),
         });
+        let sky_module_opt = shaders.sky_wgsl.as_deref().map(|src| {
+            device.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("iris.gpu.v1 sky"),
+                source: gpu::ShaderSource::Wgsl(src.into()),
+            })
+        });
+        let sky_module = sky_module_opt.as_ref().unwrap_or(&module);
+        let prepass_cut_opt = shaders.cutout_prepass_wgsl.as_deref().map(|src| {
+            device.create_shader_module(gpu::ShaderModuleDescriptor {
+                label: Some("iris.gpu.v1 cutoutPrepass"),
+                source: gpu::ShaderSource::Wgsl(src.into()),
+            })
+        });
+        let prepass_cut_module = prepass_cut_opt.as_ref().unwrap_or(&module);
         let post = device.create_shader_module(gpu::ShaderModuleDescriptor {
             label: Some("iris.gpu.v1 lens"),
             source: gpu::ShaderSource::Wgsl(shaders.lens.as_str().into()),
@@ -667,8 +685,15 @@ impl StudioPipelines {
         if shaders.lights {
             world_entries.push(lights_entry);
         }
+        // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
+        let use_prepass = shaders.cutout_solid && (shaders.cutout_prepass || shaders.split_solid);
+        let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
+        let use_cloud_half = shaders.cloud_half && shaders.temporal && use_prepass;
         if shaders.lamp_shadow {
             world_entries.push(tex_entry(9, gpu::TextureSampleType::Depth));
+        }
+        if use_cloud_half {
+            world_entries.push(tex_entry(10, float_tex));
         }
         let world_scene_layout = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
             label: Some("Studio world scene"),
@@ -686,10 +711,28 @@ impl StudioPipelines {
         let cutout_layout = pipe_layout(&[&shadow_scene_layout, &material_layout]);
         let prepass_layout = pipe_layout(&[&world_scene_layout]);
         let world_layout = pipe_layout(&[&world_scene_layout, &material_layout]);
-
-        // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
-        let use_prepass = shaders.cutout_solid && (shaders.cutout_prepass || shaders.split_solid);
-        let use_cutout_prepass = use_prepass && shaders.cutout_prepass;
+        let (cloud_layout, cloud_pipe_layout) = if use_cloud_half {
+            let cl = device.create_bind_group_layout(&gpu::BindGroupLayoutDescriptor {
+                label: Some("Studio clouds"),
+                entries: &[
+                    buffer_entry(
+                        0,
+                        gpu::ShaderStages::VERTEX_FRAGMENT,
+                        gpu::BufferBindingType::Uniform,
+                    ),
+                    buffer_entry(
+                        11,
+                        gpu::ShaderStages::FRAGMENT,
+                        gpu::BufferBindingType::Uniform,
+                    ),
+                    tex_entry(12, gpu::TextureSampleType::Depth),
+                ],
+            });
+            let cpl = pipe_layout(&[&cl]);
+            (Some(cl), Some(cpl))
+        } else {
+            (None, None)
+        };
         let solid_depth = || gpu::DepthStencilState {
             format: DEPTH,
             depth_write_enabled: !use_prepass,
@@ -853,25 +896,26 @@ impl StudioPipelines {
             (None, None)
         };
 
-        let make_world_const = |label: &'static str,
-                                layout: &gpu::PipelineLayout,
-                                vs: &'static str,
-                                buffers: &'static [gpu::VertexBufferLayout<'static>],
-                                fs: Option<&'static str>,
-                                fs_constants: &'static [(&'static str, f64)],
-                                targets: &[Option<gpu::ColorTargetState>],
-                                ds: gpu::DepthStencilState| {
+        let make_mod_const = |m: &gpu::ShaderModule,
+                              label: &'static str,
+                              layout: &gpu::PipelineLayout,
+                              vs: &'static str,
+                              buffers: &'static [gpu::VertexBufferLayout<'static>],
+                              fs: Option<&'static str>,
+                              fs_constants: &'static [(&'static str, f64)],
+                              targets: &[Option<gpu::ColorTargetState>],
+                              ds: gpu::DepthStencilState| {
             device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
                 vertex: gpu::VertexState {
-                    module: &module,
+                    module: m,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
                     buffers,
                 },
                 fragment: fs.map(|entry| gpu::FragmentState {
-                    module: &module,
+                    module: m,
                     entry_point: Some(entry),
                     compilation_options: gpu::PipelineCompilationOptions {
                         constants: fs_constants,
@@ -885,6 +929,16 @@ impl StudioPipelines {
                 multiview: None,
                 cache: pipeline_cache,
             })
+        };
+        let make_world_const = |label: &'static str,
+                                layout: &gpu::PipelineLayout,
+                                vs: &'static str,
+                                buffers: &'static [gpu::VertexBufferLayout<'static>],
+                                fs: Option<&'static str>,
+                                fs_constants: &'static [(&'static str, f64)],
+                                targets: &[Option<gpu::ColorTargetState>],
+                                ds: gpu::DepthStencilState| {
+            make_mod_const(&module, label, layout, vs, buffers, fs, fs_constants, targets, ds)
         };
         let make_world = |label: &'static str,
                           layout: &gpu::PipelineLayout,
@@ -949,7 +1003,7 @@ impl StudioPipelines {
             "skinLampShadow2",
             "skinLampShadow3",
         ];
-        const N_SLOTS: usize = 42;
+        const N_SLOTS: usize = 43;
         const LEAN_CONST: [(&str, f64); 1] = [("LEAN", 1.0)];
         type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
         let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
@@ -1007,7 +1061,8 @@ impl StudioPipelines {
             jobs.push((
                 39,
                 Box::new(|| {
-                    make_world_const(
+                    make_mod_const(
+                        sky_module,
                         "skyLean",
                         &world_layout,
                         "vertex",
@@ -1119,12 +1174,14 @@ impl StudioPipelines {
             jobs.push((
                 35,
                 Box::new(|| {
-                    make_world(
+                    make_mod_const(
+                        prepass_cut_module,
                         "cutoutPrepass",
                         &world_layout,
                         "vertex",
                         &STATIC_VBUF,
                         Some("cutoutPrepassFragment"),
+                        &[],
                         &[],
                         prepass_depth(),
                     )
@@ -1134,12 +1191,14 @@ impl StudioPipelines {
                 jobs.push((
                     36,
                     Box::new(|| {
-                        make_world(
+                        make_mod_const(
+                            prepass_cut_module,
                             "skinCutoutPrepass",
                             &world_layout,
                             "skinVertex",
                             &SKIN_VBUF,
                             Some("cutoutPrepassFragment"),
+                            &[],
                             &[],
                             prepass_depth(),
                         )
@@ -1260,12 +1319,14 @@ impl StudioPipelines {
         jobs.push((
             8,
             Box::new(|| {
-                make_world(
+                make_mod_const(
+                    sky_module,
                     "sky",
                     &world_layout,
                     "vertex",
                     &STATIC_VBUF,
                     Some("skyFragment"),
+                    &[],
                     solid_targets,
                     depth_state(true, 0, 0.0),
                 )
@@ -1275,15 +1336,49 @@ impl StudioPipelines {
             jobs.push((
                 9,
                 Box::new(|| {
-                    make_world(
+                    make_mod_const(
+                        sky_module,
                         "mirrorSky",
                         &world_layout,
                         "vertex",
                         &STATIC_VBUF,
                         Some("skyFragment"),
+                        &[],
                         &hdr_rgb_target,
                         depth_state(true, 0, 0.0),
                     )
+                }),
+            ));
+        }
+        if let Some(cpl) = cloud_pipe_layout.as_ref() {
+            jobs.push((
+                42,
+                Box::new(move || {
+                    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                        label: Some("clouds"),
+                        layout: Some(cpl),
+                        vertex: gpu::VertexState {
+                            module: sky_module,
+                            entry_point: Some("cloudScreen"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        fragment: Some(gpu::FragmentState {
+                            module: sky_module,
+                            entry_point: Some("clouds"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(gpu::ColorTargetState {
+                                format: HDR,
+                                blend: None,
+                                write_mask: gpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        multiview: None,
+                        cache: pipeline_cache,
+                    })
                 }),
             ));
         }
@@ -1611,6 +1706,7 @@ impl StudioPipelines {
             shadow_scene_layout,
             skin_shadow_scene_layout,
             world_scene_layout,
+            cloud_layout,
             gi_layout,
             resolve_layout,
             lens_layout,
@@ -1647,6 +1743,7 @@ impl StudioPipelines {
             copy_light: take(19)?,
             tent_light: take(20)?,
             bright: take(21)?,
+            cloud_pipe: take(42),
             gi_pipe: take(22),
             resolve: take(23),
             lens: take(24)?,

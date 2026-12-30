@@ -43,6 +43,9 @@ export interface GameShaders {
   lightsBytes?: number
   temporal: boolean
   giHalf: boolean
+  cloudHalf?: boolean
+  skyWgsl?: string
+  cutoutPrepassWgsl?: string
   lampCull: boolean
   cutoutSolid: boolean
   cutoutPrepass?: boolean
@@ -151,6 +154,9 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       lightsBytes,
       temporal: config.temporal === true,
       giHalf: config.giHalf === true,
+      cloudHalf: config.cloudHalf === true,
+      skyWgsl: config.skyWgsl === undefined ? undefined : boundedShader(config.skyWgsl),
+      cutoutPrepassWgsl: config.cutoutPrepassWgsl === undefined ? undefined : boundedShader(config.cutoutPrepassWgsl),
       lampCull: config.lampCull === true,
       cutoutSolid: config.cutoutSolid === true,
       cutoutPrepass: config.cutoutPrepass === true && config.cutoutSolid === true,

@@ -52,6 +52,9 @@ pub struct GameShaders {
     pub lights_bytes: usize,
     pub temporal: bool,
     pub gi_half: bool,
+    pub cloud_half: bool,
+    pub sky_wgsl: Option<String>,
+    pub cutout_prepass_wgsl: Option<String>,
     pub lamp_cull: bool,
     pub cutout_solid: bool,
     pub cutout_prepass: bool,
@@ -116,6 +119,12 @@ struct RawShaders {
     temporal: bool,
     #[serde(default)]
     gi_half: bool,
+    #[serde(default)]
+    cloud_half: bool,
+    #[serde(default)]
+    sky_wgsl: Option<String>,
+    #[serde(default)]
+    cutout_prepass_wgsl: Option<String>,
     #[serde(default)]
     lamp_cull: bool,
     #[serde(default)]
@@ -310,6 +319,14 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
             });
         }
     }
+    let sky_wgsl = match raw.sky_wgsl {
+        None => None,
+        Some(src) => Some(bounded_shader(&src)?),
+    };
+    let cutout_prepass_wgsl = match raw.cutout_prepass_wgsl {
+        None => None,
+        Some(src) => Some(bounded_shader(&src)?),
+    };
     Some(GameShaders {
         world: bounded_shader(raw.world.as_deref()?)?,
         lens: bounded_shader(raw.lens.as_deref()?)?,
@@ -328,6 +345,9 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         lights_bytes,
         temporal: raw.temporal,
         gi_half: raw.gi_half,
+        cloud_half: raw.cloud_half,
+        sky_wgsl,
+        cutout_prepass_wgsl,
         lamp_cull: raw.lamp_cull,
         cutout_solid: raw.cutout_solid,
         cutout_prepass: raw.cutout_prepass && raw.cutout_solid,

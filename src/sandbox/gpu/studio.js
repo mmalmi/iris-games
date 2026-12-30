@@ -123,10 +123,12 @@ const GPU_PASS_NAMES = [
   'lampShadow',
   'mirror',
   'prepass',
+  'clouds',
   'world',
   'radiance',
   'gi',
   'resolve',
+  'bloom',
   'lens',
 ]
 const GPU_PASS_COUNT = GPU_PASS_NAMES.length
@@ -199,6 +201,7 @@ export class Studio {
     }
     if (shaders.lights) {
       this.lightsScratch = new Uint8Array(this.lightsBytes)
+      this.lightsF32 = new Float32Array(this.lightsScratch.buffer, this.lightsScratch.byteOffset, Math.min(this.lightsBytes >>> 2, 32))
       this.lastLightsLen = 0
       this.lightsBuffer = this.buffer(this.lightsBytes, GPUBufferUsage.STORAGE, this.lightsScratch.buffer, this.lightsBytes)
     }
@@ -294,6 +297,11 @@ export class Studio {
     this.tentLight = null
     this.bright = null
     this.giPipe = null
+    this.cloudPipe = null
+    this.cloudLayout = null
+    this.cloudView = null
+    this.cloudPassDesc = null
+    this.cloudGroup = null
     this.resolve = null
     this.lens = null
     this.disposed = false
@@ -399,24 +407,49 @@ export class Studio {
           return
         }
         const raw = new BigInt64Array(readBuf.getMappedRange())
-        let total = 0
+        // On TBDR GPUs (Apple Silicon Metal), vertex stages of later passes overlap with
+        // fragment work of earlier passes, so raw `end - start` double-counts waiting time.
+        // Compute non-overlapping incremental pass durations from the submission timeline
+        // and use total wall span `(maxEnd - minStart)` as `gpuFrameMs`.
+        const active = []
+        let maxEnd = 0
         for (let p = 0; p < GPU_PASS_COUNT; p++) {
-          const name = GPU_PASS_NAMES[p]
           if ((mask & (1 << p)) !== 0) {
-            const start = raw[p * 2]
-            const end = raw[p * 2 + 1]
-            const ms = end >= start ? Number(end - start) / 1e6 : 0
-            if (ms >= 0 && ms < 2000) {
-              const prev = this.passMs[name]
-              this.passMs[name] = prev > 0 ? prev * 0.8 + ms * 0.2 : ms
-              total += ms
+            const start = Number(raw[p * 2])
+            const end = Number(raw[p * 2 + 1])
+            if (start > 0 && end >= start && end - start < 2e9) {
+              active.push({ p, start, end })
+              if (end > maxEnd) maxEnd = end
             }
-          } else {
-            this.passMs[name] *= 0.8
           }
         }
-        if (total > 0 && total < 2000) {
-          this.gpuFrameMs = this.gpuFrameMs > 0 ? this.gpuFrameMs * 0.8 + total * 0.2 : total
+        const cur = active.filter((x) => maxEnd - x.end < 5e8)
+        let curMask = 0
+        let minStart = Infinity
+        for (let i = 0; i < cur.length; i++) {
+          curMask |= 1 << cur[i].p
+          if (cur[i].start < minStart) minStart = cur[i].start
+        }
+        let prevEnd = minStart
+        for (let i = 0; i < cur.length; i++) {
+          const { p, start, end } = cur[i]
+          const effStart = start > prevEnd ? start : prevEnd
+          const ms = end > effStart ? (end - effStart) / 1e6 : 0
+          if (end > prevEnd) prevEnd = end
+          const name = GPU_PASS_NAMES[p]
+          const prev = this.passMs[name]
+          this.passMs[name] = prev > 0 ? prev * 0.8 + ms * 0.2 : ms
+        }
+        for (let p = 0; p < GPU_PASS_COUNT; p++) {
+          if ((curMask & (1 << p)) === 0) {
+            this.passMs[GPU_PASS_NAMES[p]] *= 0.8
+          }
+        }
+        if (cur.length > 0 && maxEnd > minStart) {
+          const total = (maxEnd - minStart) / 1e6
+          if (total > 0 && total < 2000) {
+            this.gpuFrameMs = this.gpuFrameMs > 0 ? this.gpuFrameMs * 0.8 + total * 0.2 : total
+          }
         }
         readBuf.unmap()
       })
@@ -595,10 +628,26 @@ export class Studio {
 
   async build(onProgress) {
     const d = this.device
-    const { world, lens, skinning, auxTexture, gbuffer, postScene, lights, lampShadow, temporal, giHalf } = this.shaders
+    const {
+      world,
+      lens,
+      skinning,
+      auxTexture,
+      gbuffer,
+      postScene,
+      lights,
+      lampShadow,
+      temporal,
+      giHalf,
+      cloudHalf,
+      skyWgsl,
+      cutoutPrepassWgsl,
+    } = this.shaders
     const lampEntry = (name, k) => name + (k || '')
     const module = d.createShaderModule({ code: world })
     const post = d.createShaderModule({ code: lens })
+    const skyMod = skyWgsl ? d.createShaderModule({ code: skyWgsl }) : module
+    const prepassCutMod = cutoutPrepassWgsl ? d.createShaderModule({ code: cutoutPrepassWgsl }) : module
     const staticBuffers = [
       {
         arrayStride: VERTEX_BYTES,
@@ -692,8 +741,8 @@ export class Studio {
       totalWeight += weight
       coreSpecs.push({ desc, weight, assign })
     }
-    const queueBg = (desc, assign) => {
-      bgSpecs.push({ desc, assign })
+    const queueBg = (desc, assign, optional = false) => {
+      bgSpecs.push({ desc, assign, optional })
     }
     const queueLazy = (key, desc, assign) => {
       this.lazyPipes.set(key, { desc, assign, started: false, promise: null })
@@ -747,6 +796,11 @@ export class Studio {
         },
       )
     }
+    // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
+    const usePrepass =
+      this.shaders.cutoutSolid === true && (this.shaders.cutoutPrepass === true || this.shaders.splitSolid === true)
+    const useCutoutPrepass = usePrepass && this.shaders.cutoutPrepass === true
+    const useCloudHalf = cloudHalf === true && temporal === true && usePrepass
     this.worldSceneLayout = groupLayout([
       ...sceneEntries,
       { binding: 2, texture: { sampleType: 'depth' } },
@@ -757,14 +811,29 @@ export class Studio {
       ...(skinning ? [{ binding: 7, visibility: vertexStage, buffer: { type: 'read-only-storage' } }] : []),
       ...(lights ? [{ binding: 8, visibility: vertexStage | pixel, buffer: { type: 'read-only-storage' } }] : []),
       ...(lampShadow ? [{ binding: 9, texture: { sampleType: 'depth' } }] : []),
+      ...(useCloudHalf ? [{ binding: 10, texture: {} }] : []),
     ])
     const prepassLayout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout] })
     const layout = d.createPipelineLayout({ bindGroupLayouts: [this.worldSceneLayout, this.materialLayout] })
     const solidTargets = gbuffer ? [{ format: hdr }, { format }] : [{ format: hdr }]
-    // Only games that ask for either pass, and so mark their position `@invariant`, get the prepass.
-    const usePrepass =
-      this.shaders.cutoutSolid === true && (this.shaders.cutoutPrepass === true || this.shaders.splitSolid === true)
-    const useCutoutPrepass = usePrepass && this.shaders.cutoutPrepass === true
+    if (useCloudHalf) {
+      this.cloudLayout = groupLayout([
+        { binding: 0, visibility: vertexStage | pixel, buffer: {} },
+        { binding: 11, visibility: pixel, buffer: {} },
+        { binding: 12, visibility: pixel, texture: { sampleType: 'depth' } },
+      ])
+      queuePipe(
+        {
+          layout: d.createPipelineLayout({ bindGroupLayouts: [this.cloudLayout] }),
+          vertex: { module: skyMod, entryPoint: 'cloudScreen' },
+          fragment: { module: skyMod, entryPoint: 'clouds', targets: [{ format: hdr }] },
+        },
+        1 + 0.5 * worldScale,
+        (p) => {
+          this.cloudPipe = p
+        },
+      )
+    }
     const solidDepthStencil = usePrepass
       ? { ...depthStencil, depthWriteEnabled: false }
       : depthStencil
@@ -843,17 +912,19 @@ export class Studio {
         (p) => {
           this.mistLean = p
         },
+        true,
       )
       queueBg(
         {
           layout,
-          vertex,
-          fragment: { module, entryPoint: 'skyFragment', constants: { LEAN: 1 }, targets: solidTargets },
+          vertex: { ...vertex, module: skyMod },
+          fragment: { module: skyMod, entryPoint: 'skyFragment', constants: { LEAN: 1 }, targets: solidTargets },
           depthStencil,
         },
         (p) => {
           this.skyLean = p
         },
+        true,
       )
       if (this.shaders.splitSolid) {
         queueBg(
@@ -866,6 +937,7 @@ export class Studio {
           (p) => {
             this.altSolidLean = p
           },
+          true,
         )
       }
       if (this.shaders.cutoutSolid) {
@@ -879,6 +951,7 @@ export class Studio {
           (p) => {
             this.solidCutoutLean = p
           },
+          true,
         )
       }
       queueBg(
@@ -891,14 +964,15 @@ export class Studio {
         (p) => {
           this.solidLean = p
         },
+        true,
       )
     }
     if (useCutoutPrepass) {
       queueBg(
         {
           layout,
-          vertex,
-          fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
+          vertex: { ...vertex, module: prepassCutMod },
+          fragment: { module: prepassCutMod, entryPoint: 'cutoutPrepassFragment', targets: [] },
           depthStencil: prepassDepth,
         },
         (p) => {
@@ -949,8 +1023,8 @@ export class Studio {
     queuePipe(
       {
         layout,
-        vertex,
-        fragment: { module, entryPoint: 'skyFragment', targets: solidTargets },
+        vertex: { ...vertex, module: skyMod },
+        fragment: { module: skyMod, entryPoint: 'skyFragment', targets: solidTargets },
         depthStencil,
       },
       1 + 0.75 * worldScale,
@@ -963,8 +1037,8 @@ export class Studio {
       queueBg(
         {
           layout,
-          vertex,
-          fragment: { module, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
+          vertex: { ...vertex, module: skyMod },
+          fragment: { module: skyMod, entryPoint: 'skyFragment', targets: [{ format: this.hdrRgb }] },
           depthStencil,
         },
         (p) => {
@@ -1080,8 +1154,8 @@ export class Studio {
         queueBg(
           {
             layout,
-            vertex: skinVertex,
-            fragment: { module, entryPoint: 'cutoutPrepassFragment', targets: [] },
+            vertex: { ...skinVertex, module: prepassCutMod },
+            fragment: { module: prepassCutMod, entryPoint: 'cutoutPrepassFragment', targets: [] },
             depthStencil: prepassDepth,
           },
           (p) => {
@@ -1160,9 +1234,19 @@ export class Studio {
         depthStencil: matDepth,
       }
       if (spec.tierVariants) this.tierDescs.set(`mat:${idx}`, baseDesc)
-      queuePipe(baseDesc, matWeight, (p) => {
-        this.matPipes[idx].base = p
-      })
+      if (spec.lean) {
+        queueBg(
+          baseDesc,
+          (p) => {
+            this.matPipes[idx].base = p
+          },
+          true,
+        )
+      } else {
+        queuePipe(baseDesc, matWeight, (p) => {
+          this.matPipes[idx].base = p
+        })
+      }
       if (skinning && spec.skinVertex) {
         const skinDesc = {
           layout,
@@ -1305,26 +1389,39 @@ export class Studio {
       { width: 1, height: 1 },
     )
     this.material(0, white)
-    // Warm up secondary surface/skinned pipelines concurrently in the background right after
-    // the core frame-1 pipelines resolve so orbit / startup renders without waiting on them.
+    // Warm up secondary surface/skinned pipelines with bounded concurrency right after the core
+    // frame-1 pipelines resolve so orbit / startup renders immediately without overwhelming
+    // macOS MTLCompilerService XPC workers with 20+ simultaneous compilations.
     if (bgSpecs.length && !this.disposed) {
-      this.warmup = Promise.all(
-        bgSpecs.map(({ desc, assign }) => {
+      let nextBg = 0
+      const runBgWorker = async () => {
+        while (!this.disposed && nextBg < bgSpecs.length) {
+          const { desc, assign, optional } = bgSpecs[nextBg++]
           const t0 = performance.now()
           const label = desc.fragment?.entryPoint || desc.vertex?.entryPoint || 'pipe'
-          return createPipe(desc).then(
-            (pipeline) => {
+          let attempt = 0
+          while (!this.disposed) {
+            try {
+              const pipeline = await createPipe(desc)
               this.recordCompile(label, performance.now() - t0)
               if (!this.disposed) assign(pipeline)
-              return pipeline
-            },
-            (err) => {
-              if (!this.disposed) this.onBgError?.(err)
-              return null
-            },
-          )
-        }),
-      )
+              break
+            } catch (err) {
+              if (attempt++ === 0 && /XPC_ERROR_CONNECTION_INTERRUPTED|interrupted connection/i.test(String(err))) {
+                await new Promise((r) => setTimeout(r, 150))
+                continue
+              }
+              if (!this.disposed) {
+                if (optional) console.warn(`Optional pipeline ${label} skipped, using fallback:`, err?.message || err)
+                else this.onBgError?.(err)
+              }
+              break
+            }
+          }
+        }
+      }
+      const workers = Math.min(3, bgSpecs.length)
+      this.warmup = Promise.all(Array.from({ length: workers }, runBgWorker))
     }
   }
 
@@ -1345,8 +1442,8 @@ export class Studio {
     }
   }
 
-  bindWorldGroups(mirrorView) {
-    const lighting = (view) =>
+  bindWorldGroups(mirrorView, cloudView = this.cloudView) {
+    const lighting = (view, cloudsView) =>
       this.groupExplicit(this.worldSceneLayout, [
         [0, { buffer: this.sceneBuffer }],
         [1, { buffer: this.drawBuffer }],
@@ -1358,9 +1455,10 @@ export class Studio {
         ...(this.shaders.skinning ? [[7, { buffer: this.paletteBuffer }]] : []),
         ...(this.shaders.lights ? [[8, { buffer: this.lightsBuffer }]] : []),
         ...(this.shaders.lampShadow ? [[9, this.spotLampView]] : []),
+        ...(this.cloudLayout ? [[10, cloudsView]] : []),
       ])
-    this.world = lighting(mirrorView)
-    this.reflected = lighting(this.assets.get(0).view)
+    this.world = lighting(mirrorView, cloudView)
+    this.reflected = lighting(this.assets.get(0).view, this.assets.get(0).view)
   }
 
   ensureDrawCapacity(cpuNeeded, gpuNeeded = cpuNeeded) {
@@ -1774,8 +1872,23 @@ export class Studio {
       this.lightGroup = this.group(this.bright, 0, this.color, this.smooth)
       this.finalGroup = makeFinalGroup(this.color)
     }
+    if (this.cloudLayout) {
+      const cloudTex = this.texture(halfW, halfH, hdr)
+      targets.push(cloudTex)
+      this.cloudView = cloudTex.createView()
+      this.cloudPassDesc = { colorAttachments: [colorTarget(this.cloudView)] }
+      this.cloudGroup = this.groupExplicit(this.cloudLayout, [
+        [0, { buffer: this.sceneBuffer }],
+        [11, { buffer: this.temporalBuffer }],
+        [12, this.z],
+      ])
+    } else {
+      this.cloudView = null
+      this.cloudPassDesc = null
+      this.cloudGroup = null
+    }
     this.mirrorFullView = mirror.createView()
-    this.bindWorldGroups(this.mirrorFullView)
+    this.bindWorldGroups(this.mirrorFullView, this.cloudView)
     this.mirrorClear = false
   }
 
@@ -2355,9 +2468,18 @@ export class Studio {
     }
     if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows
-      if (lampItems.length || indLamp.length || !this.lampClear) {
-        const pass = encoder.beginRenderPass(this.passDescWithTs(this.lampPassDesc, 2))
+      let activeLamps = this.lamps
+      if (this.lightsF32) {
+        activeLamps = 0
         for (let k = 0; k < this.lamps; k++) {
+          if (this.lightsF32[k * 8 + 3] > 0) activeLamps = k + 1
+          else break
+        }
+      }
+      const hasLampWork = activeLamps > 0 && (lampItems.length > 0 || indLamp.length > 0)
+      if (hasLampWork || !this.lampClear) {
+        const pass = encoder.beginRenderPass(this.passDescWithTs(this.lampPassDesc, 2))
+        for (let k = 0; k < activeLamps; k++) {
           if (!this.lampDepth[k]) continue
           if (this.lamps > 1) {
             const size = this.spotLamp.width / 2
@@ -2381,7 +2503,7 @@ export class Studio {
           }
         }
         pass.end()
-        this.lampClear = lampItems.length === 0 && indLamp.length === 0
+        this.lampClear = !hasLampWork
       }
     }
     if (this.mirrorSolid) {
@@ -2435,6 +2557,9 @@ export class Studio {
         this.batch(zPass, this.prepass, this.world, overlays, false, fallbackGroup, skinPre, this.world)
       }
       zPass.end()
+    }
+    if (this.cloudPipe && this.cloudPassDesc && this.cloudGroup && sky.length > 0) {
+      this.screenPass(encoder, this.cloudPipe, this.passDescWithTs(this.cloudPassDesc, 5), this.cloudGroup)
     }
     const tierCode = ((scene.flags || 0) >>> SCENE_GPU_TIER_SHIFT) & 3
     const tier = tierCode === 1 ? 0 : tierCode === 2 ? 1 : tierCode === 3 ? 2 : 3
@@ -2502,13 +2627,23 @@ export class Studio {
     const matResolved = this.matPipes.length
       ? this.matPipes.map((mp, idx) => {
           const inUse = (usedMatMask & (1 << idx)) !== 0
+          let base = mp.base ? this.tierPipe(`mat:${idx}`, tier, mp.base, inUse, allowTierCompile) : null
+          if (!base && this.matSpecs[idx]?.lean) {
+            const spec = this.matSpecs[idx]
+            const fbIdx = this.matSpecs.findIndex(
+              (s, j) => j !== idx && !s.lean && s.fragment === spec.fragment && s.stage === spec.stage,
+            )
+            if (fbIdx >= 0 && this.matPipes[fbIdx]?.base) {
+              base = this.tierPipe(`mat:${fbIdx}`, tier, this.matPipes[fbIdx].base, inUse, allowTierCompile)
+            }
+          }
           return {
-            base: this.tierPipe(`mat:${idx}`, tier, mp.base, inUse, allowTierCompile),
+            base,
             skin: mp.skin ? this.tierPipe(`matSkin:${idx}`, tier, mp.skin, inUse, allowTierCompile) : null,
           }
         })
       : null
-    const pass = encoder.beginRenderPass(this.passDescWithTs(this.worldPassDesc, 5))
+    const pass = encoder.beginRenderPass(this.passDescWithTs(this.worldPassDesc, 6))
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
@@ -2592,25 +2727,25 @@ export class Studio {
     }
     pass.end()
     if (this.radMip0PassDesc) {
-      this.screenPass(encoder, this.tentLight, this.passDescWithTs(this.radMip0PassDesc, 6), this.radianceGroup)
+      this.screenPass(encoder, this.tentLight, this.passDescWithTs(this.radMip0PassDesc, 7), this.radianceGroup)
       this.downsample(encoder, this.radianceSteps)
     }
     if (this.resolve) {
       const cur = this.histIdx
       if (this.giPipe) {
-        this.screenPass(encoder, this.giPipe, this.passDescWithTs(this.giPassDesc, 7), this.giGroups[cur])
+        this.screenPass(encoder, this.giPipe, this.passDescWithTs(this.giPassDesc, 8), this.giGroups[cur])
       }
-      this.screenPass(encoder, this.resolve, this.passDescWithTs(this.resolvePassDescs[cur], 8), this.resolveGroups[cur])
-      this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroups[cur])
+      this.screenPass(encoder, this.resolve, this.passDescWithTs(this.resolvePassDescs[cur], 9), this.resolveGroups[cur])
+      this.screenPass(encoder, this.bright, this.passDescWithTs(this.brightPassDesc, 10), this.lightGroups[cur])
       this.downsample(encoder, this.blurSteps)
       this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
-      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 9), this.finalGroups[cur])
+      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 11), this.finalGroups[cur])
       this.histIdx = cur ^ 1
     } else {
-      this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroup)
+      this.screenPass(encoder, this.bright, this.passDescWithTs(this.brightPassDesc, 10), this.lightGroup)
       this.downsample(encoder, this.blurSteps)
       this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
-      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 9), this.finalGroup)
+      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 11), this.finalGroup)
     }
     const tsPending = this.finishTimestamps(encoder)
     this.device.queue.submit([encoder.finish()])

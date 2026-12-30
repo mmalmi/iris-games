@@ -85,6 +85,15 @@ test('reads optional bounded shader sections without compiling the WASM', () => 
   assert.equal(gameShaders(pack(body, body, { splitSolid: true }))!.splitSolid, true)
   assert.equal(fullGen.tierVariants, false)
   assert.equal(gameShaders(pack(body, body, { tierVariants: true }))!.tierVariants, true)
+  assert.equal(fullGen.cloudHalf, false)
+  assert.equal(fullGen.skyWgsl, undefined)
+  assert.equal(fullGen.cutoutPrepassWgsl, undefined)
+  const splitMod = gameShaders(pack(body, body, { cloudHalf: true, skyWgsl: body, cutoutPrepassWgsl: body }))!
+  assert.equal(splitMod.cloudHalf, true)
+  assert.equal(splitMod.skyWgsl, body)
+  assert.equal(splitMod.cutoutPrepassWgsl, body)
+  assert.equal(gameShaders(pack(body, body, { skyWgsl: 'fn x(){loop{}}' })), undefined)
+  assert.equal(gameShaders(pack(body, body, { cutoutPrepassWgsl: 'fn x(){while(true){}}' })), undefined)
   assert.equal(gameShaders(wasm.slice(0, 8)), undefined)
   assert.equal(gameShaders(wasm.slice(0, -1)), undefined)
   assert.equal(gameShaders(new Uint8Array([...wasm, ...wasm.slice(8)])), undefined)
@@ -1429,20 +1438,14 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     for (let i = 1; i < progress.length; i++) {
       assert.ok(progress[i] >= progress[i - 1], `progress must be monotonic: ${progress[i - 1]} -> ${progress[i]}`)
     }
-    // Phase 2 background warmup starts right after Phase 1 (9 pipelines, including skinSolidCutout for mist);
-    // rare skinMist and skinCutout stay lazy.
+    // Phase 2 background warmup starts right after Phase 1 with bounded concurrency (3 workers
+    // so macOS MTLCompilerService is never flooded), covering all 11 surface/skinned pipelines
+    // while rare skinMist and skinCutout stay lazy.
     assert.equal(
       pendingResolvers.length,
-      11,
-      'Phase 2 launches 11 surface/skinned background pipelines while keeping rare skinMist/skinCutout lazy',
+      3,
+      'Phase 2 caps concurrent background pipeline compilations at 3 workers',
     )
-    const bgEntries = pendingResolvers.map((p) => p.entry)
-    assert.equal(
-      bgEntries.filter((e) => e === 'cutoutSolidFragment').length,
-      2,
-      'Phase 2 warms both static solidCutout and skinSolidCutout',
-    )
-    assert.ok(!bgEntries.includes('mistFragment'), 'skinMist stays lazy until a skinned mist draw occurs')
     // Before Phase 2 completes, an opaque draw tagged DRAW_ALPHA_CUTOUT (e.g. mist/fade)
     // falls back to the plain solid pipeline instead of vanishing.
     const solidBeforeWarmup = (renderer as unknown as {
@@ -1473,13 +1476,30 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     )
     assert.equal(solidBeforeWarmup.lastDrawCalls, 2, 'opaque DRAW_ALPHA_CUTOUT draw falls back to prepass + solid while cutout warms up')
 
-    for (const item of pendingResolvers.splice(0)) {
-      item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+    const bgEntries: string[] = []
+    while (pendingResolvers.length) {
+      assert.ok(pendingResolvers.length <= 3, `background concurrency exceeded 3 (${pendingResolvers.length})`)
+      for (const item of pendingResolvers.splice(0)) {
+        bgEntries.push(item.entry)
+        item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+      }
+      await new Promise((r) => setTimeout(r, 0))
     }
     const studio = (renderer as unknown as {
       studio: { warmup: Promise<unknown>; ensureLazy(k: string): void; skinMist: unknown }
     }).studio
     await studio.warmup
+    assert.equal(
+      bgEntries.length,
+      11,
+      'Phase 2 launches 11 surface/skinned background pipelines while keeping rare skinMist/skinCutout lazy',
+    )
+    assert.equal(
+      bgEntries.filter((e) => e === 'cutoutSolidFragment').length,
+      2,
+      'Phase 2 warms both static solidCutout and skinSolidCutout',
+    )
+    assert.ok(!bgEntries.includes('mistFragment'), 'skinMist stays lazy until a skinned mist draw occurs')
     // Triggering a lazy skinned pipeline compiles it once on demand.
     studio.ensureLazy('skinMist')
     assert.equal(pendingResolvers.length, 1, 'ensureLazy compiles skinMist on first demand')

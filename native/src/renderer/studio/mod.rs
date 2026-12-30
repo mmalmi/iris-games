@@ -1081,6 +1081,7 @@ impl Studio {
         &self,
         device: &gpu::Device,
         mirror_view: &gpu::TextureView,
+        cloud_view: Option<&gpu::TextureView>,
     ) -> gpu::BindGroup {
         let mut entries = vec![
             gpu::BindGroupEntry {
@@ -1128,6 +1129,12 @@ impl Studio {
             entries.push(gpu::BindGroupEntry {
                 binding: 9,
                 resource: gpu::BindingResource::TextureView(&self.spot_lamp_view),
+            });
+        }
+        if let Some(cv) = cloud_view {
+            entries.push(gpu::BindGroupEntry {
+                binding: 10,
+                resource: gpu::BindingResource::TextureView(cv),
             });
         }
         device.create_bind_group(&gpu::BindGroupDescriptor {
@@ -1191,8 +1198,13 @@ impl Studio {
             });
         if let Some(ref targets) = self.targets {
             let mirror_full = targets.mirror_full.clone();
-            let world = self.make_world_group(device, &mirror_full);
-            let reflected = self.make_world_group(device, white_view);
+            let cloud_view = targets.cloud_view.clone();
+            let world = self.make_world_group(device, &mirror_full, cloud_view.as_ref());
+            let reflected = self.make_world_group(
+                device,
+                white_view,
+                cloud_view.is_some().then_some(white_view),
+            );
             if let Some(t) = self.targets.as_mut() {
                 t.world = world;
                 t.reflected = reflected;
@@ -1457,8 +1469,40 @@ impl Studio {
                     [make_final_group(&color), make_final_group(&color)],
                 )
             };
-        let world = self.make_world_group(device, &mirror_full);
-        let reflected = self.make_world_group(device, white_view);
+        let (cloud_view, cloud_group) = if let (Some(cl), Some(tbuf)) =
+            (&self.pipes.cloud_layout, &self.temporal_buffer)
+        {
+            let cloud_tex = tex2d(device, half_w, half_h, HDR, 1);
+            let cv = cloud_tex.create_view(&Default::default());
+            let cg = device.create_bind_group(&gpu::BindGroupDescriptor {
+                label: None,
+                layout: cl,
+                entries: &[
+                    gpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.scene_buffer.as_entire_binding(),
+                    },
+                    gpu::BindGroupEntry {
+                        binding: 11,
+                        resource: tbuf.as_entire_binding(),
+                    },
+                    gpu::BindGroupEntry {
+                        binding: 12,
+                        resource: gpu::BindingResource::TextureView(&z),
+                    },
+                ],
+            });
+            textures.push(cloud_tex);
+            (Some(cv), Some(cg))
+        } else {
+            (None, None)
+        };
+        let world = self.make_world_group(device, &mirror_full, cloud_view.as_ref());
+        let reflected = self.make_world_group(
+            device,
+            white_view,
+            cloud_view.is_some().then_some(white_view),
+        );
         self.targets = Some(Targets {
             w,
             h,
@@ -1471,6 +1515,8 @@ impl Studio {
             mirror_z,
             glow,
             radiance_mip0,
+            cloud_view,
+            cloud_group,
             gi_view,
             hist,
             refl_steps,
@@ -2231,7 +2277,26 @@ impl Studio {
             } else {
                 &self.shadow_list
             };
-            if !lamp_items.is_empty() || !self.indirect_lamp.is_empty() || !self.lamp_clear {
+            let active_lamps = if self.lights_buffer.is_some() {
+                let mut n = 0usize;
+                for k in 0..self.lamps {
+                    let off = k * 32 + 12;
+                    if off + 4 <= self.lights_scratch.len()
+                        && f32::from_le_bytes(self.lights_scratch[off..off + 4].try_into().unwrap())
+                            > 0.0
+                    {
+                        n = k + 1;
+                    } else {
+                        break;
+                    }
+                }
+                n
+            } else {
+                self.lamps
+            };
+            let has_lamp_work =
+                active_lamps > 0 && (!lamp_items.is_empty() || !self.indirect_lamp.is_empty());
+            if has_lamp_work || !self.lamp_clear {
                 let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                     label: Some("Studio lamp shadow"),
                     color_attachments: &[],
@@ -2242,7 +2307,7 @@ impl Studio {
                     ..Default::default()
                 });
                 let quad = self.spot_lamp_size / 2;
-                for k in 0..self.lamps {
+                for k in 0..active_lamps {
                     if self.lamps > 1 {
                         let x = (k as u32 & 1) * quad;
                         let y = (k as u32 >> 1) * quad;
@@ -2277,7 +2342,7 @@ impl Studio {
                         );
                     }
                 }
-                self.lamp_clear = lamp_items.is_empty() && self.indirect_lamp.is_empty();
+                self.lamp_clear = !has_lamp_work;
             }
         }
         if let Some(mirror_solid) = &self.pipes.mirror_solid {
@@ -2445,6 +2510,15 @@ impl Studio {
                     false,
                 );
             }
+        }
+        if !self.sky_list.is_empty()
+            && let (Some(cloud_pipe), Some(cloud_view), Some(cloud_group)) = (
+                &self.pipes.cloud_pipe,
+                &targets.cloud_view,
+                &targets.cloud_group,
+            )
+        {
+            screen(encoder, cloud_pipe, cloud_view, cloud_group);
         }
         {
             let color_attachments = [
@@ -2822,6 +2896,14 @@ fn studio_skip_path(
     h.update(shaders.world.as_bytes());
     h.update((shaders.lens.len() as u64).to_le_bytes());
     h.update(shaders.lens.as_bytes());
+    if let Some(sky) = &shaders.sky_wgsl {
+        h.update((sky.len() as u64).to_le_bytes());
+        h.update(sky.as_bytes());
+    }
+    if let Some(cp) = &shaders.cutout_prepass_wgsl {
+        h.update((cp.len() as u64).to_le_bytes());
+        h.update(cp.as_bytes());
+    }
     let key = hex::encode(&h.finalize()[..16]);
     Some(dir.join(format!("studio-skip-{key}.flag")))
 }

@@ -11,11 +11,18 @@ fn main() {
     device.push_error_scope(ErrorFilter::Validation);
     let target = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory or .wasm"));
     let print_timings = std::env::args().any(|a| a == "--timings");
-    let (world_src, lens_src, materials) = if target.is_file() {
+    let (world_src, lens_src, sky_wgsl, cutout_prepass_wgsl, cloud_half, materials) = if target.is_file() {
         let wasm = std::fs::read(&target).expect("read game wasm");
         let parsed = iris_games::runtime::lighting::game_shaders(&wasm)
             .expect("invalid or missing iris.gpu.v1 section in game wasm");
-        (parsed.world, parsed.lens, parsed.materials)
+        (
+            parsed.world,
+            parsed.lens,
+            parsed.sky_wgsl,
+            parsed.cutout_prepass_wgsl,
+            parsed.cloud_half,
+            parsed.materials,
+        )
     } else {
         let world_src = std::fs::read_to_string(target.join("world.wgsl")).expect("read world.wgsl");
         let lens_src = std::fs::read_to_string(target.join("lens.wgsl")).expect("read lens.wgsl");
@@ -23,7 +30,7 @@ fn main() {
             .expect("world.wgsl violated iris.gpu.v1 WGSL safety rules");
         iris_games::runtime::lighting::bounded_shader(&lens_src)
             .expect("lens.wgsl violated iris.gpu.v1 WGSL safety rules");
-        (world_src, lens_src, Vec::new())
+        (world_src, lens_src, None, None, false, Vec::new())
     };
     let world = device.create_shader_module(ShaderModuleDescriptor {
         label: Some("world.wgsl"),
@@ -221,6 +228,123 @@ fn main() {
         }
         if print_timings {
             println!("  {label:24} {p_ms:6.1} ms");
+        }
+    }
+    if let Some(src) = sky_wgsl.as_deref() {
+        let sky_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("skyWgsl"),
+            source: ShaderSource::Wgsl(src.into()),
+        });
+        let targets_mrt = [
+            Some(TextureFormat::Rgba16Float.into()),
+            Some(TextureFormat::Rgba8Unorm.into()),
+        ];
+        let p_t0 = Instant::now();
+        let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("skyWgsl:skyFragment"),
+            layout: None,
+            vertex: VertexState {
+                module: &sky_mod,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &vertex,
+            },
+            fragment: Some(FragmentState {
+                module: &sky_mod,
+                entry_point: Some("skyFragment"),
+                compilation_options: Default::default(),
+                targets: &targets_mrt,
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let p_ms = p_t0.elapsed().as_secs_f64() * 1000.0;
+        if p_ms > slowest.1 {
+            slowest = ("skyWgsl:skyFragment".to_string(), p_ms);
+        }
+        if print_timings {
+            println!("  {:24} {p_ms:6.1} ms", "skyWgsl:skyFragment");
+        }
+        if cloud_half {
+            let p_t0 = Instant::now();
+            let _cpipe = device.create_render_pipeline(&RenderPipelineDescriptor {
+                label: Some("skyWgsl:clouds"),
+                layout: None,
+                vertex: VertexState {
+                    module: &sky_mod,
+                    entry_point: Some("cloudScreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(FragmentState {
+                    module: &sky_mod,
+                    entry_point: Some("clouds"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(TextureFormat::Rgba16Float.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            });
+            let p_ms = p_t0.elapsed().as_secs_f64() * 1000.0;
+            if p_ms > slowest.1 {
+                slowest = ("skyWgsl:clouds".to_string(), p_ms);
+            }
+            if print_timings {
+                println!("  {:24} {p_ms:6.1} ms", "skyWgsl:clouds");
+            }
+        }
+    }
+    if let Some(src) = cutout_prepass_wgsl.as_deref() {
+        let cp_mod = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("cutoutPrepassWgsl"),
+            source: ShaderSource::Wgsl(src.into()),
+        });
+        let p_t0 = Instant::now();
+        let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("cutoutPrepassWgsl"),
+            layout: None,
+            vertex: VertexState {
+                module: &cp_mod,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &vertex,
+            },
+            fragment: Some(FragmentState {
+                module: &cp_mod,
+                entry_point: Some("cutoutPrepassFragment"),
+                compilation_options: Default::default(),
+                targets: &[],
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(DepthStencilState {
+                format: TextureFormat::Depth24Plus,
+                depth_write_enabled: true,
+                depth_compare: CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let p_ms = p_t0.elapsed().as_secs_f64() * 1000.0;
+        if p_ms > slowest.1 {
+            slowest = ("cutoutPrepassWgsl".to_string(), p_ms);
+        }
+        if print_timings {
+            println!("  {:24} {p_ms:6.1} ms", "cutoutPrepassWgsl");
         }
     }
     if let Some(error) = pollster::block_on(device.pop_error_scope()) {
