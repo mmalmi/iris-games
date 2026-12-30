@@ -156,19 +156,37 @@ layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNormal;
 layout(location=2) in vec2 aUv;
 layout(location=3) in vec4 aColor;
+layout(location=4) in vec4 aJoints;
+layout(location=5) in vec4 aWeights;
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
+// The pose of each body, four texels a bone, and where the bones of this one begin (below nought: it has none).
+uniform highp sampler2D uBones;
+uniform int uBoneBase;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec2 vUv;
 out vec4 vColor;
 
+mat4 bone(float joint) {
+  int at = (uBoneBase + int(joint + 0.5)) * 4;
+  ivec2 p = ivec2(at & 1023, at >> 10);
+  return mat4(texelFetch(uBones, p, 0), texelFetch(uBones, p + ivec2(1, 0), 0), texelFetch(uBones, p + ivec2(2, 0), 0), texelFetch(uBones, p + ivec2(3, 0), 0));
+}
+
 void main() {
-  vec4 wp = uModel * vec4(aPos, 1.0);
+  mat4 model = uModel;
+  if (uBoneBase >= 0) {
+    float sum = aWeights.x + aWeights.y + aWeights.z + aWeights.w;
+    vec4 w = sum < 0.0001 ? vec4(1.0, 0.0, 0.0, 0.0) : aWeights / sum;
+    model = uModel * (bone(aJoints.x) * w.x + bone(aJoints.y) * w.y + bone(aJoints.z) * w.z + bone(aJoints.w) * w.w);
+  }
+  // A game may put a number of its own into the last row, which its WebGPU shader reads.
+  vec4 wp = vec4((model * vec4(aPos, 1.0)).xyz, 1.0);
   vWorldPos = wp.xyz;
-  vNormal = mat3(uModel) * aNormal;
+  vNormal = mat3(model) * aNormal;
   vUv = aUv;
   vColor = aColor;
   gl_Position = uViewProj * wp;
@@ -235,6 +253,15 @@ void main() {
 
 const INV255 = 1 / 255
 
+function boneAttributes(gl: WebGL2RenderingContext, flags: number, stride: number) {
+  for (const [at, offset, unit] of [[4, VERTEX_BYTES, false], [5, VERTEX_BYTES + 4, true]] as const) {
+    if (flags & MESH_SKINNED) {
+      gl.enableVertexAttribArray(at)
+      gl.vertexAttribPointer(at, 4, gl.UNSIGNED_BYTE, unit, stride, offset)
+    } else gl.disableVertexAttribArray(at)
+  }
+}
+
 function compileProgram(gl: WebGL2RenderingContext, vsSrc: string, fsSrc: string) {
   const vs = gl.createShader(gl.VERTEX_SHADER)!
   gl.shaderSource(vs, vsSrc)
@@ -289,6 +316,9 @@ export class SandboxRenderer {
   private uFogColor!: WebGLUniformLocation
   private uFogRange!: WebGLUniformLocation
   private uFlags!: WebGLUniformLocation
+  private uBoneBase!: WebGLUniformLocation
+  private bones?: WebGLTexture
+  private boneRows = 0
   private glStateMode: 'none' | 'blit' | 'blit-indexed' | 'blit-indexed-packed' | 'scene' = 'none'
   private unpackAlignment = 4
   private boundTex: WebGLTexture | null = null
@@ -325,6 +355,7 @@ export class SandboxRenderer {
     draws: number
     drawCalls: number
     renderScale?: number
+    keptBytes?: number
     gpuFrameMs?: number
     passes?: Record<string, number>
     pipelinesCompiled?: number
@@ -385,6 +416,7 @@ export class SandboxRenderer {
     this.uFogColor = gl.getUniformLocation(this.meshProg, 'uFogColor')!
     this.uFogRange = gl.getUniformLocation(this.meshProg, 'uFogRange')!
     this.uFlags = gl.getUniformLocation(this.meshProg, 'uFlags')!
+    this.uBoneBase = gl.getUniformLocation(this.meshProg, 'uBoneBase')!
 
     gl.useProgram(this.blitProg)
     gl.uniform1i(gl.getUniformLocation(this.blitProg, 'uTex'), 0)
@@ -397,6 +429,7 @@ export class SandboxRenderer {
     gl.useProgram(this.meshProg)
     gl.uniform1i(this.uTex, 0)
     gl.uniform1i(this.uPal, 1)
+    gl.uniform1i(gl.getUniformLocation(this.meshProg, 'uBones'), 2)
     gl.useProgram(null)
 
     this.unpackAlignment = 4
@@ -660,6 +693,7 @@ export class SandboxRenderer {
           gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24)
           gl.enableVertexAttribArray(3)
           gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 32)
+          boneAttributes(gl, op.flags, stride)
           m = {
             vao,
             vbo,
@@ -675,11 +709,12 @@ export class SandboxRenderer {
         } else {
           gl.bindVertexArray(m.vao)
           gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo)
-          if (m.stride !== stride) {
+          if (m.stride !== stride || (m.flags ^ op.flags) & MESH_SKINNED) {
             gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0)
             gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12)
             gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 24)
             gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, 32)
+            boneAttributes(gl, op.flags, stride)
             m.stride = stride
           }
         }
@@ -862,7 +897,8 @@ export class SandboxRenderer {
     f32: Float32Array,
     fogOn: boolean,
     fallbackTex: GpuTex,
-    state: { vao: WebGLVertexArrayObject | null; cull: boolean | null; flags: number; tint: number },
+    state: { vao: WebGLVertexArrayObject | null; cull: boolean | null; flags: number; tint: number; bones: number },
+    posed: number,
   ) {
     const n = list.length
     if (!n) return
@@ -942,6 +978,12 @@ export class SandboxRenderer {
         state.tint = tint
       }
       gl.uniformMatrix4fv(this.uModel, false, f32, base + 4, 16)
+      const at = mesh.flags & MESH_SKINNED ? dFlags >>> 16 : -1
+      const boneBase = at < posed ? at : -1
+      if (boneBase !== state.bones) {
+        gl.uniform1i(this.uBoneBase, boneBase)
+        state.bones = boneBase
+      }
 
       if (mesh.vao !== state.vao) {
         gl.bindVertexArray(mesh.vao)
@@ -954,6 +996,35 @@ export class SandboxRenderer {
         gl.drawArrays(mode, 0, mesh.vertexCount)
       }
     }
+  }
+
+  /** Where the bones of all bodies stand in what the game sends with each frame, for a game that has any. */
+  protected palette(_scene: SceneData): Float32Array | undefined {
+    return undefined
+  }
+
+  /** Sends the bones to the graphics card, and tells how many there are. */
+  private uploadBones(gl: WebGL2RenderingContext, palette: Float32Array | undefined): number {
+    const rows = Math.floor((palette?.length ?? 0) / 4096 + 0.9999)
+    gl.activeTexture(gl.TEXTURE2)
+    if (!this.bones || rows > this.boneRows) {
+      if (this.bones) gl.deleteTexture(this.bones)
+      this.bones = gl.createTexture()!
+      this.boneRows = Math.max(1, rows)
+      gl.bindTexture(gl.TEXTURE_2D, this.bones)
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, 1024, this.boneRows)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    }
+    if (palette?.length) {
+      this.setUnpackAlignment(gl, 4)
+      const whole = palette.length >> 12
+      if (whole) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1024, whole, gl.RGBA, gl.FLOAT, palette, 0)
+      const rest = (palette.length & 4095) >> 2
+      if (rest) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, whole, rest, 1, gl.RGBA, gl.FLOAT, palette, whole << 12)
+    }
+    gl.activeTexture(gl.TEXTURE0)
+    return (palette?.length ?? 0) >> 4
   }
 
   protected drawScene(scene: SceneData, drawsBuf: ArrayBuffer | undefined, drawsCount: number) {
@@ -1041,10 +1112,11 @@ export class SandboxRenderer {
     }
 
     const fallbackTex = this.textures.get(0)!
-    const state = { vao: null as WebGLVertexArrayObject | null, cull: null as boolean | null, flags: -1, tint: -1 }
-    this.runScenePass(gl, opaque, opaqueMeshes, 'opaque', u32, f32, fogOn, fallbackTex, state)
-    this.runScenePass(gl, translucent, translucentMeshes, 'translucent', u32, f32, fogOn, fallbackTex, state)
-    this.runScenePass(gl, overlay, overlayMeshes, 'overlay', u32, f32, fogOn, fallbackTex, state)
+    const state = { vao: null as WebGLVertexArrayObject | null, cull: null as boolean | null, flags: -1, tint: -1, bones: -2 }
+    const posed = this.uploadBones(gl, this.palette(scene))
+    this.runScenePass(gl, opaque, opaqueMeshes, 'opaque', u32, f32, fogOn, fallbackTex, state, posed)
+    this.runScenePass(gl, translucent, translucentMeshes, 'translucent', u32, f32, fogOn, fallbackTex, state, posed)
+    this.runScenePass(gl, overlay, overlayMeshes, 'overlay', u32, f32, fogOn, fallbackTex, state, posed)
     opaqueMeshes.length = translucentMeshes.length = overlayMeshes.length = 0
     gl.depthMask(true)
     gl.disable(gl.BLEND)
@@ -1072,6 +1144,8 @@ export class SandboxRenderer {
     gl.deleteProgram(this.blitIndexedProg)
     gl.deleteProgram(this.blitIndexedPackedProg)
     gl.deleteProgram(this.meshProg)
+    if (this.bones) gl.deleteTexture(this.bones)
+    this.bones = undefined
     this.gl = null
     this.boundTex = null
     this.boundPalTex = null

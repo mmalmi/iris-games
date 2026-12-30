@@ -549,7 +549,7 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     assert.equal(stats.createEncoder - enc0Before, 2, 'mipmapped texOps share one encoder')
     assert.equal(stats.webglContexts, 0, 'WebGPU Studio never initializes or duplicates uploads into WebGL2')
     assert.deepEqual(stats.drawIndexedCalls, [{ count: 18, instances: 4, firstInstance: 0 }], 'contiguous instances coalesce')
-    assert.ok(rec0.length >= 6, 'draws, uniforms, vertex, index, and non-HUD mipmapped texture buffers are recycled')
+    assert.equal(rec0.length, 2, 'draws and uniforms are recycled; what a lost device would need again is kept')
 
     // Frame 1: update mesh 1 with smaller size + re-upload same-size mipmapped tex 1 & non-mipmapped tex 3
     // -> zero new GPUBuffers/GPUTextures/mip BindGroups and fewer passes (empty shadow/spot/mirror skipped).
@@ -1523,15 +1523,27 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     )
     assert.equal(copyExternalCount, 1, 'staged asset bitmap uploads to WebGPU on first 3D draw referencing its slot')
 
-    // If WebGPU upload throws, all bitmaps fall back cleanly to WebGL2 without re-decoding.
+    // If the graphics fail while the game runs, a new device gets all shapes and pictures again, and WebGL2 stays out of it.
+    renderer.render({
+      stepFlags: 1, scene: undefined, drawsCount: 0, texOps: [], hudOps: [], audioCues: [],
+      meshOps: [{ op: 1, meshId: 77, texId: 0, flags: 0, vertexCount: 3, indexCount: 0, vertices: new ArrayBuffer(3 * 36) }],
+    } as unknown as Parameters<typeof renderer.render>[0], 640, 360, 1)
     throwOnCopyExternal = true
     glUploads = 0
     renderer.uploadAssetBitmaps([
       { slot: 1, bitmap: mkBitmap(16, 16) },
       { slot: 2, bitmap: mkBitmap(16, 16) },
     ])
-    // Both asset bitmaps upload to WebGL2 via texImage2D (white fallback uses texStorage2D/texSubImage2D).
-    assert.equal(glUploads, 2, 'WebGPU upload error falls back to uploading every asset bitmap into WebGL2')
+    assert.equal(glUploads, 0)
+    assert.equal(fakePreview.dataset.studio, 'reopening')
+    throwOnCopyExternal = false
+    pendingResolvers.length = 0
+    while (!pendingResolvers.length) await new Promise((done) => setTimeout(done, 20))
+    for (const item of pendingResolvers.splice(0)) item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+    const again = renderer as unknown as { studio?: { meshes: Map<number, unknown>; stagedBitmaps: Map<number, unknown> } }
+    while (!again.studio) await new Promise((done) => setTimeout(done, 5))
+    assert.ok(again.studio.meshes.has(77), 'the new device gets the shapes that were sent before the loss')
+    assert.deepEqual([...again.studio.stagedBitmaps.keys()].sort((a, b) => a - b), [1, 2, 3, 40])
     renderer.dispose()
 
     // Rejected async pipeline falls back cleanly to WebGL2 without rejecting renderer.ready.
@@ -1546,7 +1558,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     const badRenderer = new BadCls(fakeGlCanvas, fakeHudCanvas)
     for (let i = 0; i < 6; i++) await Promise.resolve()
     assert.ok(pendingResolvers.length > 0)
-    pendingResolvers[0].reject(new Error('Invalid WGSL'))
+    pendingResolvers[0].reject(Object.assign(new Error('Invalid WGSL'), { reason: 'validation' }))
     for (let i = 1; i < pendingResolvers.length; i++) pendingResolvers[i].resolve({ getBindGroupLayout: () => ({}) })
     await badRenderer.ready
     assert.equal(fakePreview.dataset.studio, 'fallback')

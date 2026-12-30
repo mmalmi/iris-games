@@ -2,15 +2,16 @@
 // without duplicating meshes, textures, or framebuffers into WebGL2 while WebGPU is active.
 import { SandboxRenderer as Original } from '../renderer.ts'
 import {
+  DEFAULT_GPU_LIGHTS,
+  DEFAULT_GPU_UNIFORMS,
   INPUT_GPU_INDIRECT,
   INPUT_MESH_TANGENT,
   INPUT_TEX_ASTC,
   INPUT_TEX_BC,
   MAX_TEXTURE_DIM,
-  MESH_OP_INSTANCES,
-  MESH_OP_UPLOAD,
   TEX_COMPRESSED_MASK,
 } from '../abi.ts'
+import { Kept, WAITS_MS, mayReopen } from './kept.js'
 import { Studio } from './studio.js'
 
 // Detect non-Apple integrated/fallback GPUs (e.g. Intel Iris Xe / UHD, AMD laptop iGPU)
@@ -34,6 +35,27 @@ function isIntegratedWebGpuAdapter(adapter) {
   return false
 }
 
+const NO_ADAPTER = 'No WebGPU adapter'
+const wait = (ms) => new Promise((done) => setTimeout(done, ms))
+const shown = () =>
+  document.hidden
+    ? new Promise((done) => {
+        const look = () => {
+          if (document.hidden) return
+          document.removeEventListener('visibilitychange', look)
+          done()
+        }
+        document.addEventListener('visibilitychange', look)
+      })
+    : undefined
+// A shader that is wrong stays wrong. Anything else may be over in a moment: an interrupted compiler, a full memory.
+const tooMuch = (e) => /budget exceeded/.test(e?.message)
+const hopeless = (e) =>
+  e === NO_ADAPTER ||
+  tooMuch(e) ||
+  e?.reason === 'validation' ||
+  (typeof GPUValidationError !== 'undefined' && e instanceof GPUValidationError)
+
 export function gameRenderer(shaders, onProgress) {
   return class extends GameRenderer {
     constructor(canvas, hud) {
@@ -51,6 +73,12 @@ class GameRenderer extends Original {
       'position:absolute;inset:0;width:100%;height:100%;display:none;pointer-events:none'
     canvas.after(this.preview)
     this.enabled = true
+    this.shaders = shaders
+    // What to send again when the device is lost, and whether the simple renderer has yet to hear of it.
+    this.kept = new Kept()
+    this.untold = false
+    this.losses = []
+    this.reopening = false
     this.profilingEnabled = false
     this.lastShow = false
     this.lastStudioAttr = 'waiting'
@@ -58,7 +86,7 @@ class GameRenderer extends Original {
       if (e.key === 'F8' && !e.repeat) this.enabled = !this.enabled
     }
     window.addEventListener('keydown', this.toggle)
-    this.ready = this.initGpu(shaders, onProgress).catch((e) => this.fail(e))
+    this.ready = this.open(onProgress, 2)
   }
   setPreview(show, attr) {
     if (show !== this.lastShow) {
@@ -77,13 +105,14 @@ class GameRenderer extends Original {
     return Boolean(this.studio && this.enabled && this.studio.isBackpressured)
   }
   get gpuInputFlags() {
+    // The new device after a loss can do the same, so the game need not notice.
+    if (this.reopening) return this.lastFlags
     if (this.studio && this.enabled) {
-      return (
+      return (this.lastFlags =
         INPUT_MESH_TANGENT |
         (this.studio.hasBc ? INPUT_TEX_BC : 0) |
         (this.studio.hasAstc ? INPUT_TEX_ASTC : 0) |
-        (this.studio.hasIndirect ? INPUT_GPU_INDIRECT : 0)
-      )
+        (this.studio.hasIndirect ? INPUT_GPU_INDIRECT : 0))
     }
     return super.gpuInputFlags
   }
@@ -100,23 +129,59 @@ class GameRenderer extends Original {
         draws: this.studio.lastDraws,
         drawCalls: this.studio.lastDrawCalls,
         renderScale: this.studio.scale.currentScale,
+        keptBytes: this.kept?.bytes ?? 0,
         ...this.studio.getProfileStats(),
       }
     }
     return super.getStats()
   }
+  // The device has gone, or refused something. What the game sent is kept, so a new device can go on from here.
   fail(e) {
+    if (this.closed || this.reopening || this.lastStudioAttr === 'fallback') return
+    const running = this.studio
+    this.closeGpu()
+    if (!running || tooMuch(e) || !mayReopen(this.losses, performance.now())) return this.giveUp(e)
+    console.warn('Game graphics lost, opening them again:', e?.message || e)
+    this.lastStudioAttr = this.preview.dataset.studio = 'reopening'
+    this.reopening = true
+    this.open(undefined, WAITS_MS.length).finally(() => (this.reopening = false))
+  }
+  closeGpu() {
+    this.studio?.dispose()
+    this.studio = undefined
+    const device = this.device
+    this.device = undefined
+    device?.destroy()
+  }
+  giveUp(e) {
     if (this.closed || this.lastStudioAttr === 'fallback') return
     console.warn('Game WebGPU unavailable', e?.message || e)
     this.setPreview(false, 'fallback')
     this.enabled = false
-    this.studio?.dispose()
-    this.studio = undefined
-    this.device?.destroy()
+    this.closeGpu()
   }
-  async initGpu(shaders, onProgress) {
+  async open(onProgress, tries) {
+    for (let i = 0; ; i++) {
+      try {
+        if (this.reopening) {
+          await wait(WAITS_MS[i])
+          await shown()
+        }
+        if (this.closed) return
+        return await this.initGpu(onProgress)
+      } catch (e) {
+        if (this.closed) return
+        this.closeGpu()
+        // A graphics process that has just crashed may have no adapter for a while; at the start it means there is none.
+        if (i + 1 >= tries || (hopeless(e) && !(this.reopening && e === NO_ADAPTER))) return this.giveUp(e)
+        console.warn('Game graphics did not open, trying again:', e?.message || e)
+        if (!this.reopening) await wait(WAITS_MS[i])
+      }
+    }
+  }
+  async initGpu(onProgress) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
-    if (!adapter) return this.fail('No WebGPU adapter')
+    if (!adapter) throw NO_ADAPTER
     const requiredFeatures = [
       'rg11b10ufloat-renderable',
       'texture-compression-bc',
@@ -129,16 +194,21 @@ class GameRenderer extends Original {
       device.destroy()
       return
     }
-    device.onuncapturederror = (e) => this.fail(e.error)
-    device.lost.then(() => {
-      if (!this.closed) this.fail('Device lost')
-    })
+    // Until the studio stands, whoever opens it hears of a failure and tries again.
+    let early
+    const failed = (e) => {
+      if (this.device !== device) return
+      if (this.studio) this.fail(e)
+      else early ??= e
+    }
+    device.onuncapturederror = (e) => failed(e.error)
+    device.lost.then((info) => failed(`Device lost: ${info?.message || info?.reason || 'no reason given'}`))
     onProgress?.(0.06)
     device.pushErrorScope('validation')
     const integratedGpu = isIntegratedWebGpuAdapter(adapter)
-    const studio = new Studio(device, this.preview, shaders, { integratedGpu })
+    const studio = new Studio(device, this.preview, this.shaders, { integratedGpu })
     studio.setProfiling(this.profilingEnabled)
-    studio.onBgError = (err) => this.fail(err)
+    studio.onBgError = failed
     let lastInfo
     try {
       await studio.build((done, total, info) => {
@@ -152,9 +222,14 @@ class GameRenderer extends Original {
     if (this.closed) return
     const error = await device.popErrorScope()
     if (error) throw error
+    if (early) throw early
     if (this.closed || this.lastStudioAttr === 'fallback') return
+    for (const op of this.kept.meshOps()) studio.mesh(op)
+    studio.images(this.kept.pictureOps())
+    if (this.reopening) for (const [slot, bitmap] of this.hudLayer.bitmaps()) studio.stageBitmap(slot, bitmap)
     this.studio = studio
-    this.setPreview(false, 'ready')
+    // After a loss the last picture stays until there is a new one.
+    this.setPreview(this.lastShow, 'ready')
     onProgress?.(1, lastInfo)
   }
   uploadAssetBitmap(slot, bitmap) {
@@ -162,38 +237,31 @@ class GameRenderer extends Original {
       bitmap.close()
       return
     }
-    if (this.studio && this.enabled) {
-      try {
-        // Stage for lazy 3D WebGPU upload so 2D-only HUD backdrops never allocate 4K WebGPU textures/mipmaps.
-        this.studio.stageBitmap(slot, bitmap)
-        this.hudLayer.setImage(slot, bitmap)
-        return
-      } catch (e) {
-        this.fail(e)
-      }
-    }
-    super.uploadAssetBitmap(slot, bitmap)
+    if (!this.enabled || !(this.studio || this.reopening)) return super.uploadAssetBitmap(slot, bitmap)
+    // Stage for lazy 3D WebGPU upload so 2D-only HUD backdrops never allocate 4K WebGPU textures/mipmaps.
+    this.studio?.stageBitmap(slot, bitmap)
+    this.hold(slot, bitmap)
   }
   uploadAssetBitmaps(entries) {
     if (this.closed) {
       for (const { bitmap } of entries) bitmap.close()
       return
     }
-    if (this.studio && this.enabled) {
-      const batch = { enc: null }
-      try {
-        for (let i = 0; i < entries.length; i++) {
-          const { slot, bitmap } = entries[i]
-          this.studio.image(slot, bitmap, batch)
-          this.hudLayer.setImage(slot, bitmap)
-        }
-        if (batch.enc) this.device.queue.submit([batch.enc.finish()])
-        return
-      } catch (e) {
-        this.fail(e)
-      }
+    if (!this.enabled || !(this.studio || this.reopening)) return super.uploadAssetBitmaps(entries)
+    for (const { slot, bitmap } of entries) this.hold(slot, bitmap)
+    const batch = { enc: null }
+    try {
+      for (const { slot, bitmap } of entries) this.studio?.image(slot, bitmap, batch)
+      if (batch.enc) this.device.queue.submit([batch.enc.finish()])
+    } catch (e) {
+      this.fail(e)
     }
-    super.uploadAssetBitmaps(entries)
+  }
+  // The page keeps the decoded pictures of the game's files, for the HUD and for a new device.
+  hold(slot, bitmap) {
+    this.hudLayer.setImage(slot, bitmap)
+    this.kept.dropPicture(slot)
+    this.untold = true
   }
   async loadAssetTexture(slot, bytes, mime) {
     const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }))
@@ -213,52 +281,36 @@ class GameRenderer extends Original {
     this.uploadAssetBitmap(slot, bitmap)
   }
   render(frame, width, height, dpr, names) {
+    const spare = []
+    if (this.kept) {
+      for (let i = 0; i < frame.meshOps.length; i++) this.kept.mesh(frame.meshOps[i], spare)
+      for (let i = 0; i < frame.texOps.length; i++) this.kept.picture(frame.texOps[i], spare)
+    }
+    const live = this.enabled && (this.studio || this.reopening)
+    if (!live || (frame.scene && !frame.scene.uniforms)) {
+      if (this.studio && !frame.scene?.uniforms) this.setPreview(false, 'off')
+      this.send(frame)
+      return this.plain(frame, width, height, dpr, names, spare)
+    }
+
     // Fast path: when WebGPU Studio is active, skip initializing/mirroring WebGL2
     // altogether (saves ~2x VRAM, double uploads, hidden 4K backbuffer, and gl.flush).
-    if (this.studio && this.enabled && (!frame.scene || frame.scene.uniforms)) {
-      const recyclable = []
-      const hudUnchanged = Boolean(frame.hudUnchanged)
-      const effectiveHudOps = hudUnchanged ? this.hudLayer.currentOps : frame.hudOps
-      const hudSpriteIds =
-        frame.texOps.length && effectiveHudOps.length ? this.hudLayer.collectSpriteIds(effectiveHudOps) : null
-      const updatedTexIds = hudSpriteIds ? new Set() : null
-      try {
-        for (let i = 0; i < frame.meshOps.length; i++) {
-          const m = frame.meshOps[i]
-          this.studio.mesh(m)
-          if (m.op === MESH_OP_UPLOAD) {
-            if (m.vertices.byteLength > 0) recyclable.push(m.vertices)
-            if (m.indices && m.indices.byteLength > 0) recyclable.push(m.indices)
-          } else if (m.op === MESH_OP_INSTANCES) {
-            if (m.instances.byteLength > 0) recyclable.push(m.instances)
-          }
-        }
-        if (frame.texOps.length) {
-          this.studio.images(frame.texOps)
-          for (let i = 0; i < frame.texOps.length; i++) {
-            const op = frame.texOps[i]
-            this.studio.unstageBitmap(op.texId)
-            updatedTexIds?.add(op.texId)
-            if ((op.flags & TEX_COMPRESSED_MASK) !== 0) {
-              recyclable.push(op.rgba)
-              continue
-            }
-            const needed = Boolean(hudSpriteIds?.has(op.texId))
-            if (this.hudLayer.setRaw(op.texId, op.width, op.height, op.flags, new Uint8Array(op.rgba), needed)) {
-              recyclable.push(op.rgba)
-            }
-          }
-        }
-      } catch (e) {
-        this.fail(e)
-        return super.render(frame, width, height, dpr, names)
-      }
-
-      if (!frame.scene) {
-        if (frame.draws) recyclable.push(frame.draws)
-        return recyclable
-      }
-
+    this.untold = true
+    const hudUnchanged = Boolean(frame.hudUnchanged)
+    const effectiveHudOps = hudUnchanged ? this.hudLayer.currentOps : frame.hudOps
+    const hudSpriteIds =
+      frame.texOps.length && effectiveHudOps.length ? this.hudLayer.collectSpriteIds(effectiveHudOps) : null
+    const updatedTexIds = hudSpriteIds ? new Set() : null
+    this.send(frame)
+    for (let i = 0; i < frame.texOps.length; i++) {
+      const op = frame.texOps[i]
+      this.studio?.unstageBitmap(op.texId)
+      updatedTexIds?.add(op.texId)
+      if ((op.flags & TEX_COMPRESSED_MASK) !== 0) continue
+      const needed = Boolean(hudSpriteIds?.has(op.texId))
+      this.hudLayer.setRaw(op.texId, op.width, op.height, op.flags, new Uint8Array(op.rgba), needed)
+    }
+    if (frame.scene && this.studio) {
       const pw = Math.max(1, Math.round(width * dpr))
       const ph = Math.max(1, Math.round(height * dpr))
       let show = false
@@ -268,27 +320,45 @@ class GameRenderer extends Original {
         this.fail(e)
       }
       if (!show || document.hidden) this.studio?.scale.pause()
-      if (!this.studio) {
-        this.setPreview(false)
-        return super.render(frame, width, height, dpr, names)
-      }
       if (show) this.setPreview(true, 'on')
-      if (frame.draws) recyclable.push(frame.draws)
+    }
+    if (!this.enabled) return this.plain(frame, width, height, dpr, names, spare)
+    if (frame.draws) spare.push(frame.draws)
+    if (frame.scene) {
       const uBuf = frame.scene.uniforms?.buffer
-      if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)
+      if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) spare.push(uBuf)
       this.hudLayer.render(frame.hudOps, width, height, dpr, names, updatedTexIds, hudUnchanged)
-      return recyclable
     }
-    if (this.studio) {
-      if (!frame.scene?.uniforms) this.setPreview(false, 'off')
-      try {
-        for (const m of frame.meshOps) this.studio.mesh(m)
-        if (frame.texOps.length) this.studio.images(frame.texOps)
-      } catch (e) {
-        this.fail(e)
-      }
+    return spare
+  }
+  send(frame) {
+    if (!this.studio) return
+    try {
+      for (let i = 0; i < frame.meshOps.length; i++) this.studio.mesh(frame.meshOps[i])
+      if (frame.texOps.length) this.studio.images(frame.texOps)
+    } catch (e) {
+      this.fail(e)
     }
-    return super.render(frame, width, height, dpr, names)
+  }
+  // The simple renderer. First it hears of all that was sent while the other one drew.
+  plain(frame, width, height, dpr, names, spare) {
+    if (this.kept && this.untold) {
+      for (const [slot, bitmap] of [...this.hudLayer.bitmaps()]) super.uploadAssetBitmap(slot, bitmap)
+      frame = { ...frame, meshOps: this.kept.meshOps(), texOps: this.kept.pictureOps() }
+      this.untold = false
+    }
+    const read = super.render(frame, width, height, dpr, names)
+    // What is kept must not go back to the worker.
+    if (this.studio || this.reopening) return spare
+    this.kept = null
+    return spare.concat(read)
+  }
+  palette(scene) {
+    const { skinning, lights, uniformBytes = DEFAULT_GPU_UNIFORMS, lightsBytes = DEFAULT_GPU_LIGHTS } = this.shaders
+    const at = uniformBytes + (lights ? lightsBytes : 0)
+    const sent = scene.uniforms
+    if (!skinning || !sent || sent.byteLength < at + 64) return
+    return new Float32Array(sent.buffer, sent.byteOffset + at, ((sent.byteLength - at) >> 6) << 4)
   }
   drawScene(scene, buf, count) {
     let show = false
@@ -306,8 +376,7 @@ class GameRenderer extends Original {
   dispose() {
     window.removeEventListener('keydown', this.toggle)
     this.closed = true
-    this.studio?.dispose()
-    this.device?.destroy()
+    this.closeGpu()
     this.preview.remove()
     super.dispose()
   }

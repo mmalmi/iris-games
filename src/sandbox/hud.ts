@@ -155,6 +155,11 @@ export class HudLayer {
     })
   }
 
+  /** The decoded pictures of the game's own files, by slot. */
+  *bitmaps(): Iterable<[number, ImageBitmap]> {
+    for (const [slot, sprite] of this.sprites) if (isImageBitmap(sprite.canvas)) yield [slot, sprite.canvas]
+  }
+
   /**
    * Track a raw texture for potential `HUD_SPRITE` rendering.
    * Returns `true` when `rgba`'s backing buffer can be recycled immediately.
