@@ -320,6 +320,8 @@ export class Studio {
     this.indirectCutout = []
     this.indirectShadow = []
     this.indirectShadowCutout = []
+    this.indirectSpot = []
+    this.indirectLamp = []
     this.pipelinesCompiled = 0
     this.pipelineCompileMs = 0
     this.maxPipelineCompileMs = 0
@@ -1992,12 +1994,16 @@ export class Studio {
     const indCutout = this.indirectCutout
     const indShadow = this.indirectShadow
     const indShadowCutout = this.indirectShadowCutout
+    const indSpot = this.indirectSpot
+    const indLamp = this.indirectLamp
     indActive.length =
       indWorld.length =
       indAltWorld.length =
       indCutout.length =
       indShadow.length =
       indShadowCutout.length =
+      indSpot.length =
+      indLamp.length =
         0
     let indirectDrawSlots = 0
     for (let k = 0; k < count; k++) {
@@ -2028,6 +2034,11 @@ export class Studio {
         if (gFlags & 4096) {
           shadowKind = this.shaders.cutoutShadow && (drawCutout || meshCutout) && this.cutout ? 2 : 1
         }
+        const hasSpotShadow = !!(this.spot && (gFlags & 8192))
+        const hasLampShadow = !!(
+          this.lampDepth[0] && (this.shaders.lampCull ? gFlags & 32768 : gFlags & 4096)
+        )
+        const needsShadow = shadowKind > 0 || hasSpotShadow || hasLampShadow
         const tint = u[index + 2]
         const rawMatSlot = ((mesh.flags >>> MESH_MATERIAL_SHIFT) & 0xf) || ((gFlags >>> DRAW_MATERIAL_SHIFT) & 0xf)
         const matSlot = rawMatSlot > 0 && rawMatSlot <= this.matSpecs.length ? rawMatSlot : 0
@@ -2037,6 +2048,7 @@ export class Studio {
           material,
           aux,
           shadowKind,
+          needsShadow,
           lean: (gFlags & DRAW_LEAN) !== 0,
           matSlot,
           mirrored: gFlags & 512,
@@ -2053,7 +2065,7 @@ export class Studio {
           worldIndirectSlot: -1,
           shadowIndirectSlot: -1,
         }
-        const needSlots = group.count * (shadowKind > 0 ? 2 : 1)
+        const needSlots = group.count * (needsShadow ? 2 : 1)
         if (count + indirectDrawSlots + needSlots > MAX_GPU_DRAWS) continue
         indActive.push(entry)
         indirectDrawSlots += needSlots
@@ -2062,6 +2074,8 @@ export class Studio {
         else indWorld.push(entry)
         if (shadowKind === 1) indShadow.push(entry)
         else if (shadowKind === 2) indShadowCutout.push(entry)
+        if (hasSpotShadow) indSpot.push(entry)
+        if (hasLampShadow) indLamp.push(entry)
         continue
         }
       }
@@ -2209,7 +2223,7 @@ export class Studio {
       const a = indActive[i]
       a.worldBase = indSlot
       indSlot += a.group.count
-      if (a.shadowKind > 0) {
+      if (a.needsShadow) {
         a.shadowBase = indSlot
         indSlot += a.group.count
       }
@@ -2299,7 +2313,7 @@ export class Studio {
     this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
     if (indActive.length) {
-      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, 180, this.drawBuffer, indActive)
+      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, 240, this.drawBuffer, indActive)
     }
     const fallbackGroup = this.assets.get(0).group
     if (shadows.length || cutouts.length || indShadow.length || indShadowCutout.length || !this.shadowClear) {
@@ -2327,17 +2341,20 @@ export class Studio {
       pass.end()
       this.shadowClear = shadows.length === 0 && cutouts.length === 0 && indShadow.length === 0 && indShadowCutout.length === 0
     }
-    if (this.spot && (spotShadows.length || !this.spotClear)) {
+    if (this.spot && (spotShadows.length || indSpot.length || !this.spotClear)) {
       // Re-render every non-empty frame: shaders project `localShadow` from live
       // `scene.cameraPos` and uniforms, so skipping frames desyncs depth from sampling.
       const pass = encoder.beginRenderPass(this.passDescWithTs(this.spotPassDesc, 1))
       this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
+      if (indSpot.length) {
+        this.drawIndirectList(pass, this.spot, this.spotGroup, indSpot, false, fallbackGroup, null, null, true)
+      }
       pass.end()
-      this.spotClear = spotShadows.length === 0
+      this.spotClear = spotShadows.length === 0 && indSpot.length === 0
     }
     if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows
-      if (lampItems.length || !this.lampClear) {
+      if (lampItems.length || indLamp.length || !this.lampClear) {
         const pass = encoder.beginRenderPass(this.passDescWithTs(this.lampPassDesc, 2))
         for (let k = 0; k < this.lamps; k++) {
           if (!this.lampDepth[k]) continue
@@ -2358,9 +2375,12 @@ export class Studio {
             this.skinLampDepth[k],
             this.skinDepthGroup,
           )
+          if (indLamp.length) {
+            this.drawIndirectList(pass, this.lampDepth[k], this.depthGroup, indLamp, false, fallbackGroup, null, null, true)
+          }
         }
         pass.end()
-        this.lampClear = lampItems.length === 0
+        this.lampClear = lampItems.length === 0 && indLamp.length === 0
       }
     }
     if (this.mirrorSolid) {

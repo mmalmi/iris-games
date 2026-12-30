@@ -638,6 +638,8 @@ pub(super) struct Studio {
     indirect_cutout: Vec<usize>,
     indirect_shadow: Vec<usize>,
     indirect_shadow_cutout: Vec<usize>,
+    indirect_spot: Vec<usize>,
+    indirect_lamp: Vec<usize>,
 }
 
 impl Studio {
@@ -1000,6 +1002,8 @@ impl Studio {
             indirect_cutout: Vec::new(),
             indirect_shadow: Vec::new(),
             indirect_shadow_cutout: Vec::new(),
+            indirect_spot: Vec::new(),
+            indirect_lamp: Vec::new(),
         })
     }
 
@@ -1521,6 +1525,8 @@ impl Studio {
         self.indirect_cutout.clear();
         self.indirect_shadow.clear();
         self.indirect_shadow_cutout.clear();
+        self.indirect_spot.clear();
+        self.indirect_lamp.clear();
 
         let mut elements = 0u64;
         let mut indirect_draw_slots = 0usize;
@@ -1584,7 +1590,15 @@ impl Studio {
                 } else {
                     0
                 };
-                let need_slots = group.count as usize * if shadow_kind > 0 { 2 } else { 1 };
+                let has_spot_shadow = self.pipes.spot.is_some() && g_flags & 8192 != 0;
+                let has_lamp_shadow = !self.pipes.lamp_depth.is_empty()
+                    && if self.shaders.lamp_cull {
+                        g_flags & 32768 != 0
+                    } else {
+                        g_flags & 4096 != 0
+                    };
+                let needs_shadow = shadow_kind > 0 || has_spot_shadow || has_lamp_shadow;
+                let need_slots = group.count as usize * if needs_shadow { 2 } else { 1 };
                 if frame.draws.len() + indirect_draw_slots + need_slots > MAX_GPU_DRAWS {
                     continue;
                 }
@@ -1610,7 +1624,7 @@ impl Studio {
                     src_count: group.count,
                     material,
                     aux,
-                    shadow_kind,
+                    needs_shadow,
                     lean: g_flags & DRAW_LEAN != 0,
                     mat_slot,
                     mirrored: u32::from(g_flags & 512 != 0),
@@ -1643,6 +1657,12 @@ impl Studio {
                     self.indirect_shadow.push(idx);
                 } else if shadow_kind == 2 {
                     self.indirect_shadow_cutout.push(idx);
+                }
+                if has_spot_shadow {
+                    self.indirect_spot.push(idx);
+                }
+                if has_lamp_shadow {
+                    self.indirect_lamp.push(idx);
                 }
                 continue;
             }
@@ -1931,7 +1951,7 @@ impl Studio {
         for a in &mut self.indirect_active {
             a.world_base = ind_slot;
             ind_slot += a.src_count;
-            if a.shadow_kind > 0 {
+            if a.needs_shadow {
                 a.shadow_base = ind_slot;
                 ind_slot += a.src_count;
             }
@@ -2055,7 +2075,7 @@ impl Studio {
                 encoder,
                 &vp,
                 cam,
-                180.0,
+                240.0,
                 &self.draw_buffer,
                 self.draw_buf_gen,
                 &mut self.indirect_active,
@@ -2162,7 +2182,7 @@ impl Studio {
                 && self.indirect_shadow_cutout.is_empty();
         }
         if let Some(spot) = &self.pipes.spot
-            && (!self.spot_list.is_empty() || !self.spot_clear)
+            && (!self.spot_list.is_empty() || !self.indirect_spot.is_empty() || !self.spot_clear)
         {
             // Re-render every non-empty frame: shaders project `localShadow` from live
             // camera position and uniforms, so skipping frames desyncs depth from sampling.
@@ -2185,7 +2205,24 @@ impl Studio {
                 false,
                 false,
             );
-            self.spot_clear = self.spot_list.is_empty();
+            if let Some(ibuf) = indirect_buf
+                && !self.indirect_spot.is_empty()
+            {
+                ctx.draw_indirect_list(
+                    &mut pass,
+                    spot,
+                    None,
+                    &self.depth_group,
+                    ibuf,
+                    &self.indirect_active,
+                    &self.indirect_spot,
+                    false,
+                    &[],
+                    None,
+                    true,
+                );
+            }
+            self.spot_clear = self.spot_list.is_empty() && self.indirect_spot.is_empty();
         }
         if !self.pipes.lamp_depth.is_empty() {
             let lamp_items = if self.shaders.lamp_cull {
@@ -2193,7 +2230,7 @@ impl Studio {
             } else {
                 &self.shadow_list
             };
-            if !lamp_items.is_empty() || !self.lamp_clear {
+            if !lamp_items.is_empty() || !self.indirect_lamp.is_empty() || !self.lamp_clear {
                 let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                     label: Some("Studio lamp shadow"),
                     color_attachments: &[],
@@ -2221,8 +2258,25 @@ impl Studio {
                         false,
                         false,
                     );
+                    if let Some(ibuf) = indirect_buf
+                        && !self.indirect_lamp.is_empty()
+                    {
+                        ctx.draw_indirect_list(
+                            &mut pass,
+                            &self.pipes.lamp_depth[k],
+                            None,
+                            &self.depth_group,
+                            ibuf,
+                            &self.indirect_active,
+                            &self.indirect_lamp,
+                            false,
+                            &[],
+                            None,
+                            true,
+                        );
+                    }
                 }
-                self.lamp_clear = lamp_items.is_empty();
+                self.lamp_clear = lamp_items.is_empty() && self.indirect_lamp.is_empty();
             }
         }
         if let Some(mirror_solid) = &self.pipes.mirror_solid {

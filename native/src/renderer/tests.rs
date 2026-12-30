@@ -1760,6 +1760,7 @@ struct Draw { model: mat4x4f, tint: vec4f, info: vec4u }
 @group(0) @binding(4) var mirrorTex: texture_2d<f32>;
 @group(0) @binding(5) var localShadowTex: texture_depth_2d;
 @group(0) @binding(6) var repSamp: sampler;
+@group(0) @binding(9) var lampShadowTex: texture_depth_2d;
 @group(1) @binding(0) var albedoTex: texture_2d<f32>;
 @group(1) @binding(1) var albedoSamp: sampler;
 
@@ -1778,6 +1779,14 @@ struct Vout {
   let d = draws[ii];
   return scene.vp * (d.model * vec4f(v.pos, 1.0));
 }
+@vertex fn localShadow(v: Vin, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f {
+  let d = draws[ii];
+  return scene.vp * (d.model * vec4f(v.pos, 1.0));
+}
+@vertex fn lampShadow(v: Vin, @builtin(instance_index) ii: u32) -> @builtin(position) vec4f {
+  let d = draws[ii];
+  return scene.vp * (d.model * vec4f(v.pos, 1.0));
+}
 @vertex fn vertex(v: Vin, @builtin(instance_index) ii: u32) -> Vout {
   let d = draws[ii];
   var o: Vout;
@@ -1787,7 +1796,12 @@ struct Vout {
 }
 @fragment fn fragment(v: Vout) -> @location(0) vec4f {
   let a = textureSample(albedoTex, albedoSamp, vec2f(0.5, 0.5));
-  return vec4f(v.tint.rgb * a.rgb, 1.0);
+  let s0 = textureSampleCompare(shadowTex, shadowSamp, vec2f(0.5, 0.5), 0.99);
+  let s1 = textureSampleCompare(localShadowTex, shadowSamp, vec2f(0.5, 0.5), 0.99);
+  let s2 = textureSampleCompare(lampShadowTex, shadowSamp, vec2f(0.5, 0.5), 0.99);
+  // All three indirect shadow maps received the z=0.5 quad, so depth(0.5) < 0.99 => compare == 0.0.
+  let shadowed = select(0.25, 1.0, s0 < 0.5 && s1 < 0.5 && s2 < 0.5);
+  return vec4f(v.tint.rgb * a.rgb * shadowed, 1.0);
 }
 @fragment fn skyFragment(v: Vout) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
 @fragment fn mistFragment(v: Vout) -> @location(0) vec4f { return vec4f(v.tint.rgb, 0.5); }
@@ -1817,20 +1831,20 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
         lens: lens_wgsl.into(),
         field: false,
         reflection: false,
-        local_shadow: false,
+        local_shadow: true,
         cutout_shadow: false,
         skinning: false,
         aux_texture: false,
         gbuffer: false,
         post_scene: false,
         lights: false,
-        lamp_shadow: false,
-        lamps: 0,
+        lamp_shadow: true,
+        lamps: 1,
         uniform_bytes: 64,
         lights_bytes: 1024,
         temporal: false,
         gi_half: false,
-        lamp_cull: false,
+        lamp_cull: true,
         cutout_solid: false,
         cutout_prepass: false,
         split_solid: false,
@@ -1905,7 +1919,7 @@ struct Vout { @builtin(position) pos: vec4f, @location(0) uv: vec2f }
     });
     let mut draw = [0u32; 20];
     draw[0] = 10; // group_id
-    draw[1] = 1 << 30; // DRAW_INDIRECT_GROUP
+    draw[1] = (1 << 30) | 4096 | 8192 | 32768; // DRAW_INDIRECT_GROUP + dir/local/lamp shadows
     draw[2] = 0xffff_ffff;
     draw[4] = 1.0f32.to_bits();
     draw[9] = 1.0f32.to_bits();
