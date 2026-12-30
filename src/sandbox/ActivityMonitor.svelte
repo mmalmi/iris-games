@@ -21,6 +21,7 @@
     gpuHeight?: number
     gpuDraws?: number
     gpuDrawCalls?: number
+    gpuFrameMs?: number
   }
 </script>
 
@@ -60,7 +61,7 @@
       ? `↑ ${fmtRate(stats.p2pUploadBps ?? 0)}${stats.p2pUploadLabel ? ` · ${stats.p2pUploadLabel}` : ''}`
       : ''
   $: gpuText = stats.gpuBackend
-    ? `${stats.gpuBackend}${stats.gpuWidth && stats.gpuHeight ? ` · ${stats.gpuWidth}×${stats.gpuHeight}` : ''}${
+    ? `${stats.gpuBackend}${stats.gpuFrameMs && stats.gpuFrameMs > 0 ? ` · ${stats.gpuFrameMs.toFixed(1)} ms` : ''}${stats.gpuWidth && stats.gpuHeight ? ` · ${stats.gpuWidth}×${stats.gpuHeight}` : ''}${
         stats.gpuDraws !== undefined
           ? stats.gpuDrawCalls !== undefined && stats.gpuDrawCalls !== stats.gpuDraws
             ? ` · ${stats.gpuDraws} (${stats.gpuDrawCalls} dc)`

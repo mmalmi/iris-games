@@ -11,6 +11,27 @@ pub const MAX_GPU_UNIFORMS: usize = 65456;
 pub const DEFAULT_GPU_LIGHTS: usize = 1024;
 pub const MAX_GPU_LIGHTS: usize = 65536;
 pub const MAX_GPU_PALETTE: usize = 1024 * 1024;
+pub const MAX_MATERIAL_SHADERS: usize = 15;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialStage {
+    Solid,
+    Cutout,
+    Mist,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterialShader {
+    pub name: String,
+    pub stage: MaterialStage,
+    pub fragment: String,
+    pub vertex: Option<String>,
+    pub skin_vertex: Option<String>,
+    pub wgsl: Option<String>,
+    pub lean: bool,
+    pub tier_variants: bool,
+    pub tangent: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GameShaders {
@@ -37,6 +58,27 @@ pub struct GameShaders {
     pub split_solid: bool,
     pub lean_variants: bool,
     pub tier_variants: bool,
+    pub materials: Vec<MaterialShader>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawMaterialShader {
+    name: String,
+    stage: String,
+    fragment: String,
+    #[serde(default)]
+    vertex: Option<String>,
+    #[serde(default)]
+    skin_vertex: Option<String>,
+    #[serde(default)]
+    wgsl: Option<String>,
+    #[serde(default)]
+    lean: bool,
+    #[serde(default)]
+    tier_variants: Option<bool>,
+    #[serde(default)]
+    tangent: bool,
 }
 
 #[derive(Deserialize)]
@@ -86,6 +128,24 @@ struct RawShaders {
     lean_variants: bool,
     #[serde(default)]
     tier_variants: bool,
+    #[serde(default)]
+    materials: Option<Vec<RawMaterialShader>>,
+}
+
+fn valid_material_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_wgsl_entry(entry: &str) -> bool {
+    let bytes = entry.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn strip_wgsl_comments(source: &str) -> String {
@@ -208,6 +268,48 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         .and_then(|v| (v.is_finite() && v >= 1.0).then_some(v.floor() as u32))
         .unwrap_or(1)
         .clamp(1, 4);
+    let mut materials = Vec::new();
+    if let Some(raw_mats) = raw.materials {
+        if raw_mats.len() > MAX_MATERIAL_SHADERS {
+            return None;
+        }
+        for m in raw_mats {
+            if !valid_material_name(&m.name) || !valid_wgsl_entry(&m.fragment) {
+                return None;
+            }
+            let stage = match m.stage.as_str() {
+                "solid" => MaterialStage::Solid,
+                "cutout" => MaterialStage::Cutout,
+                "mist" => MaterialStage::Mist,
+                _ => return None,
+            };
+            if let Some(v) = m.vertex.as_deref()
+                && !valid_wgsl_entry(v)
+            {
+                return None;
+            }
+            if let Some(sv) = m.skin_vertex.as_deref()
+                && !valid_wgsl_entry(sv)
+            {
+                return None;
+            }
+            let wgsl = match m.wgsl {
+                None => None,
+                Some(src) => Some(bounded_shader(&src)?),
+            };
+            materials.push(MaterialShader {
+                name: m.name,
+                stage,
+                fragment: m.fragment,
+                vertex: m.vertex,
+                skin_vertex: m.skin_vertex,
+                wgsl,
+                lean: m.lean,
+                tier_variants: m.tier_variants.unwrap_or(raw.tier_variants),
+                tangent: m.tangent,
+            });
+        }
+    }
     Some(GameShaders {
         world: bounded_shader(raw.world.as_deref()?)?,
         lens: bounded_shader(raw.lens.as_deref()?)?,
@@ -232,6 +334,7 @@ pub fn game_shaders(wasm: &[u8]) -> Option<GameShaders> {
         split_solid: raw.split_solid,
         lean_variants: raw.lean_variants,
         tier_variants: raw.tier_variants,
+        materials,
     })
 }
 
@@ -335,5 +438,20 @@ mod tests {
         let mut dup = ok.clone();
         dup.extend_from_slice(&ok[8..]);
         assert!(game_shaders(&dup).is_none());
+
+        // Named material pipelines validate WGSL safety, stage, and count limit.
+        let mats = pack(
+            r#"{"world":"fn f(){}","lens":"fn g(){}","tierVariants":true,"materials":[{"name":"ocean","stage":"mist","fragment":"oceanFrag","wgsl":"fn oceanFrag(){}","lean":true},{"name":"hero","stage":"solid","fragment":"heroFrag","skinVertex":"heroSkin","tangent":true}]}"#,
+        );
+        let parsed_mats = game_shaders(&mats).expect("valid named materials");
+        assert_eq!(parsed_mats.materials.len(), 2);
+        assert_eq!(parsed_mats.materials[0].stage, MaterialStage::Mist);
+        assert!(parsed_mats.materials[0].lean && parsed_mats.materials[0].tier_variants);
+        assert!(parsed_mats.materials[1].tangent);
+        assert_eq!(parsed_mats.materials[1].skin_vertex.as_deref(), Some("heroSkin"));
+        let bad_mat = pack(
+            r#"{"world":"fn f(){}","lens":"fn g(){}","materials":[{"name":"bad","stage":"solid","fragment":"f","wgsl":"fn f(){ loop {} }"}]}"#,
+        );
+        assert!(game_shaders(&bad_mat).is_none());
     }
 }

@@ -184,8 +184,10 @@ unsafe extern "C" fn iris_frame(
 ) -> Text {
     error(guard(|| {
         let win = unsafe { &mut *window };
-        win.player
-            .step_into(unsafe { &*input }, dt, &mut win.frame)?;
+        let mut inp = unsafe { *input };
+        let f = u32::from_le_bytes(inp[12..16].try_into().unwrap()) | win.renderer.gpu_input_flags();
+        inp[12..16].copy_from_slice(&f.to_le_bytes());
+        win.player.step_into(&inp, dt, &mut win.frame)?;
         unsafe {
             *has_audio = !win.frame.cues.is_empty() || !win.frame.pcm.is_empty();
             *step_flags = win.frame.flags;

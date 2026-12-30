@@ -287,8 +287,11 @@ unsafe extern "C" fn ig_frame(
 ) -> Text {
     guard(|| {
         let game = unsafe { &mut *game };
-        game.player
-            .step_into(unsafe { &*input }, dt, &mut game.frame)?;
+        let mut inp = unsafe { *input };
+        let f =
+            u32::from_le_bytes(inp[12..16].try_into().unwrap()) | game.renderer.gpu_input_flags();
+        inp[12..16].copy_from_slice(&f.to_le_bytes());
+        game.player.step_into(&inp, dt, &mut game.frame)?;
         let audio = !game.frame.pcm.is_empty() || !game.frame.cues.is_empty();
         unsafe { *flags = (game.frame.flags & 25) | ((audio as u32) << 1) };
         if game.frame.flags & 16 != 0 {

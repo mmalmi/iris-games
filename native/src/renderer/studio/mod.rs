@@ -5,7 +5,8 @@ mod scale;
 
 use self::{
     pipelines::{
-        GBUF, HDR, StudioPipelines, Targets, color_att, depth_att, gbuf_att, mip_chain, tex2d,
+        GBUF, HDR, MaterialPipelinePair, StudioPipelines, Targets, color_att, depth_att, gbuf_att,
+        mip_chain, tex2d,
     },
     scale::{RenderScale, ResolutionMode},
 };
@@ -13,7 +14,7 @@ use super::{DEPTH, Geometry, Image, MAX_DRAWS, MAX_ELEMENTS, MAX_TEXTURES};
 use crate::frame::Frame;
 use crate::runtime::lighting::{
     DEFAULT_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS, GameShaders, MAX_GPU_LIGHTS, MAX_GPU_PALETTE,
-    MAX_GPU_UNIFORMS,
+    MAX_GPU_UNIFORMS, MaterialStage,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,8 +48,11 @@ const MAX_FIELDS: usize = 32;
 const DRAW_ALPHA_CUTOUT: u32 = 1 << 4;
 const DRAW_ALT_SOLID: u32 = 1 << 6;
 const DRAW_LEAN: u32 = 1 << 7;
+const DRAW_MATERIAL_SHIFT: u32 = 16;
 const MESH_ALPHA_CUTOUT: u32 = 1 << 0;
 const MESH_SKINNED: u32 = 1 << 5;
+const MESH_TANGENT: u32 = 1 << 6;
+const MESH_MATERIAL_SHIFT: u32 = 8;
 const INV255: f32 = 1.0 / 255.0;
 const HALTON_X: [f32; 8] = [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875];
 const HALTON_Y: [f32; 8] = [
@@ -136,6 +140,7 @@ struct Item {
     lamp: bool,
     skinned: bool,
     lean: bool,
+    mat_slot: u8,
 }
 
 /// Fast-path O(1) material bind-group table for single-texture draws (slots 0..1024),
@@ -321,12 +326,42 @@ impl<'a> PassContext<'a> {
         textured: bool,
         is_field: bool,
     ) {
+        self.batch_materials(
+            pass,
+            pipeline,
+            lean_pipeline,
+            group,
+            skin_pipeline,
+            skin_group,
+            items,
+            textured,
+            is_field,
+            &[],
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_materials(
+        &self,
+        pass: &mut gpu::RenderPass<'a>,
+        pipeline: &'a gpu::RenderPipeline,
+        lean_pipeline: Option<&'a gpu::RenderPipeline>,
+        group: &'a gpu::BindGroup,
+        skin_pipeline: Option<&'a gpu::RenderPipeline>,
+        skin_group: Option<&'a gpu::BindGroup>,
+        items: &[Item],
+        textured: bool,
+        is_field: bool,
+        mat_pipes: &'a [MaterialPipelinePair],
+        tier_mats: Option<&'a [Option<MaterialPipelinePair>]>,
+    ) {
         let n = items.len();
         if n == 0 {
             return;
         }
-        // 0 = none, 1 = base, 2 = skin, 3 = lean
-        let mut active_mode: u8 = 0;
+        // mode key: (kind, mat_slot), kind: 0 = none, 1 = base, 2 = skin, 3 = lean, 4 = named base, 5 = named skin
+        let mut active_mode: (u8, u8) = (0, 0);
         let mut last_mat: Option<(u32, u32)> = None;
         let mut last_mesh = u32::MAX;
         let mut i = 0;
@@ -345,10 +380,10 @@ impl<'a> PassContext<'a> {
                 {
                     end += 1;
                 }
-                if active_mode != 1 {
+                if active_mode != (1, 0) {
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(0, group, &[]);
-                    active_mode = 1;
+                    active_mode = (1, 0);
                 }
                 if textured && last_mat != Some(mat_key) {
                     pass.set_bind_group(
@@ -367,19 +402,41 @@ impl<'a> PassContext<'a> {
                 i = end;
                 continue;
             }
-            let use_skin = first.skinned && skin_pipeline.is_some();
-            let use_lean = !use_skin && first.lean && lean_pipeline.is_some();
-            let mode: u8 = if use_skin {
-                2
-            } else if use_lean {
-                3
+            let mat_idx = (first.mat_slot as usize).checked_sub(1);
+            let named_pair = mat_idx.and_then(|idx| {
+                tier_mats
+                    .and_then(|tm| tm.get(idx))
+                    .and_then(Option::as_ref)
+                    .or_else(|| mat_pipes.get(idx))
+            });
+            let (mode, chosen_pipe, chosen_group) = if let Some(pair) = named_pair {
+                if first.skinned {
+                    if let Some(sp) = pair.skin.as_ref() {
+                        ((5u8, first.mat_slot), sp, skin_group.unwrap_or(group))
+                    } else if let Some(sp) = skin_pipeline {
+                        ((2u8, 0u8), sp, skin_group.unwrap_or(group))
+                    } else {
+                        ((4u8, first.mat_slot), &pair.base, group)
+                    }
+                } else {
+                    ((4u8, first.mat_slot), &pair.base, group)
+                }
+            } else if first.skinned && skin_pipeline.is_some() {
+                (
+                    (2u8, 0u8),
+                    skin_pipeline.unwrap(),
+                    skin_group.unwrap_or(group),
+                )
+            } else if !first.skinned && first.lean && lean_pipeline.is_some() {
+                ((3u8, 0u8), lean_pipeline.unwrap(), group)
             } else {
-                1
+                ((1u8, 0u8), pipeline, group)
             };
             while end < n
                 && items[end].id == first.id
                 && items[end].skinned == first.skinned
-                && (lean_pipeline.is_none() || items[end].lean == first.lean)
+                && items[end].mat_slot == first.mat_slot
+                && (lean_pipeline.is_none() || first.mat_slot > 0 || items[end].lean == first.lean)
                 && (!textured
                     || (
                         items[end].material,
@@ -390,20 +447,8 @@ impl<'a> PassContext<'a> {
                 end += 1;
             }
             if active_mode != mode {
-                match mode {
-                    2 => {
-                        pass.set_pipeline(skin_pipeline.unwrap());
-                        pass.set_bind_group(0, skin_group.unwrap_or(group), &[]);
-                    }
-                    3 => {
-                        pass.set_pipeline(lean_pipeline.unwrap());
-                        pass.set_bind_group(0, group, &[]);
-                    }
-                    _ => {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, group, &[]);
-                    }
-                }
+                pass.set_pipeline(chosen_pipe);
+                pass.set_bind_group(0, chosen_group, &[]);
                 active_mode = mode;
             }
             if textured && last_mat != Some(mat_key) {
@@ -1419,8 +1464,22 @@ impl Studio {
             };
             // Shift material/aux by 18 bits so id == MAX_MESHES (32768) << 2 = 0x20000 never collides with aux.
             let lean = !skinned && (flags & DRAW_LEAN != 0);
+            let tangent = mesh.flags & MESH_TANGENT != 0;
+            let raw_mat_slot = ((mesh.flags >> MESH_MATERIAL_SHIFT) & 0xf)
+                | if !skinned && ((mesh.flags >> MESH_MATERIAL_SHIFT) & 0xf) == 0 {
+                    (flags >> DRAW_MATERIAL_SHIFT) & 0xf
+                } else {
+                    0
+                };
+            let mat_slot = if raw_mat_slot > 0 && (raw_mat_slot as usize) <= self.shaders.materials.len() {
+                raw_mat_slot as u8
+            } else {
+                0
+            };
             let mat_key = ((material & 0x3ff) << 10) | (aux & 0x3ff);
-            let key = (u64::from(skinned) << 39)
+            let key = (u64::from(tangent) << 44)
+                | (u64::from(mat_slot) << 40)
+                | (u64::from(skinned) << 39)
                 | (u64::from(lean) << 38)
                 | (u64::from(mat_key) << 18)
                 | (u64::from(id) << 2)
@@ -1440,9 +1499,30 @@ impl Studio {
                 lamp: flags & 32768 != 0,
                 skinned,
                 lean,
+                mat_slot,
             };
             if overlay {
                 self.overlay_list.push(item);
+            } else if mat_slot > 0 && !mirrored && flags & 256 == 0 && flags & 16384 == 0 {
+                match self.shaders.materials[(mat_slot - 1) as usize].stage {
+                    MaterialStage::Mist => self.mist_list.push(item),
+                    MaterialStage::Cutout => {
+                        if self
+                            .world_cutout_list
+                            .last()
+                            .is_some_and(|prev| prev.key > key)
+                        {
+                            world_cutout_unsorted = true;
+                        }
+                        self.world_cutout_list.push(item);
+                    }
+                    MaterialStage::Solid => {
+                        if self.world_list.last().is_some_and(|prev| prev.key > key) {
+                            world_unsorted = true;
+                        }
+                        self.world_list.push(item);
+                    }
+                }
             } else if alpha {
                 self.mist_list.push(item);
             } else if mirrored {
@@ -1982,6 +2062,7 @@ impl Studio {
             let mist_lean_pipe = tp
                 .and_then(|t| t.mist_lean.as_ref())
                 .or(self.pipes.mist_lean.as_ref());
+            let tier_mats = tp.map(|t| t.materials.as_slice());
             let mut pass = encoder.begin_render_pass(&gpu::RenderPassDescriptor {
                 label: Some("Studio world"),
                 color_attachments: att_slice,
@@ -1990,12 +2071,12 @@ impl Studio {
             });
             pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.02, 1.0);
             if has_prepass
-                && let Some(solid_cutout) = solid_cutout_pipe
                 && !self.world_cutout_list.is_empty()
+                && (solid_cutout_pipe.is_some() || !self.pipes.materials.is_empty())
             {
-                ctx.batch_lean(
+                ctx.batch_materials(
                     &mut pass,
-                    solid_cutout,
+                    solid_cutout_pipe.unwrap_or(solid_pipe),
                     solid_cutout_lean_pipe,
                     &targets.world,
                     skin_solid_cutout_pipe,
@@ -2003,9 +2084,11 @@ impl Studio {
                     &self.world_cutout_list,
                     true,
                     false,
+                    &self.pipes.materials,
+                    tier_mats,
                 );
             }
-            ctx.batch_lean(
+            ctx.batch_materials(
                 &mut pass,
                 solid_pipe,
                 solid_lean_pipe,
@@ -2015,6 +2098,8 @@ impl Studio {
                 &self.world_list,
                 true,
                 false,
+                &self.pipes.materials,
+                tier_mats,
             );
             if let Some(alt_solid) = alt_solid_pipe
                 && !self.alt_world_list.is_empty()
@@ -2032,12 +2117,12 @@ impl Studio {
                 );
             }
             if !has_prepass
-                && let Some(solid_cutout) = solid_cutout_pipe
                 && !self.world_cutout_list.is_empty()
+                && (solid_cutout_pipe.is_some() || !self.pipes.materials.is_empty())
             {
-                ctx.batch_lean(
+                ctx.batch_materials(
                     &mut pass,
-                    solid_cutout,
+                    solid_cutout_pipe.unwrap_or(solid_pipe),
                     solid_cutout_lean_pipe,
                     &targets.world,
                     skin_solid_cutout_pipe,
@@ -2045,6 +2130,8 @@ impl Studio {
                     &self.world_cutout_list,
                     true,
                     false,
+                    &self.pipes.materials,
+                    tier_mats,
                 );
             }
             if let Some(field) = &self.pipes.field {
@@ -2070,7 +2157,7 @@ impl Studio {
                 true,
                 false,
             );
-            ctx.batch_lean(
+            ctx.batch_materials(
                 &mut pass,
                 mist_pipe,
                 mist_lean_pipe,
@@ -2080,6 +2167,8 @@ impl Studio {
                 &self.mist_list,
                 true,
                 false,
+                &self.pipes.materials,
+                tier_mats,
             );
             if !self.overlay_list.is_empty() {
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 0.02);

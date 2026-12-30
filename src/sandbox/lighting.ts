@@ -1,6 +1,26 @@
 import { customSection } from '../wasm-policy.ts'
-import { DEFAULT_GPU_LIGHTS, DEFAULT_GPU_UNIFORMS, MAX_GPU_LIGHTS, MAX_GPU_UNIFORMS } from './abi.ts'
+import {
+  DEFAULT_GPU_LIGHTS,
+  DEFAULT_GPU_UNIFORMS,
+  MAX_GPU_LIGHTS,
+  MAX_GPU_UNIFORMS,
+  MAX_MATERIAL_SHADERS,
+} from './abi.ts'
 import { sandboxLimits } from './spec.ts'
+
+export type MaterialStage = 'solid' | 'cutout' | 'mist'
+
+export interface MaterialShader {
+  name: string
+  stage: MaterialStage
+  fragment: string
+  vertex?: string
+  skinVertex?: string
+  wgsl?: string
+  lean?: boolean
+  tierVariants?: boolean
+  tangent?: boolean
+}
 
 export interface GameShaders {
   world: string
@@ -29,6 +49,47 @@ export interface GameShaders {
   splitSolid?: boolean
   leanVariants?: boolean
   tierVariants?: boolean
+  /** Optional named per-surface shader pipelines (slots 1..=15). */
+  materials?: MaterialShader[]
+}
+
+const MATERIAL_NAME_RE = /^[A-Za-z0-9_-]{1,32}$/
+const WGSL_ENTRY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+
+function parseMaterials(raw: unknown, defaultTierVariants: boolean): MaterialShader[] | undefined {
+  if (raw === undefined) return undefined
+  if (!Array.isArray(raw) || raw.length > MAX_MATERIAL_SHADERS) throw Error()
+  const out: MaterialShader[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) throw Error()
+    const m = item as Record<string, unknown>
+    if (typeof m.name !== 'string' || !MATERIAL_NAME_RE.test(m.name)) throw Error()
+    if (m.stage !== 'solid' && m.stage !== 'cutout' && m.stage !== 'mist') throw Error()
+    if (typeof m.fragment !== 'string' || !WGSL_ENTRY_RE.test(m.fragment)) throw Error()
+    let vertex: string | undefined
+    if (m.vertex !== undefined) {
+      if (typeof m.vertex !== 'string' || !WGSL_ENTRY_RE.test(m.vertex)) throw Error()
+      vertex = m.vertex
+    }
+    let skinVertex: string | undefined
+    if (m.skinVertex !== undefined) {
+      if (typeof m.skinVertex !== 'string' || !WGSL_ENTRY_RE.test(m.skinVertex)) throw Error()
+      skinVertex = m.skinVertex
+    }
+    const wgsl = m.wgsl === undefined ? undefined : boundedShader(m.wgsl)
+    out.push({
+      name: m.name,
+      stage: m.stage,
+      fragment: m.fragment,
+      vertex,
+      skinVertex,
+      wgsl,
+      lean: m.lean === true,
+      tierVariants: m.tierVariants === undefined ? defaultTierVariants : m.tierVariants === true,
+      tangent: m.tangent === true,
+    })
+  }
+  return out.length ? out : undefined
 }
 
 // Only the fixed, read-only rendering ABI is available. WebGPU validates
@@ -96,6 +157,7 @@ export function gameShaders(wasm: Uint8Array): GameShaders | undefined {
       splitSolid: config.splitSolid === true,
       leanVariants: config.leanVariants === true,
       tierVariants: config.tierVariants === true,
+      materials: parseMaterials(config.materials, config.tierVariants === true),
     }
   } catch {
     // A bad optional renderer must never prevent standard play.

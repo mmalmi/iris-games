@@ -1,6 +1,6 @@
 //! Pipeline builders, bind-group layouts, and render-target pyramids for native Studio.
 use super::super::DEPTH;
-use crate::runtime::lighting::GameShaders;
+use crate::runtime::lighting::{GameShaders, MaterialStage};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -33,6 +33,48 @@ const SKIN_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayou
         5 => Unorm8x4
     ],
 }];
+
+const TANGENT_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
+    array_stride: 52,
+    step_mode: gpu::VertexStepMode::Vertex,
+    attributes: &gpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Unorm8x4,
+        4 => Float32x4
+    ],
+}];
+
+const SKIN_TANGENT_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBufferLayout {
+    array_stride: 60,
+    step_mode: gpu::VertexStepMode::Vertex,
+    attributes: &gpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Unorm8x4,
+        4 => Uint8x4,
+        5 => Unorm8x4,
+        6 => Float32x4
+    ],
+}];
+
+pub(super) struct MaterialPipelinePair {
+    pub base: gpu::RenderPipeline,
+    pub skin: Option<gpu::RenderPipeline>,
+}
+
+struct TierMaterialSpec {
+    module: gpu::ShaderModule,
+    stage: MaterialStage,
+    vertex: String,
+    skin_vertex: Option<String>,
+    fragment: String,
+    lean: bool,
+    tangent: bool,
+    tier_variants: bool,
+}
 
 fn depth_state(write: bool, constant: i32, slope: f32) -> gpu::DepthStencilState {
     gpu::DepthStencilState {
@@ -85,6 +127,7 @@ pub(super) struct TierPipelines {
     pub mist_lean: Option<gpu::RenderPipeline>,
     pub skin_solid: Option<gpu::RenderPipeline>,
     pub skin_solid_cutout: Option<gpu::RenderPipeline>,
+    pub materials: Vec<Option<MaterialPipelinePair>>,
 }
 
 struct TierBuilder {
@@ -98,6 +141,7 @@ struct TierBuilder {
     skinning: bool,
     use_prepass: bool,
     use_cutout_prepass: bool,
+    materials: Vec<TierMaterialSpec>,
 }
 
 impl TierBuilder {
@@ -238,6 +282,89 @@ impl TierBuilder {
             skin_solid_cutout: (self.skinning && self.cutout_solid).then(|| {
                 make("skinSolidCutoutTier", "skinVertex", &SKIN_VBUF, "cutoutSolidFragment", false, solid_targets, cutout_depth())
             }),
+            materials: self
+                .materials
+                .iter()
+                .map(|m| {
+                    if !m.tier_variants {
+                        return None;
+                    }
+                    let targets = match m.stage {
+                        MaterialStage::Mist => mist_targets,
+                        MaterialStage::Solid | MaterialStage::Cutout => solid_targets,
+                    };
+                    let ds = match m.stage {
+                        MaterialStage::Mist => depth_state(false, 0, 0.0),
+                        MaterialStage::Cutout => cutout_depth(),
+                        MaterialStage::Solid => solid_depth(),
+                    };
+                    let constants: &[(&str, f64)] = if m.lean { &const_lean } else { &const_full };
+                    let vbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                        &TANGENT_VBUF
+                    } else {
+                        &STATIC_VBUF
+                    };
+                    let base = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                        label: Some("matTier"),
+                        layout: Some(&self.world_layout),
+                        vertex: gpu::VertexState {
+                            module: &m.module,
+                            entry_point: Some(&m.vertex),
+                            compilation_options: Default::default(),
+                            buffers: vbuf,
+                        },
+                        fragment: Some(gpu::FragmentState {
+                            module: &m.module,
+                            entry_point: Some(&m.fragment),
+                            compilation_options: gpu::PipelineCompilationOptions {
+                                constants,
+                                ..Default::default()
+                            },
+                            targets,
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: Some(ds.clone()),
+                        multisample: Default::default(),
+                        multiview: None,
+                        cache: None,
+                    });
+                    let skin = (self.skinning)
+                        .then(|| m.skin_vertex.as_deref())
+                        .flatten()
+                        .map(|sv| {
+                            let svbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                                &SKIN_TANGENT_VBUF
+                            } else {
+                                &SKIN_VBUF
+                            };
+                            device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                                label: Some("matSkinTier"),
+                                layout: Some(&self.world_layout),
+                                vertex: gpu::VertexState {
+                                    module: &m.module,
+                                    entry_point: Some(sv),
+                                    compilation_options: Default::default(),
+                                    buffers: svbuf,
+                                },
+                                fragment: Some(gpu::FragmentState {
+                                    module: &m.module,
+                                    entry_point: Some(&m.fragment),
+                                    compilation_options: gpu::PipelineCompilationOptions {
+                                        constants,
+                                        ..Default::default()
+                                    },
+                                    targets,
+                                }),
+                                primitive: Default::default(),
+                                depth_stencil: Some(ds),
+                                multisample: Default::default(),
+                                multiview: None,
+                                cache: None,
+                            })
+                        });
+                    Some(MaterialPipelinePair { base, skin })
+                })
+                .collect(),
         }
     }
 }
@@ -286,6 +413,7 @@ pub(super) struct StudioPipelines {
     pub gi_pipe: Option<gpu::RenderPipeline>,
     pub resolve: Option<gpu::RenderPipeline>,
     pub lens: gpu::RenderPipeline,
+    pub materials: Vec<MaterialPipelinePair>,
     tier_builder: Option<Arc<TierBuilder>>,
     tier_pipes: Arc<Mutex<[Option<Arc<TierPipelines>>; 3]>>,
     tier_started: [AtomicBool; 3],
@@ -1369,6 +1497,115 @@ impl StudioPipelines {
                 skin_lamp_depth.push(take(slot)?);
             }
         }
+        let mut mat_pipelines = Vec::with_capacity(shaders.materials.len());
+        let mut tier_mats = Vec::with_capacity(shaders.materials.len());
+        for m in &shaders.materials {
+            if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let mat_mod_opt = m.wgsl.as_deref().map(|src| {
+                device.create_shader_module(gpu::ShaderModuleDescriptor {
+                    label: Some(&m.name),
+                    source: gpu::ShaderSource::Wgsl(src.into()),
+                })
+            });
+            let mat_mod = mat_mod_opt.as_ref().unwrap_or(&module);
+            let mat_targets = match m.stage {
+                MaterialStage::Mist => mist_targets,
+                MaterialStage::Solid | MaterialStage::Cutout => solid_targets,
+            };
+            let mat_ds = match m.stage {
+                MaterialStage::Mist => depth_state(false, 0, 0.0),
+                MaterialStage::Cutout => cutout_depth(),
+                MaterialStage::Solid => solid_depth(),
+            };
+            let mat_consts: &[(&str, f64)] = if m.lean { &LEAN_CONST } else { &[] };
+            let vbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                &TANGENT_VBUF
+            } else {
+                &STATIC_VBUF
+            };
+            let vs = m.vertex.as_deref().unwrap_or("vertex");
+            let base = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                label: Some(&m.name),
+                layout: Some(&world_layout),
+                vertex: gpu::VertexState {
+                    module: mat_mod,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: vbuf,
+                },
+                fragment: Some(gpu::FragmentState {
+                    module: mat_mod,
+                    entry_point: Some(&m.fragment),
+                    compilation_options: gpu::PipelineCompilationOptions {
+                        constants: mat_consts,
+                        ..Default::default()
+                    },
+                    targets: mat_targets,
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(mat_ds.clone()),
+                multisample: Default::default(),
+                multiview: None,
+                cache: pipeline_cache,
+            });
+            let skin = if skin_layouts.is_some() {
+                m.skin_vertex.as_deref().map(|sv| {
+                    let svbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                        &SKIN_TANGENT_VBUF
+                    } else {
+                        &SKIN_VBUF
+                    };
+                    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                        label: Some(&m.name),
+                        layout: Some(&world_layout),
+                        vertex: gpu::VertexState {
+                            module: mat_mod,
+                            entry_point: Some(sv),
+                            compilation_options: Default::default(),
+                            buffers: svbuf,
+                        },
+                        fragment: Some(gpu::FragmentState {
+                            module: mat_mod,
+                            entry_point: Some(&m.fragment),
+                            compilation_options: gpu::PipelineCompilationOptions {
+                                constants: mat_consts,
+                                ..Default::default()
+                            },
+                            targets: mat_targets,
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: Some(mat_ds),
+                        multisample: Default::default(),
+                        multiview: None,
+                        cache: pipeline_cache,
+                    })
+                })
+            } else {
+                None
+            };
+            mat_pipelines.push(MaterialPipelinePair { base, skin });
+            if shaders.tier_variants || m.tier_variants {
+                tier_mats.push(TierMaterialSpec {
+                    module: mat_mod_opt.unwrap_or_else(|| {
+                        device.create_shader_module(gpu::ShaderModuleDescriptor {
+                            label: Some(&m.name),
+                            source: gpu::ShaderSource::Wgsl(shaders.world.as_str().into()),
+                        })
+                    }),
+                    stage: m.stage,
+                    vertex: vs.to_string(),
+                    skin_vertex: m.skin_vertex.clone(),
+                    fragment: m.fragment.clone(),
+                    lean: m.lean,
+                    tangent: m.tangent,
+                    tier_variants: m.tier_variants,
+                });
+            }
+        }
+        let has_tier_variants =
+            shaders.tier_variants || shaders.materials.iter().any(|m| m.tier_variants);
         Some(Self {
             material_layout,
             shadow_scene_layout,
@@ -1413,7 +1650,8 @@ impl StudioPipelines {
             gi_pipe: take(22),
             resolve: take(23),
             lens: take(24)?,
-            tier_builder: shaders.tier_variants.then(|| {
+            materials: mat_pipelines,
+            tier_builder: has_tier_variants.then(|| {
                 Arc::new(TierBuilder {
                     module,
                     world_layout,
@@ -1425,6 +1663,7 @@ impl StudioPipelines {
                     skinning: skin_layouts.is_some(),
                     use_prepass,
                     use_cutout_prepass,
+                    materials: tier_mats,
                 })
             }),
             tier_pipes: Arc::new(Mutex::new([None, None, None])),

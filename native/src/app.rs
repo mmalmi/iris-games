@@ -203,6 +203,7 @@ const INPUT_TEX_INDEXED: u32 = 1 << 7;
 pub const INPUT_SKIP_RENDER: u32 = 1 << 8;
 const INPUT_HUD_CLIP: u32 = 1 << 12;
 const INPUT_TEXT_INPUT: u32 = 1 << 13;
+const INPUT_MESH_TANGENT: u32 = 1 << 21;
 
 #[derive(Clone, Copy, Debug)]
 pub struct GamePermissions {
@@ -1461,7 +1462,8 @@ impl Player {
             | INPUT_TEX_INDEXED
             | INPUT_HUD_CLIP
             | INPUT_TEXT_INPUT
-            | INPUT_WORLD_TREE;
+            | INPUT_WORLD_TREE
+            | INPUT_MESH_TANGENT;
         if !self.multiplayer {
             flags &= !(1 << 4);
         }

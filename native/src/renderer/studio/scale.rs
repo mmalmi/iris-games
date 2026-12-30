@@ -227,10 +227,9 @@ impl RenderScale {
             self.base = fit(self.pixels);
             self.scale = self.base;
             self.ceiling = fit(self.max_pixels);
-            let floor_ref = self.pixels.min((1920 * 1080) as f64);
-            let ratio = |px: f64| (px.min(floor_ref) / floor_ref).sqrt();
-            self.floor = fit(floor_ref) * ratio(self.min_pixels);
-            self.soft_floor = fit(floor_ref) * ratio(self.soft_pixels);
+            // Respect absolute pixel floors so small windows never blur below min_pixels.
+            self.floor = fit(self.min_pixels).min(self.base);
+            self.soft_floor = fit(self.soft_pixels).min(self.base);
             self.level = 0;
             self.recover_windows = 6;
             self.boost_windows = 16;

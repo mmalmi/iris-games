@@ -5,7 +5,7 @@ import { HashTree, MemoryStore, nhashEncode } from '@hashtree/core'
 import { parseItem, limits, type Format } from '../src/items/catalog.ts'
 import { parseCollection } from '../src/items/collections.ts'
 import { renderSize } from '../src/items/preview.ts'
-import { convertGlb, GLB_LIMIT, MODEL_LIMIT } from '../src/items/glb.ts'
+import { convertGlb, convertRichGlb, GLB_LIMIT, MODEL_LIMIT } from '../src/items/glb.ts'
 
 async function bounded(path: string, limit: number) {
   const info = await stat(path)
@@ -13,11 +13,14 @@ async function bounded(path: string, limit: number) {
   return readFile(path)
 }
 
-export async function convert(path: string, out: string, metres?: number) {
-  const bytes = convertGlb(await bounded(path, GLB_LIMIT), parse(path).name, metres)
+export async function convert(path: string, out: string, metres?: number, rich = false) {
+  const raw = await bounded(path, GLB_LIMIT)
+  const bytes = rich ? convertRichGlb(raw, parse(path).name, metres) : convertGlb(raw, parse(path).name, metres)
   await writeFile(out, bytes, { flag: 'wx' })
   console.log(
-    bytes.length + ' bytes' + (bytes.length > MODEL_LIMIT ? ' · too large for the in-game picker' : ''),
+    bytes.length +
+      ' bytes' +
+      (rich ? ' (IMD3)' : bytes.length > MODEL_LIMIT ? ' · too large for the in-game picker' : ''),
   )
 }
 

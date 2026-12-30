@@ -120,11 +120,10 @@ export class RenderScale {
       const fit = (pixels: number) => Math.min(1, Math.sqrt(pixels / (w * h)))
       this.base = this.scale = fit(this.pixels)
       this.ceiling = fit(this.maxPixels)
-      const floorRef = Math.min(this.pixels, 1920 * 1080)
-      const ratio = (pixels: number) => Math.sqrt(Math.min(pixels, floorRef) / floorRef)
-      // Desktop reaches 720p HD (1280x720, 4x fewer pixels than 1440p); touch reaches 360k px while HUD stays native.
-      this.floor = fit(floorRef) * ratio(this.minPixels)
-      this.softFloor = fit(floorRef) * ratio(this.softPixels)
+      // Respect the absolute pixel floor directly so small windows (<= 720p desktop / <= 360k mobile)
+      // never downscale below minPixels into coarse blur, while large displays still shed to 720p/360k.
+      this.floor = Math.min(this.base, fit(this.minPixels))
+      this.softFloor = Math.min(this.base, fit(this.softPixels))
       this.level = 0
       this.recoverWindows = 6
       this.boostWindows = 16

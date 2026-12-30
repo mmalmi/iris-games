@@ -12,6 +12,9 @@ export const DRAW_BYTES = 80
 export const AUDIO_BYTES = 20
 export const VERTEX_BYTES = 36
 export const SKINNED_VERTEX_BYTES = 44
+export const TANGENT_VERTEX_BYTES = 52
+export const SKINNED_TANGENT_VERTEX_BYTES = 60
+export const MAX_MATERIAL_SHADERS = 15
 export const DEFAULT_GPU_UNIFORMS = 4096
 // Exact 64 KiB WebGPU minimum maxUniformBufferBindingSize minus the 80 B host header.
 export const MAX_GPU_UNIFORMS = 65456
@@ -97,6 +100,9 @@ export const MESH_UNLIT = 1 << 2
 export const MESH_DOUBLE_SIDED = 1 << 3
 export const MESH_LINES = 1 << 4
 export const MESH_SKINNED = 1 << 5
+export const MESH_TANGENT = 1 << 6
+export const MESH_MATERIAL_SHIFT = 8
+export const MESH_MATERIAL_MASK = 0xf << MESH_MATERIAL_SHIFT
 
 export const DRAW_TRANSLUCENT = 1 << 0
 export const DRAW_UNLIT = 1 << 1
@@ -106,11 +112,34 @@ export const DRAW_ALPHA_CUTOUT = 1 << 4
 export const DRAW_LINES = 1 << 5
 export const DRAW_ALT_SOLID = 1 << 6
 export const DRAW_LEAN = 1 << 7
+export const DRAW_MATERIAL_SHIFT = 16
+export const DRAW_MATERIAL_MASK = 0xf << DRAW_MATERIAL_SHIFT
 
 export const TEX_NEAREST = 1 << 0
 export const TEX_REPEAT = 1 << 1
 export const TEX_MIPMAP = 1 << 2
 export const TEX_INDEXED = 1 << 3
+export const TEX_BC7 = 1 << 4
+export const TEX_ASTC_4X4 = 1 << 5
+export const TEX_BC3 = 1 << 6
+export const TEX_COMPRESSED_MASK = TEX_BC7 | TEX_ASTC_4X4 | TEX_BC3
+
+export function vertexStride(flags: number): number {
+  return VERTEX_BYTES + ((flags & MESH_SKINNED) !== 0 ? 8 : 0) + ((flags & MESH_TANGENT) !== 0 ? 16 : 0)
+}
+
+export function compressedTextureBytes(width: number, height: number, mipmap: boolean): number {
+  let total = 0
+  let w = width
+  let h = height
+  const levels = mipmap ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
+  for (let i = 0; i < levels; i++) {
+    total += Math.ceil(w / 4) * Math.ceil(h / 4) * 16
+    w = Math.max(1, w >> 1)
+    h = Math.max(1, h >> 1)
+  }
+  return total
+}
 
 export const HUD_RECT = 1
 export const HUD_SPRITE = 2
@@ -142,6 +171,9 @@ export const INPUT_WORLD_TREE = 1 << 15
 export const INPUT_TOUCH_POINTS = 1 << 16
 export const INPUT_PUBLIC_WORLDS = 1 << 17
 export const INPUT_MANY_REQUESTS = 1 << 18
+export const INPUT_TEX_BC = 1 << 19
+export const INPUT_TEX_ASTC = 1 << 20
+export const INPUT_MESH_TANGENT = 1 << 21
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
@@ -1024,7 +1056,7 @@ export function readMeshOps(
       if (vertexCount > MAX_VERTICES_PER_MESH || indexCount > MAX_INDICES_PER_MESH) {
         throw Error('Mesh geometry exceeds limit')
       }
-      const stride = (flags & MESH_SKINNED) !== 0 ? SKINNED_VERTEX_BYTES : VERTEX_BYTES
+      const stride = vertexStride(flags)
       const vBytes = vertexCount * stride
       checkSlice(view.byteLength, vertexPtr, vBytes, 4)
       const vertices = takeReusableBuffer(pool, vBytes)
@@ -1073,6 +1105,9 @@ export function readTexOps(
     const flags = view.getUint32(ptr + offset + 8, true)
     const rgbaPtr = view.getUint32(ptr + offset + 12, true)
     const indexed = (flags & TEX_INDEXED) !== 0
+    const compBits = flags & TEX_COMPRESSED_MASK
+    const compressed = compBits !== 0
+    const singleComp = (compBits & (compBits - 1)) === 0
     if (
       op !== TEX_OP_UPLOAD ||
       texId === 0 ||
@@ -1081,11 +1116,16 @@ export function readTexOps(
       height === 0 ||
       width > MAX_TEXTURE_DIM ||
       height > MAX_TEXTURE_DIM ||
-      (indexed && ((flags & TEX_NEAREST) === 0 || (flags & TEX_MIPMAP) !== 0))
+      (indexed && (compressed || (flags & TEX_NEAREST) === 0 || (flags & TEX_MIPMAP) !== 0)) ||
+      (compressed && (!singleComp || width < 4 || height < 4 || (width & 3) !== 0 || (height & 3) !== 0))
     ) {
       throw Error('Invalid texture upload')
     }
-    const byteLen = indexed ? 1024 + width * height : width * height * 4
+    const byteLen = indexed
+      ? 1024 + width * height
+      : compressed
+        ? compressedTextureBytes(width, height, (flags & TEX_MIPMAP) !== 0)
+        : width * height * 4
     checkSlice(view.byteLength, rgbaPtr, byteLen, 1)
     const rgba = takePooledBuffer(pool, byteLen)
     new Uint8Array(rgba).set(bytes.subarray(rgbaPtr, rgbaPtr + byteLen))

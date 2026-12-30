@@ -1,5 +1,6 @@
 // Compile the exact browser WGSL with the native player's wgpu version.
-// This catches shader portability regressions before adding a native pass.
+// This catches shader portability regressions and reports per-pipeline compile times.
+use std::time::Instant;
 use wgpu::*;
 
 fn main() {
@@ -9,6 +10,7 @@ fn main() {
         .expect("GPU device");
     device.push_error_scope(ErrorFilter::Validation);
     let directory = std::path::PathBuf::from(std::env::args_os().nth(1).expect("shader directory"));
+    let print_timings = std::env::args().any(|a| a == "--timings");
     let shader = |file: &str| {
         let source = std::fs::read_to_string(directory.join(file)).expect("read game shader");
         iris_games::runtime::lighting::bounded_shader(&source)
@@ -27,6 +29,8 @@ fn main() {
         step_mode: VertexStepMode::Vertex,
         attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
     }];
+    let total_t0 = Instant::now();
+    let mut slowest = (String::new(), 0.0f64);
     for (vs, fs, format) in [
         ("shadow", None, TextureFormat::Rgba16Float),
         ("localShadow", None, TextureFormat::Rgba16Float),
@@ -109,6 +113,7 @@ fn main() {
         } else {
             &targets_single
         };
+        let p_t0 = Instant::now();
         let _pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some(fs.unwrap_or(vs)),
             layout: None,
@@ -140,12 +145,22 @@ fn main() {
             multiview: None,
             cache: None,
         });
+        let p_ms = p_t0.elapsed().as_secs_f64() * 1000.0;
+        if p_ms > slowest.1 {
+            slowest = (entry.to_string(), p_ms);
+        }
+        if print_timings {
+            println!("  {entry:24} {p_ms:6.1} ms");
+        }
     }
     if let Some(error) = pollster::block_on(device.pop_error_scope()) {
         panic!("{error}");
     }
+    let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
     println!(
-        "WGSL pipelines validated on {:?}",
-        adapter.get_info().backend
+        "WGSL pipelines validated on {:?} ({total_ms:.1} ms total, slowest: {} {:.1} ms)",
+        adapter.get_info().backend,
+        slowest.0,
+        slowest.1
     );
 }

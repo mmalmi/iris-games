@@ -5,16 +5,27 @@ import {
   DRAW_ALPHA_CUTOUT,
   DRAW_ALT_SOLID,
   DRAW_LEAN,
+  DRAW_MATERIAL_SHIFT,
   MAX_DRAWS,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
   MAX_GPU_UNIFORMS,
   MESH_ALPHA_CUTOUT,
+  MESH_MATERIAL_SHIFT,
   MESH_SKINNED,
+  MESH_TANGENT,
   SCENE_GPU_TIER_SHIFT,
   SCENE_RES_SHIFT,
+  SKINNED_TANGENT_VERTEX_BYTES,
   SKINNED_VERTEX_BYTES,
+  TANGENT_VERTEX_BYTES,
+  TEX_ASTC_4X4,
+  TEX_BC3,
+  TEX_BC7,
+  TEX_COMPRESSED_MASK,
+  TEX_MIPMAP,
   VERTEX_BYTES,
+  vertexStride,
 } from '../abi.ts'
 import { RES_MODE_NATIVE, RenderScale } from './scale.ts'
 
@@ -96,7 +107,23 @@ const makeItem = () => ({
   lamp: false,
   skinned: false,
   lean: false,
+  tangent: false,
+  matSlot: 0,
 })
+
+const GPU_PASS_NAMES = [
+  'shadow',
+  'localShadow',
+  'lampShadow',
+  'mirror',
+  'prepass',
+  'world',
+  'radiance',
+  'gi',
+  'resolve',
+  'lens',
+]
+const GPU_PASS_COUNT = GPU_PASS_NAMES.length
 
 export class Studio {
   constructor(device, canvas, shaders, options = {}) {
@@ -274,6 +301,139 @@ export class Studio {
     this.stagedBitmaps = new Map()
     this.warmup = Promise.resolve()
     this.onBgError = null
+    this.matSpecs = Array.isArray(shaders.materials) ? shaders.materials : []
+    this.matPipes = this.matSpecs.map(() => ({ base: null, skin: null }))
+    this.hasBc = device.features.has('texture-compression-bc')
+    this.hasAstc = device.features.has('texture-compression-astc')
+    this.pipelinesCompiled = 0
+    this.pipelineCompileMs = 0
+    this.maxPipelineCompileMs = 0
+    this.lastPipelines = []
+    this.profilingEnabled = false
+    this.gpuFrameMs = 0
+    this.passMs = Object.fromEntries(GPU_PASS_NAMES.map((name) => [name, 0]))
+    this.tsUsedMask = 0
+    this.tsQuerySet = null
+    this.tsResolveBuf = null
+    this.tsReadBufs = []
+    this.tsReadPending = [false, false]
+    this.tsReadIdx = 0
+    if (device.features.has('timestamp-query')) {
+      try {
+        this.tsQuerySet = device.createQuerySet({ type: 'timestamp', count: GPU_PASS_COUNT * 2 })
+        this.tsResolveBuf = device.createBuffer({
+          size: GPU_PASS_COUNT * 16,
+          usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+        })
+        for (let i = 0; i < 2; i++) {
+          this.tsReadBufs.push(
+            device.createBuffer({
+              size: GPU_PASS_COUNT * 16,
+              usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+            }),
+          )
+        }
+      } catch {
+        this.tsQuerySet = null
+      }
+    }
+  }
+
+  setProfiling(enabled) {
+    this.profilingEnabled = Boolean(enabled)
+  }
+
+  passDescWithTs(baseDesc, passIndex) {
+    if (!this.profilingEnabled || !this.tsQuerySet) return baseDesc
+    this.tsUsedMask |= 1 << passIndex
+    return {
+      ...baseDesc,
+      timestampWrites: {
+        querySet: this.tsQuerySet,
+        beginningOfPassWriteIndex: passIndex * 2,
+        endOfPassWriteIndex: passIndex * 2 + 1,
+      },
+    }
+  }
+
+  finishTimestamps(encoder) {
+    if (!this.profilingEnabled || !this.tsQuerySet || !this.tsUsedMask) return
+    const idx = this.tsReadIdx
+    if (this.tsReadPending[idx]) return
+    const readBuf = this.tsReadBufs[idx]
+    if (!readBuf || readBuf.mapState !== 'unmapped') return
+    const mask = this.tsUsedMask
+    encoder.resolveQuerySet(this.tsQuerySet, 0, GPU_PASS_COUNT * 2, this.tsResolveBuf, 0)
+    encoder.copyBufferToBuffer(this.tsResolveBuf, 0, readBuf, 0, GPU_PASS_COUNT * 16)
+    this.tsReadIdx = idx ^ 1
+    this.tsReadPending[idx] = true
+    return { readBuf, idx, mask }
+  }
+
+  readBackTimestamps(pending) {
+    if (!pending) return
+    const { readBuf, idx, mask } = pending
+    readBuf
+      .mapAsync(GPUMapMode.READ)
+      .then(() => {
+        if (this.disposed) {
+          readBuf.unmap()
+          return
+        }
+        const raw = new BigInt64Array(readBuf.getMappedRange())
+        let total = 0
+        for (let p = 0; p < GPU_PASS_COUNT; p++) {
+          const name = GPU_PASS_NAMES[p]
+          if ((mask & (1 << p)) !== 0) {
+            const start = raw[p * 2]
+            const end = raw[p * 2 + 1]
+            const ms = end >= start ? Number(end - start) / 1e6 : 0
+            if (ms >= 0 && ms < 2000) {
+              const prev = this.passMs[name]
+              this.passMs[name] = prev > 0 ? prev * 0.8 + ms * 0.2 : ms
+              total += ms
+            }
+          } else {
+            this.passMs[name] *= 0.8
+          }
+        }
+        if (total > 0 && total < 2000) {
+          this.gpuFrameMs = this.gpuFrameMs > 0 ? this.gpuFrameMs * 0.8 + total * 0.2 : total
+        }
+        readBuf.unmap()
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.tsReadPending[idx] = false
+      })
+  }
+
+  recordCompile(label, ms) {
+    this.pipelinesCompiled++
+    this.pipelineCompileMs += ms
+    if (ms > this.maxPipelineCompileMs) this.maxPipelineCompileMs = ms
+    if (this.lastPipelines.length >= 16) this.lastPipelines.shift()
+    this.lastPipelines.push({ label, ms: Math.round(ms * 10) / 10 })
+  }
+
+  getProfileStats() {
+    const passes = {}
+    for (let i = 0; i < GPU_PASS_COUNT; i++) {
+      const name = GPU_PASS_NAMES[i]
+      passes[name] = Math.round(this.passMs[name] * 100) / 100
+    }
+    return {
+      gpuFrameMs: Math.round(this.gpuFrameMs * 100) / 100,
+      passes,
+      pipelinesCompiled: this.pipelinesCompiled,
+      pipelineCompileMs: Math.round(this.pipelineCompileMs * 10) / 10,
+      maxPipelineCompileMs: Math.round(this.maxPipelineCompileMs * 10) / 10,
+      lastPipelines: this.lastPipelines.slice(),
+      vramMeshBytes: this.meshBytes,
+      vramTexBytes: this.imageBytes,
+      compressedTextures: this.hasBc && this.hasAstc ? 'bc+astc' : this.hasBc ? 'bc' : this.hasAstc ? 'astc' : 'none',
+      timestampsSupported: Boolean(this.tsQuerySet),
+    }
   }
 
   dispose() {
@@ -281,6 +441,10 @@ export class Studio {
     this.stagedBitmaps.clear()
     this.tierPipes.clear()
     this.tierQueue.length = 0
+    this.tsQuerySet?.destroy()
+    this.tsResolveBuf?.destroy()
+    for (const b of this.tsReadBufs) b.destroy()
+    this.tsReadBufs.length = 0
   }
 
   tierPipe(name, tier, fallback, used = true, allowCompile = true) {
@@ -326,8 +490,10 @@ export class Studio {
           constants: { ...(base.fragment.constants || {}), MAX_TIER: next.tier },
         },
       }
+      const t0 = performance.now()
       this.createPipe(desc).then(
         (pipeline) => {
+          this.recordCompile(`${next.name}:T${next.tier}`, performance.now() - t0)
           if (!this.disposed) next.entry.pipe = pipeline
         },
         () => {
@@ -361,8 +527,10 @@ export class Studio {
     const entry = this.lazyPipes.get(key)
     if (!entry || entry.started || this.disposed) return
     entry.started = true
+    const t0 = performance.now()
     entry.promise = this.createPipe(entry.desc).then(
       (pipeline) => {
+        this.recordCompile(key, performance.now() - t0)
         if (!this.disposed) entry.assign(pipeline)
         return pipeline
       },
@@ -426,6 +594,30 @@ export class Studio {
           (fmt, shaderLocation) => ({
             shaderLocation,
             offset: [0, 12, 24, 32, 36, 40][shaderLocation],
+            format: fmt,
+          }),
+        ),
+      },
+    ]
+    const tangentBuffers = [
+      {
+        arrayStride: TANGENT_VERTEX_BYTES,
+        attributes: ['float32x3', 'float32x3', 'float32x2', 'unorm8x4', 'float32x4'].map(
+          (fmt, shaderLocation) => ({
+            shaderLocation,
+            offset: [0, 12, 24, 32, 36][shaderLocation],
+            format: fmt,
+          }),
+        ),
+      },
+    ]
+    const skinnedTangentBuffers = [
+      {
+        arrayStride: SKINNED_TANGENT_VERTEX_BYTES,
+        attributes: ['float32x3', 'float32x3', 'float32x2', 'unorm8x4', 'uint8x4', 'unorm8x4', 'float32x4'].map(
+          (fmt, shaderLocation) => ({
+            shaderLocation,
+            offset: [0, 12, 24, 32, 36, 40, 44][shaderLocation],
             format: fmt,
           }),
         ),
@@ -915,6 +1107,62 @@ export class Studio {
         },
       )
     }
+    // Optional named per-surface material pipelines (slots 1..=15).
+    for (let idx = 0; idx < this.matSpecs.length; idx++) {
+      const spec = this.matSpecs[idx]
+      const matMod = spec.wgsl ? d.createShaderModule({ code: spec.wgsl }) : module
+      const matKb = Math.max(1, ((spec.wgsl || world)?.length || 0) / 1024)
+      const matWeight = Math.max(0.5, Math.min(4, matKb / 16))
+      const matTargets = spec.stage === 'mist' ? mistTargets : solidTargets
+      const matDepth =
+        spec.stage === 'mist'
+          ? { ...depthStencil, depthWriteEnabled: false }
+          : spec.stage === 'cutout'
+            ? cutoutDepthStencil
+            : solidDepthStencil
+      const matConsts = spec.lean ? { LEAN: 1 } : undefined
+      const matStaticVert = {
+        module: matMod,
+        buffers: spec.tangent ? tangentBuffers : staticBuffers,
+        entryPoint: spec.vertex || 'vertex',
+      }
+      const baseDesc = {
+        layout,
+        vertex: matStaticVert,
+        fragment: {
+          module: matMod,
+          entryPoint: spec.fragment,
+          ...(matConsts ? { constants: matConsts } : {}),
+          targets: matTargets,
+        },
+        depthStencil: matDepth,
+      }
+      if (spec.tierVariants) this.tierDescs.set(`mat:${idx}`, baseDesc)
+      queuePipe(baseDesc, matWeight, (p) => {
+        this.matPipes[idx].base = p
+      })
+      if (skinning && spec.skinVertex) {
+        const skinDesc = {
+          layout,
+          vertex: {
+            module: matMod,
+            buffers: spec.tangent ? skinnedTangentBuffers : skinnedBuffers,
+            entryPoint: spec.skinVertex,
+          },
+          fragment: {
+            module: matMod,
+            entryPoint: spec.fragment,
+            ...(matConsts ? { constants: matConsts } : {}),
+            targets: matTargets,
+          },
+          depthStencil: matDepth,
+        }
+        if (spec.tierVariants) this.tierDescs.set(`matSkin:${idx}`, skinDesc)
+        queueBg(skinDesc, (p) => {
+          this.matPipes[idx].skin = p
+        })
+      }
+    }
     const queueFullscreen = (entryPoint, fmt, weight, assign) =>
       queuePipe(
         {
@@ -1013,14 +1261,17 @@ export class Studio {
     const totalCount = coreSpecs.length
     onProgress?.(0, totalWeight, { doneCount: 0, totalCount })
     await Promise.all(
-      coreSpecs.map(({ desc, weight, assign }) =>
-        createPipe(desc).then((pipeline) => {
+      coreSpecs.map(({ desc, weight, assign }) => {
+        const t0 = performance.now()
+        const label = desc.fragment?.entryPoint || desc.vertex?.entryPoint || 'pipe'
+        return createPipe(desc).then((pipeline) => {
+          this.recordCompile(label, performance.now() - t0)
           assign(pipeline)
           doneWeight += weight
           doneCount++
           onProgress?.(doneWeight, totalWeight, { doneCount, totalCount })
-        }),
-      ),
+        })
+      }),
     )
     if (!separateMirrorSky) this.mirrorSkyPipe = this.skyPipe
     this.bindShadowGroups()
@@ -1036,9 +1287,12 @@ export class Studio {
     // the core frame-1 pipelines resolve so orbit / startup renders without waiting on them.
     if (bgSpecs.length && !this.disposed) {
       this.warmup = Promise.all(
-        bgSpecs.map(({ desc, assign }) =>
-          createPipe(desc).then(
+        bgSpecs.map(({ desc, assign }) => {
+          const t0 = performance.now()
+          const label = desc.fragment?.entryPoint || desc.vertex?.entryPoint || 'pipe'
+          return createPipe(desc).then(
             (pipeline) => {
+              this.recordCompile(label, performance.now() - t0)
               if (!this.disposed) assign(pipeline)
               return pipeline
             },
@@ -1046,8 +1300,8 @@ export class Studio {
               if (!this.disposed) this.onBgError?.(err)
               return null
             },
-          ),
-        ),
+          )
+        }),
       )
     }
   }
@@ -1102,16 +1356,16 @@ export class Studio {
     if (this.mirrorFullView) this.bindWorldGroups(this.mirrorFullView)
   }
 
-  material(id, tex, mips = tex.mipLevelCount || 1) {
-    const old = this.assets.get(id)?.texture
-    if (old) {
-      this.imageBytes -= old.width * old.height * 4
-      old.destroy()
+  material(id, tex, mips = tex.mipLevelCount || 1, byteSize = tex.width * tex.height * 4, genMips = true, texFormat = format) {
+    const oldAsset = this.assets.get(id)
+    if (oldAsset?.texture) {
+      this.imageBytes -= oldAsset.byteSize ?? oldAsset.texture.width * oldAsset.texture.height * 4
+      oldAsset.texture.destroy()
     }
-    this.imageBytes += tex.width * tex.height * 4
+    this.imageBytes += byteSize
     if (this.imageBytes > this.textureBudget) throw Error('Texture budget exceeded')
     const view = tex.createView()
-    const mipSteps = mips > 1 ? this.chain(tex, this.copy) : null
+    const mipSteps = genMips && mips > 1 ? this.chain(tex, this.copy) : null
     let group
     if (this.shaders.auxTexture) {
       this.matPairs.clear()
@@ -1127,7 +1381,7 @@ export class Studio {
         [1, this.repeat],
       ])
     }
-    const asset = { texture: tex, view, group, mips, mipSteps }
+    const asset = { texture: tex, view, group, mips, mipSteps, byteSize, format: texFormat }
     this.assets.set(id, asset)
     return asset
   }
@@ -1152,6 +1406,51 @@ export class Studio {
   image(slot, source, batchEncoder) {
     this.stagedBitmaps.delete(slot)
     const { width: w, height: h } = source
+    const compBits = source.rgba ? (source.flags & TEX_COMPRESSED_MASK) : 0
+    if (compBits !== 0) {
+      let compFmt = null
+      if (compBits === TEX_BC7 && this.hasBc) compFmt = 'bc7-rgba-unorm'
+      else if (compBits === TEX_BC3 && this.hasBc) compFmt = 'bc3-rgba-unorm'
+      else if (compBits === TEX_ASTC_4X4 && this.hasAstc) compFmt = 'astc-4x4-unorm'
+      if (!compFmt) return
+      const wantsMip = Boolean(source.flags & TEX_MIPMAP)
+      const mips = wantsMip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
+      const raw = source.rgba instanceof Uint8Array ? source.rgba : new Uint8Array(source.rgba)
+      let asset = this.assets.get(slot)
+      if (
+        !asset ||
+        asset.format !== compFmt ||
+        asset.mips !== mips ||
+        asset.texture.width !== w ||
+        asset.texture.height !== h
+      ) {
+        const tex = this.device.createTexture({
+          size: [w, h],
+          format: compFmt,
+          mipLevelCount: mips,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+        })
+        asset = this.material(slot, tex, mips, raw.byteLength, false, compFmt)
+      }
+      let offset = 0
+      let mw = w
+      let mh = h
+      for (let level = 0; level < mips; level++) {
+        const bw = Math.ceil(mw / 4)
+        const bh = Math.ceil(mh / 4)
+        const levelBytes = bw * bh * 16
+        this.device.queue.writeTexture(
+          { texture: asset.texture, mipLevel: level },
+          raw.subarray(offset, offset + levelBytes),
+          { bytesPerRow: bw * 16, rowsPerImage: bh },
+          [bw * 4, bh * 4],
+        )
+        offset += levelBytes
+        mw = Math.max(1, mw >> 1)
+        mh = Math.max(1, mh >> 1)
+      }
+      return
+    }
     // Evicting an unused 2D-only slot with a 1x1 transparent placeholder needs no 3D GPU texture.
     if (
       source.rgba &&
@@ -1166,7 +1465,7 @@ export class Studio {
     const wantsMip = !source.rgba || Boolean(source.flags & 4)
     const mips = wantsMip ? 1 + Math.floor(Math.log2(Math.max(w, h))) : 1
     let asset = this.assets.get(slot)
-    if (!asset || asset.mips !== mips || asset.texture.width !== w || asset.texture.height !== h) {
+    if (!asset || asset.format !== format || asset.mips !== mips || asset.texture.width !== w || asset.texture.height !== h) {
       const tex = this.texture(w, h, format, mips)
       asset = this.material(slot, tex, mips)
     }
@@ -1207,7 +1506,7 @@ export class Studio {
       }
       return
     }
-    const stride = m.flags & MESH_SKINNED ? SKINNED_VERTEX_BYTES : VERTEX_BYTES
+    const stride = vertexStride(m.flags)
     const vLen = m.vertexCount * stride
     const iLen = m.indexCount * 4
     const count = m.indexCount || m.vertexCount
@@ -1426,7 +1725,19 @@ export class Studio {
     this.mirrorClear = false
   }
 
-  batch(pass, pipeline, group, items, textured, fallbackGroup, skinPipeline = null, skinGroup = group, lazySkinKey = null, leanPipeline = null) {
+  batch(
+    pass,
+    pipeline,
+    group,
+    items,
+    textured,
+    fallbackGroup,
+    skinPipeline = null,
+    skinGroup = group,
+    lazySkinKey = null,
+    leanPipeline = null,
+    matResolved = null,
+  ) {
     const n = items.length
     if (!n) return
     const isField = pipeline !== null && pipeline === this.field
@@ -1436,8 +1747,17 @@ export class Studio {
     let lastMesh = null
     for (let i = 0; i < n; ) {
       const first = items[i]
-      const { mesh, material, aux, k, skinned, lean } = first
-      const pipe = skinned ? skinPipeline : lean && leanPipeline ? leanPipeline : pipeline
+      const { mesh, material, aux, k, skinned, lean, matSlot } = first
+      const named = matSlot > 0 && matResolved ? matResolved[matSlot - 1] : null
+      const pipe = named
+        ? skinned
+          ? named.skin || skinPipeline
+          : named.base || pipeline
+        : skinned
+          ? skinPipeline
+          : lean && leanPipeline
+            ? leanPipeline
+            : pipeline
       const grp = skinned ? skinGroup : group
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
       let end = i + 1
@@ -1470,7 +1790,8 @@ export class Studio {
         end < n &&
         items[end].mesh === mesh &&
         items[end].skinned === skinned &&
-        (!leanPipeline || items[end].lean === lean) &&
+        items[end].matSlot === matSlot &&
+        (!leanPipeline || matSlot > 0 || items[end].lean === lean) &&
         (!textured || (((items[end].material & 0x3ff) << 10) | (items[end].aux & 0x3ff)) === matKey) &&
         items[end].k === k + (end - i)
       ) {
@@ -1619,8 +1940,18 @@ export class Studio {
       // solid shadow casters first and cutout casters second for instanced shadow passes.
       // Shift by 18 bits (0x40000) so id == MAX_MESHES (32768) * 4 = 0x20000 never collides with aux.
       const lean = !skinned && (flags & DRAW_LEAN) !== 0
+      const tangent = (mesh.flags & MESH_TANGENT) !== 0
+      const rawMatSlot =
+        ((mesh.flags >>> MESH_MATERIAL_SHIFT) & 0xf) || (!skinned ? (flags >>> DRAW_MATERIAL_SHIFT) & 0xf : 0)
+      const matSlot = rawMatSlot > 0 && rawMatSlot <= this.matSpecs.length ? rawMatSlot : 0
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
-      const key = (skinned ? 0x8000000000 : lean ? 0x4000000000 : 0) + matKey * 0x40000 + id * 4 + shadowOrder
+      const key =
+        (tangent ? 0x100000000000 : 0) +
+        matSlot * 0x10000000000 +
+        (skinned ? 0x8000000000 : lean ? 0x4000000000 : 0) +
+        matKey * 0x40000 +
+        id * 4 +
+        shadowOrder
       const item = pool[k]
       item.mesh = mesh
       item.material = material
@@ -1637,8 +1968,21 @@ export class Studio {
       item.lamp = (flags & 32768) !== 0
       item.skinned = skinned
       item.lean = lean
+      item.tangent = tangent
+      item.matSlot = matSlot
       if (overlay) overlays.push(item)
-      else if (alpha) mist.push(item)
+      else if (matSlot > 0 && !mirrored && !(flags & 256) && !(flags & 16384)) {
+        const stage = this.matSpecs[matSlot - 1].stage
+        if (stage === 'mist') {
+          mist.push(item)
+        } else if (stage === 'cutout') {
+          if (worldCutout.length && worldCutout[worldCutout.length - 1].key > key) worldCutoutUnsorted = true
+          worldCutout.push(item)
+        } else {
+          if (world.length && world[world.length - 1].key > key) worldUnsorted = true
+          world.push(item)
+        }
+      } else if (alpha) mist.push(item)
       else if (mirrored) {
         if (flags & 256) mirrorSky.push(item)
         else {
@@ -1773,10 +2117,11 @@ export class Studio {
     if (slot > 0) this.device.queue.writeBuffer(this.drawBuffer, 0, this.draws, 0, slot * 96)
     this.lastDraws = slot
     this.lastDrawCalls = 0
+    this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
     const fallbackGroup = this.assets.get(0).group
     if (shadows.length || cutouts.length || !this.shadowClear) {
-      const pass = encoder.beginRenderPass(this.shadowPassDesc)
+      const pass = encoder.beginRenderPass(this.passDescWithTs(this.shadowPassDesc, 0))
       this.batch(pass, this.depth, this.depthGroup, shadows, false, fallbackGroup, this.skinDepth, this.skinDepthGroup)
       if (cutouts.length && this.cutout) {
         this.batch(
@@ -1797,7 +2142,7 @@ export class Studio {
     if (this.spot && (spotShadows.length || !this.spotClear)) {
       // Re-render every non-empty frame: shaders project `localShadow` from live
       // `scene.cameraPos` and uniforms, so skipping frames desyncs depth from sampling.
-      const pass = encoder.beginRenderPass(this.spotPassDesc)
+      const pass = encoder.beginRenderPass(this.passDescWithTs(this.spotPassDesc, 1))
       this.batch(pass, this.spot, this.spotGroup, spotShadows, false, fallbackGroup, this.skinSpot, this.skinDepthGroup)
       pass.end()
       this.spotClear = spotShadows.length === 0
@@ -1805,7 +2150,7 @@ export class Studio {
     if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows
       if (lampItems.length || !this.lampClear) {
-        const pass = encoder.beginRenderPass(this.lampPassDesc)
+        const pass = encoder.beginRenderPass(this.passDescWithTs(this.lampPassDesc, 2))
         for (let k = 0; k < this.lamps; k++) {
           if (!this.lampDepth[k]) continue
           if (this.lamps > 1) {
@@ -1833,7 +2178,7 @@ export class Studio {
     if (this.mirrorSolid) {
       const hasMirror = mirror.length > 0 || mirrorSky.length > 0
       if (hasMirror || !this.mirrorClear) {
-        const pass = encoder.beginRenderPass(this.mirrorPassDesc)
+        const pass = encoder.beginRenderPass(this.passDescWithTs(this.mirrorPassDesc, 3))
         this.batch(
           pass,
           this.mirrorSolid,
@@ -1855,7 +2200,7 @@ export class Studio {
     }
     const cutoutReady = !this.shaders.cutoutPrepass || Boolean(this.cutoutPrepass && this.solidCutout)
     if (this.prepass && this.prepassDesc) {
-      const zPass = encoder.beginRenderPass(this.prepassDesc)
+      const zPass = encoder.beginRenderPass(this.passDescWithTs(this.prepassDesc, 4))
       zPass.setViewport(0, 0, this.w, this.h, 0.02, 1)
       const skinPre = this.skinSolid ? this.skinPrepass : null
       this.batch(zPass, this.prepass, this.world, world, false, fallbackGroup, skinPre, this.world)
@@ -1928,15 +2273,21 @@ export class Studio {
     const solidLeanPipe = this.tierPipe('solidLean', tier, this.solidLean, hasWorldLean, allowSolidTier)
     const skinSolidPipe = this.tierPipe('skinSolid', tier, this.skinSolid, hasWorldSkin, allowSolidTier)
     const skinSolidCutoutPipe = this.tierPipe('skinSolidCutout', tier, this.skinSolidCutout, hasCutSkin, allowSolidTier)
-    const pass = encoder.beginRenderPass(this.worldPassDesc)
+    const matResolved = this.matPipes.length
+      ? this.matPipes.map((mp, idx) => ({
+          base: this.tierPipe(`mat:${idx}`, tier, mp.base, true, allowTierCompile),
+          skin: mp.skin ? this.tierPipe(`matSkin:${idx}`, tier, mp.skin, true, allowTierCompile) : null,
+        }))
+      : null
+    const pass = encoder.beginRenderPass(this.passDescWithTs(this.worldPassDesc, 5))
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.
     pass.setViewport(0, 0, this.w, this.h, 0.02, 1)
-    if (this.prepass && worldCutout.length && this.solidCutout && cutoutReady) {
+    if (this.prepass && worldCutout.length && (this.solidCutout || matResolved) && cutoutReady) {
       const skinCut = !this.shaders.cutoutPrepass || this.skinCutoutPrepass ? skinSolidCutoutPipe : null
       this.batch(
         pass,
-        solidCutoutPipe,
+        solidCutoutPipe || solidPipe,
         this.world,
         worldCutout,
         true,
@@ -1945,16 +2296,29 @@ export class Studio {
         this.world,
         null,
         solidCutoutLeanPipe,
+        matResolved,
       )
     }
-    this.batch(pass, solidPipe, this.world, world, true, fallbackGroup, skinSolidPipe, this.world, null, solidLeanPipe)
+    this.batch(
+      pass,
+      solidPipe,
+      this.world,
+      world,
+      true,
+      fallbackGroup,
+      skinSolidPipe,
+      this.world,
+      null,
+      solidLeanPipe,
+      matResolved,
+    )
     if (altWorld.length && this.altSolid) {
       this.batch(pass, altSolidPipe, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', altSolidLeanPipe)
     }
     if (!this.prepass && worldCutout.length) {
       this.batch(
         pass,
-        solidCutoutPipe,
+        solidCutoutPipe || solidPipe,
         this.world,
         worldCutout,
         true,
@@ -1963,38 +2327,53 @@ export class Studio {
         this.world,
         null,
         solidCutoutLeanPipe,
+        matResolved,
       )
     }
     this.batch(pass, this.field, this.world, fields, true, fallbackGroup)
     this.batch(pass, this.skyPipe, this.world, sky, true, fallbackGroup, null, this.world, null, this.skyLean)
-    this.batch(pass, mistPipe, this.world, mist, true, fallbackGroup, this.skinMist, this.world, 'skinMist', mistLeanPipe)
+    this.batch(
+      pass,
+      mistPipe,
+      this.world,
+      mist,
+      true,
+      fallbackGroup,
+      this.skinMist,
+      this.world,
+      'skinMist',
+      mistLeanPipe,
+      matResolved,
+    )
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)
       this.batch(pass, solidPipe, this.world, overlays, true, fallbackGroup, skinSolidPipe, this.world)
     }
     pass.end()
     if (this.radMip0PassDesc) {
-      this.screenPass(encoder, this.tentLight, this.radMip0PassDesc, this.radianceGroup)
+      this.screenPass(encoder, this.tentLight, this.passDescWithTs(this.radMip0PassDesc, 6), this.radianceGroup)
       this.downsample(encoder, this.radianceSteps)
     }
     if (this.resolve) {
       const cur = this.histIdx
       if (this.giPipe) {
-        this.screenPass(encoder, this.giPipe, this.giPassDesc, this.giGroups[cur])
+        this.screenPass(encoder, this.giPipe, this.passDescWithTs(this.giPassDesc, 7), this.giGroups[cur])
       }
-      this.screenPass(encoder, this.resolve, this.resolvePassDescs[cur], this.resolveGroups[cur])
+      this.screenPass(encoder, this.resolve, this.passDescWithTs(this.resolvePassDescs[cur], 8), this.resolveGroups[cur])
       this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroups[cur])
       this.downsample(encoder, this.blurSteps)
       this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
-      this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroups[cur])
+      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 9), this.finalGroups[cur])
       this.histIdx = cur ^ 1
     } else {
       this.screenPass(encoder, this.bright, this.brightPassDesc, this.lightGroup)
       this.downsample(encoder, this.blurSteps)
       this.lensColorAtt.view = this.ctx.getCurrentTexture().createView()
-      this.screenPass(encoder, this.lens, this.lensPassDesc, this.finalGroup)
+      this.screenPass(encoder, this.lens, this.passDescWithTs(this.lensPassDesc, 9), this.finalGroup)
     }
+    const tsPending = this.finishTimestamps(encoder)
     this.device.queue.submit([encoder.finish()])
+    this.readBackTimestamps(tsPending)
     const onDone = this.device.queue.onSubmittedWorkDone
     if (typeof onDone === 'function') {
       this.inFlight++

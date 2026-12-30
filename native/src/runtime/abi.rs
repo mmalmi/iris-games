@@ -82,7 +82,9 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
                     texture < 1024 && vc <= 1048576 && ic <= 3145728,
                     "Invalid mesh upload"
                 );
-                let stride = if flags & 32 != 0 { 44 } else { 36 };
+                let stride = 36
+                    + if flags & 32 != 0 { 8 } else { 0 }
+                    + if flags & 64 != 0 { 16 } else { 0 };
                 let vlen = vc as usize * stride;
                 take_budget(&mut budget, vlen)?;
                 let vertices = frame.copy_buf(span(mem, vp, vlen, 4)?);
@@ -113,18 +115,30 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
     const TEX_NEAREST: u32 = 1 << 0;
     const TEX_MIPMAP: u32 = 1 << 2;
     const TEX_INDEXED: u32 = 1 << 3;
+    const TEX_BC7: u32 = 1 << 4;
+    const TEX_ASTC_4X4: u32 = 1 << 5;
+    const TEX_BC3: u32 = 1 << 6;
+    const TEX_COMPRESSED_MASK: u32 = TEX_BC7 | TEX_ASTC_4X4 | TEX_BC3;
     let mut ops = span(mem, h[6], h[7] as usize, 4)?;
     while !ops.is_empty() {
         ensure!(frame.textures.len() < 1024, "Too many texture uploads");
         let [op, size, flags, ptr] = words(take(&mut ops, 16)?);
         let (id, width, height) = (op >> 16, size & 0xffff, size >> 16);
         let indexed = flags & TEX_INDEXED != 0;
+        let comp_bits = flags & TEX_COMPRESSED_MASK;
+        let compressed = comp_bits != 0;
         ensure!(
             op & 0xffff == 1
                 && (1..1024).contains(&id)
                 && (1..=8192).contains(&width)
                 && (1..=8192).contains(&height)
-                && (!indexed || (flags & TEX_NEAREST != 0 && flags & TEX_MIPMAP == 0)),
+                && (!indexed || (!compressed && flags & TEX_NEAREST != 0 && flags & TEX_MIPMAP == 0))
+                && (!compressed
+                    || (comp_bits.is_power_of_two()
+                        && width >= 4
+                        && height >= 4
+                        && width.is_multiple_of(4)
+                        && height.is_multiple_of(4))),
             "Invalid texture upload"
         );
         let (out_flags, rgba) = if indexed {
@@ -133,6 +147,10 @@ pub(super) fn decode_into(mem: &[u8], base: usize, flags: u32, frame: &mut Frame
             take_budget(&mut budget, raw_len)?;
             let src = span(mem, ptr, raw_len, 1)?;
             (flags, frame.copy_buf(src))
+        } else if compressed {
+            let comp_len = crate::renderer::image::compressed_bytes(width, height, flags & TEX_MIPMAP != 0);
+            take_budget(&mut budget, comp_len)?;
+            (flags, frame.copy_buf(span(mem, ptr, comp_len, 1)?))
         } else {
             let rgba_len = (width * height * 4) as usize;
             take_budget(&mut budget, rgba_len)?;

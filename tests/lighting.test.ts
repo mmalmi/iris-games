@@ -183,8 +183,10 @@ test('desktop boosts to 4K only with headroom, drops 4K above 18 ms, and keeps a
   assert.ok(after19[0] < 3840, `expected 19 ms frames to shed 4K boost, got ${after19}`)
   // Under sustained heavy pressure, floor reaches crisp 720p HD (1280x720, 4x fewer pixels than 1440p).
   assert.deepEqual(run(3840, 2160, 36, 400), [1280, 720])
-  // A slow docked preview must not leave the full-size view blurry.
-  assert.deepEqual(run(400, 225, 50, 120), [267, 150])
+  // Small windows (<= 720p) never degrade below native crispness even under load, and resizing resets DRS cleanly.
+  assert.deepEqual(run(1280, 720, 50, 120), [1280, 720])
+  assert.deepEqual(run(400, 225, 50, 120), [400, 225])
+  assert.deepEqual(run(1920, 1080, 50, 120), [1280, 720])
   assert.deepEqual(run(2560, 1440), [2560, 1440])
   assert.deepEqual(run(5120, 2880, 16, 4000), [3840, 2160])
 })

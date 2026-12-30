@@ -44,7 +44,46 @@ impl MipScratch {
     }
 }
 
-pub(super) const TEX_INDEXED: u32 = 8;
+pub(crate) const TEX_INDEXED: u32 = 1 << 3;
+pub(crate) const TEX_BC7: u32 = 1 << 4;
+pub(crate) const TEX_ASTC_4X4: u32 = 1 << 5;
+pub(crate) const TEX_BC3: u32 = 1 << 6;
+pub(crate) const TEX_COMPRESSED_MASK: u32 = TEX_BC7 | TEX_ASTC_4X4 | TEX_BC3;
+
+pub(crate) fn compressed_bytes(width: u32, height: u32, mipmap: bool) -> usize {
+    let mut total = 0usize;
+    let mut w = width;
+    let mut h = height;
+    let levels = if mipmap {
+        1 + w.max(h).ilog2()
+    } else {
+        1
+    };
+    for _ in 0..levels {
+        total += (w.div_ceil(4) as usize) * (h.div_ceil(4) as usize) * 16;
+        w = (w >> 1).max(1);
+        h = (h >> 1).max(1);
+    }
+    total
+}
+
+pub(crate) fn compressed_format(flags: u32, features: Features) -> Option<TextureFormat> {
+    match flags & TEX_COMPRESSED_MASK {
+        TEX_BC7 if features.contains(Features::TEXTURE_COMPRESSION_BC) => {
+            Some(TextureFormat::Bc7RgbaUnorm)
+        }
+        TEX_BC3 if features.contains(Features::TEXTURE_COMPRESSION_BC) => {
+            Some(TextureFormat::Bc3RgbaUnorm)
+        }
+        TEX_ASTC_4X4 if features.contains(Features::TEXTURE_COMPRESSION_ASTC) => {
+            Some(TextureFormat::Astc {
+                block: AstcBlock::B4x4,
+                channel: AstcChannel::Unorm,
+            })
+        }
+        _ => None,
+    }
+}
 
 pub(super) struct Image {
     pub texture: Texture,
@@ -58,6 +97,10 @@ pub(super) struct Image {
 impl Image {
     pub fn is_indexed(&self) -> bool {
         self.flags & TEX_INDEXED != 0
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.flags & TEX_COMPRESSED_MASK != 0
     }
 
     pub fn white(device: &Device, layout: &BindGroupLayout, samplers: &Samplers) -> Self {
@@ -172,6 +215,18 @@ impl Image {
                 palette: Some(palette),
                 last_palette: None,
             };
+        }
+        if let Some(comp_fmt) = compressed_format(flags, device.features()) {
+            return Self::create(
+                device,
+                layout,
+                samplers.get(flags),
+                fallback_palette,
+                width,
+                height,
+                flags,
+                comp_fmt,
+            );
         }
         Self::create(
             device,
@@ -313,6 +368,41 @@ impl Image {
             }
             return;
         }
+        if self.is_compressed() {
+            let mut w = self.texture.width();
+            let mut h = self.texture.height();
+            let levels = self.texture.mip_level_count();
+            let mut offset = 0usize;
+            for level in 0..levels {
+                let bw = w.div_ceil(4);
+                let bh = h.div_ceil(4);
+                let level_bytes = (bw as usize) * (bh as usize) * 16;
+                let Some(slice) = data.get(offset..offset + level_bytes) else {
+                    break;
+                };
+                queue.write_texture(
+                    TexelCopyTextureInfo {
+                        mip_level: level,
+                        ..self.texture.as_image_copy()
+                    },
+                    slice,
+                    TexelCopyBufferLayout {
+                        bytes_per_row: Some(bw * 16),
+                        rows_per_image: Some(bh),
+                        ..Default::default()
+                    },
+                    Extent3d {
+                        width: bw * 4,
+                        height: bh * 4,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                offset += level_bytes;
+                w = (w >> 1).max(1);
+                h = (h >> 1).max(1);
+            }
+            return;
+        }
         let rgba = data;
         let mut size = self.texture.size();
         let levels = self.texture.mip_level_count();
@@ -358,6 +448,13 @@ impl Image {
     pub fn bytes(&self) -> u64 {
         if self.is_indexed() {
             return self.texture.width() as u64 * self.texture.height() as u64 + 1024;
+        }
+        if self.is_compressed() {
+            return compressed_bytes(
+                self.texture.width(),
+                self.texture.height(),
+                self.flags & 4 != 0,
+            ) as u64;
         }
         // Include mipmap headroom, including the worst case of a one-pixel-wide strip.
         self.texture.width() as u64
@@ -483,5 +580,13 @@ mod tests {
                 assert_eq!(dst[x * 4 + c], ((sum + 2) >> 2) as u8);
             }
         }
+    }
+
+    #[test]
+    fn compressed_byte_counts_match_webgpu_block_layout() {
+        assert_eq!(super::compressed_bytes(4, 4, false), 16);
+        assert_eq!(super::compressed_bytes(8, 8, false), 64);
+        assert_eq!(super::compressed_bytes(8, 8, true), 64 + 16 + 16 + 16);
+        assert_eq!(super::compressed_bytes(16, 8, true), 128 + 32 + 16 + 16 + 16);
     }
 }

@@ -1,7 +1,7 @@
 // WebGPU game renderer adapter. Composes Studio (WebGPU) + HudLayer (2D HUD)
 // without duplicating meshes, textures, or framebuffers into WebGL2 while WebGPU is active.
 import { SandboxRenderer as Original } from '../renderer.ts'
-import { MAX_TEXTURE_DIM, MESH_OP_UPLOAD } from '../abi.ts'
+import { INPUT_MESH_TANGENT, INPUT_TEX_ASTC, INPUT_TEX_BC, MAX_TEXTURE_DIM, MESH_OP_UPLOAD, TEX_COMPRESSED_MASK } from '../abi.ts'
 import { Studio } from './studio.js'
 
 // Detect non-Apple integrated/fallback GPUs (e.g. Intel Iris Xe / UHD, AMD laptop iGPU)
@@ -42,6 +42,7 @@ class GameRenderer extends Original {
       'position:absolute;inset:0;width:100%;height:100%;display:none;pointer-events:none'
     canvas.after(this.preview)
     this.enabled = true
+    this.profilingEnabled = false
     this.lastShow = false
     this.lastStudioAttr = 'waiting'
     this.toggle = (e) => {
@@ -66,6 +67,20 @@ class GameRenderer extends Original {
   get gpuBusy() {
     return Boolean(this.studio && this.enabled && this.studio.isBackpressured)
   }
+  get gpuInputFlags() {
+    if (this.studio && this.enabled) {
+      return (
+        INPUT_MESH_TANGENT |
+        (this.studio.hasBc ? INPUT_TEX_BC : 0) |
+        (this.studio.hasAstc ? INPUT_TEX_ASTC : 0)
+      )
+    }
+    return super.gpuInputFlags
+  }
+  setProfiling(enabled) {
+    this.profilingEnabled = Boolean(enabled)
+    this.studio?.setProfiling(this.profilingEnabled)
+  }
   getStats() {
     if (this.studio && this.enabled && this.lastStudioAttr === 'on') {
       return {
@@ -75,6 +90,7 @@ class GameRenderer extends Original {
         draws: this.studio.lastDraws,
         drawCalls: this.studio.lastDrawCalls,
         renderScale: this.studio.scale.currentScale,
+        ...this.studio.getProfileStats(),
       }
     }
     return super.getStats()
@@ -91,7 +107,12 @@ class GameRenderer extends Original {
   async initGpu(shaders, onProgress) {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter) return this.fail('No WebGPU adapter')
-    const requiredFeatures = adapter.features.has('rg11b10ufloat-renderable') ? ['rg11b10ufloat-renderable'] : []
+    const requiredFeatures = [
+      'rg11b10ufloat-renderable',
+      'texture-compression-bc',
+      'texture-compression-astc',
+      'timestamp-query',
+    ].filter((f) => adapter.features.has(f))
     const device = (this.device = await adapter.requestDevice({ requiredFeatures }))
     if (this.closed) {
       device.destroy()
@@ -105,6 +126,7 @@ class GameRenderer extends Original {
     device.pushErrorScope('validation')
     const integratedGpu = isIntegratedWebGpuAdapter(adapter)
     const studio = new Studio(device, this.preview, shaders, { integratedGpu })
+    studio.setProfiling(this.profilingEnabled)
     studio.onBgError = (err) => this.fail(err)
     let lastInfo
     try {
@@ -204,6 +226,10 @@ class GameRenderer extends Original {
             const op = frame.texOps[i]
             this.studio.unstageBitmap(op.texId)
             updatedTexIds?.add(op.texId)
+            if ((op.flags & TEX_COMPRESSED_MASK) !== 0) {
+              recyclable.push(op.rgba)
+              continue
+            }
             const needed = Boolean(hudSpriteIds?.has(op.texId))
             if (this.hudLayer.setRaw(op.texId, op.width, op.height, op.flags, new Uint8Array(op.rgba), needed)) {
               recyclable.push(op.rgba)

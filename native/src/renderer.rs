@@ -239,6 +239,21 @@ impl Renderer {
         }
     }
 
+    pub fn gpu_input_flags(&self) -> u32 {
+        let f = self.gpu.device.features();
+        const INPUT_TEX_BC: u32 = 1 << 19;
+        const INPUT_TEX_ASTC: u32 = 1 << 20;
+        const INPUT_MESH_TANGENT: u32 = 1 << 21;
+        let mut flags = INPUT_MESH_TANGENT;
+        if f.contains(gpu::Features::TEXTURE_COMPRESSION_BC) {
+            flags |= INPUT_TEX_BC;
+        }
+        if f.contains(gpu::Features::TEXTURE_COMPRESSION_ASTC) {
+            flags |= INPUT_TEX_ASTC;
+        }
+        flags
+    }
+
     pub fn set_cache_dir(&mut self, dir: PathBuf) {
         self.gpu.cache_dir = Some(dir);
     }
@@ -571,8 +586,12 @@ impl Graphics {
             .max(65536)
             .min(adapter_limits.max_uniform_buffer_binding_size);
         let adapter_info = adapter.get_info();
-        let required_features =
-            adapter.features() & (Features::RG11B10UFLOAT_RENDERABLE | Features::PIPELINE_CACHE);
+        let required_features = adapter.features()
+            & (Features::RG11B10UFLOAT_RENDERABLE
+                | Features::PIPELINE_CACHE
+                | Features::TEXTURE_COMPRESSION_BC
+                | Features::TEXTURE_COMPRESSION_ASTC
+                | Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,
             required_limits,
@@ -745,8 +764,12 @@ impl Graphics {
         let max_dim = 8192u32.min(self.device.limits().max_texture_dimension_2d);
         for t in &frame.textures {
             let indexed = t.flags & image::TEX_INDEXED != 0;
+            let comp_bits = t.flags & image::TEX_COMPRESSED_MASK;
+            let compressed = comp_bits != 0;
             let expected_len = if indexed {
                 1024 + (t.width * t.height) as usize
+            } else if compressed {
+                image::compressed_bytes(t.width, t.height, t.flags & 4 != 0)
             } else {
                 (t.width * t.height * 4) as usize
             };
@@ -757,6 +780,11 @@ impl Graphics {
                     && t.rgba.len() == expected_len,
                 "Invalid texture upload"
             );
+            if compressed
+                && image::compressed_format(t.flags, self.device.features()).is_none()
+            {
+                continue;
+            }
             let slot = t.id as usize;
             if let Some(old) = &mut self.textures[slot] {
                 if old.flags == t.flags
@@ -770,6 +798,8 @@ impl Graphics {
             }
             let est_bytes = if indexed {
                 (t.width as u64) * (t.height as u64) + 1024
+            } else if compressed {
+                t.rgba.len() as u64
             } else {
                 (t.rgba.len() * 2) as u64
             };
@@ -822,7 +852,9 @@ impl Graphics {
             if slot >= self.meshes.len() {
                 self.meshes.resize_with(slot + 1, || None);
             }
-            let stride = if flags & 32 != 0 { 44 } else { 36 };
+            let stride = 36
+                + if flags & 32 != 0 { 8 } else { 0 }
+                + if flags & 64 != 0 { 16 } else { 0 };
             let vertex_count = vertices.len() / stride;
             ensure!(
                 vertices.len() % stride == 0
@@ -1274,8 +1306,9 @@ impl Graphics {
                     } else {
                         0
                     };
-                    let skinned = if mesh.flags & 32 != 0 { 6 } else { 0 };
-                    let pipe = mode + blend + skinned;
+                    let layout_idx = (if mesh.flags & 32 != 0 { 6 } else { 0 })
+                        + (if mesh.flags & 64 != 0 { 12 } else { 0 });
+                    let pipe = mode + blend + layout_idx;
                     if pipe != last_pipe {
                         pass.set_pipeline(&pipelines.meshes[pipe]);
                         last_pipe = pipe;

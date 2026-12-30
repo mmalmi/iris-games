@@ -287,6 +287,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -508,6 +509,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -730,6 +732,7 @@ struct F { @builtin(position) clip: vec4f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -801,6 +804,7 @@ struct GOut { @location(0) color: vec4f, @location(1) gbuf: vec4f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -894,6 +898,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -935,6 +940,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1012,6 +1018,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1148,6 +1155,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: true,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1364,6 +1372,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: true,
         lean_variants: true,
         tier_variants: false,
+        materials: Vec::new(),
     }));
     assert!(
         graphics.studio.is_some(),
@@ -1532,6 +1541,7 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
         split_solid: false,
         lean_variants: false,
         tier_variants: false,
+        materials: Vec::new(),
     };
 
     let shaders_a = make_shaders(1.0);
@@ -1550,5 +1560,172 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     graphics.set_shaders(Some(&shaders_b));
     let ptr3 = graphics.studio.as_ref().expect("studio b").pipes_ptr();
     assert_ne!(ptr2, ptr3, "different shaders must compile fresh StudioPipelines");
+    Ok(())
+}
+
+#[test]
+fn studio_named_material_tangent_and_bc7_upload_on_metal() -> Result<()> {
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .context("GPU adapter")?;
+    let font = test_font()?;
+    let mut graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    let world = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(_f: F) -> @location(0) vec4f { return vec4f(0.2, 0.2, 0.2, 1.0); }
+@fragment fn skyFragment(_f: F) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+@fragment fn mistFragment(_f: F) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+"#;
+    let mat_wgsl = r#"
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct VT { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @location(4) tan: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f, @location(0) col: vec4f }
+@vertex fn tanVertex(v: VT) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0), vec4f(abs(v.tan.xyz), 1.0)); }
+@fragment fn tanFrag(f: F) -> @location(0) vec4f { return f.col * textureSample(surface, linear, vec2f(0.5, 0.5)); }
+"#;
+    let lens = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let v = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Out(vec4f(v * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), v);
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn lens(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0; }
+"#;
+    graphics.set_shaders(Some(&GameShaders {
+        world: world.into(),
+        lens: lens.into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: vec![crate::runtime::lighting::MaterialShader {
+            name: "pbr_tangent".into(),
+            stage: crate::runtime::lighting::MaterialStage::Solid,
+            fragment: "tanFrag".into(),
+            vertex: Some("tanVertex".into()),
+            skin_vertex: None,
+            wgsl: Some(mat_wgsl.into()),
+            lean: false,
+            tier_variants: false,
+            tangent: true,
+        }],
+    }));
+    assert!(
+        graphics.studio.is_some(),
+        "Studio should compile standalone named material with tangent vertex buffer"
+    );
+    // Upload a 4x4 BC7 texture (16 bytes) and a 52-byte tangent triangle mesh routed to material slot 1.
+    let mut verts = Vec::with_capacity(3 * 52);
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (0.0, 1.0)] {
+        verts.extend_from_slice(&x.to_le_bytes());
+        verts.extend_from_slice(&y.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&1.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0.5f32.to_le_bytes());
+        verts.extend_from_slice(&0xffff_ffffu32.to_le_bytes());
+        // Tangent (1, 0, 0, 1)
+        verts.extend_from_slice(&1.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&0.0f32.to_le_bytes());
+        verts.extend_from_slice(&1.0f32.to_le_bytes());
+    }
+    let mut frame = Frame::default();
+    frame.flags = 1;
+    frame.scene[0] = 1.0f32.to_bits();
+    frame.scene[5] = 1.0f32.to_bits();
+    frame.scene[10] = 1.0f32.to_bits();
+    frame.scene[15] = 1.0f32.to_bits();
+    frame.scene[19] = 256;
+    frame.uniforms = vec![0u8; 64];
+    frame.textures.push(crate::frame::Texture {
+        id: 1,
+        width: 4,
+        height: 4,
+        flags: super::image::TEX_BC7,
+        rgba: vec![0u8; 16],
+        mips: Vec::new(),
+    });
+    frame.meshes.push(Mesh::Upload {
+        id: 1,
+        texture: 1,
+        flags: (1 << 6) | (1 << 8), // MESH_TANGENT | material slot 1
+        vertices: verts,
+        indices: Vec::new(),
+    });
+    let mut draw = [0u32; 20];
+    draw[0] = 1;
+    draw[2] = 0xffff_ffff;
+    draw[4] = 1.0f32.to_bits();
+    draw[9] = 1.0f32.to_bits();
+    draw[14] = 1.0f32.to_bits();
+    draw[19] = 1.0f32.to_bits();
+    frame.draws.push(draw);
+    graphics.upload(&frame)?;
+    let target = graphics.device.create_texture(&gpu::TextureDescriptor {
+        label: Some("named mat test target"),
+        size: gpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: gpu::TextureDimension::D2,
+        format: gpu::TextureFormat::Bgra8Unorm,
+        usage: gpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    graphics.draw(&frame, &view, None, [32, 32], [32.0, 32.0], 1.0)?;
     Ok(())
 }

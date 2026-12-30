@@ -637,6 +637,9 @@
     extraQuotaBytes: DEFAULT_GAME_STORAGE_QUOTA_BYTES,
   }
 
+  const gpuProfileRequested =
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('gpuProfile') === '1'
+
   function syncActivitySnapshot(now: number, force = false) {
     if (!force && (!showActivity || minimized)) return
     const ioStats: HostIoStats | undefined = hostIo?.getStats()
@@ -669,6 +672,7 @@
         gpuHeight: gpu?.height,
         gpuDraws: gpu?.draws,
         gpuDrawCalls: gpu?.drawCalls,
+        gpuFrameMs: gpu?.gpuFrameMs,
       }
       actWindowStart = now
       actStepSum = 0
@@ -679,7 +683,10 @@
   }
 
   $: if (showActivity && !minimized) {
+    renderer?.setProfiling(true)
     syncActivitySnapshot(performance.now(), true)
+  } else {
+    renderer?.setProfiling(gpuProfileRequested)
   }
 
   function openPermissionsModal() {
@@ -1139,6 +1146,9 @@
     clearTimeout(profileRetryTimer)
     profileLifetime.abort()
     closeProfiles?.()
+    if (typeof window !== 'undefined' && (window as unknown as Record<string, unknown>).__irisGpuStats) {
+      delete (window as unknown as Record<string, unknown>).__irisGpuStats
+    }
   })
 
   // Only SandboxNet attaches a signed player identity to a session slot.
@@ -4969,6 +4979,7 @@
               INPUT_MANY_REQUESTS |
               INPUT_HUD_PEER_TOKENS |
               INPUT_TEX_INDEXED |
+              (renderer?.gpuInputFlags ?? 0) |
               INPUT_HUD_CLIP |
               INPUT_TEXT_INPUT |
               INPUT_UPLOAD_FILE |
@@ -5145,6 +5156,10 @@
             }
           }
           renderer = new Renderer(glCanvas, hudCanvas)
+          if (showActivity || gpuProfileRequested) renderer.setProfiling(true)
+          if (typeof window !== 'undefined') {
+            ;(window as unknown as Record<string, unknown>).__irisGpuStats = () => renderer?.getStats()
+          }
           let bitmaps: Array<{ slot: number; bitmap: ImageBitmap } | null>
           try {
             ;[, bitmaps] = await Promise.all([

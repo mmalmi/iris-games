@@ -12,7 +12,7 @@ pnpm games export <projectDir> [outputDir] [--bundle]
 pnpm games pack <projectDir> <catalogDir> [--bundle]
 pnpm games upload-assets <projectDir> [--local] [--legacy-keys] [--no-compress] [--prune] [--dry-run]
 pnpm games dev <projectDir>
-pnpm games model <input.glb> <output.pak> [metres]
+pnpm games model <input.glb> <output.pak> [metres] [--rich]
 pnpm games item <item.json> <unsigned.json>
 pnpm games format
 pnpm games reference
@@ -33,10 +33,14 @@ async function main() {
   const [command, ...argv] = process.argv.slice(2)
   if (!command || command === '--help' || command === '-h') return console.log(usage)
   if (command === 'model' || command === 'item') {
-    const [project, dest, ...rest] = argv
+    const rich = command === 'model' && argv.includes('--rich')
+    const posArgs = argv.filter((a) => !(command === 'model' && a === '--rich'))
+    const [project, dest, ...rest] = posArgs
     if (!project || !dest || rest.length > (command === 'model' ? 1 : 0)) throw Error(usage)
     const { convert, draft } = await import('./items.ts')
-    return command === 'model' ? convert(project, dest, rest.length ? Number(rest[0]) : undefined) : draft(project, dest)
+    return command === 'model'
+      ? convert(project, dest, rest.length ? Number(rest[0]) : undefined, rich)
+      : draft(project, dest)
   }
   if (command === 'format' || command === 'reference') {
     if (argv.length) throw Error(usage)

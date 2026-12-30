@@ -19,6 +19,16 @@ const SKINNED_MESH: VertexBufferLayout<'static> = VertexBufferLayout {
     step_mode: VertexStepMode::Vertex,
     attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
 };
+const TANGENT_MESH: VertexBufferLayout<'static> = VertexBufferLayout {
+    array_stride: 52,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
+};
+const SKINNED_TANGENT_MESH: VertexBufferLayout<'static> = VertexBufferLayout {
+    array_stride: 60,
+    step_mode: VertexStepMode::Vertex,
+    attributes: &vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Unorm8x4],
+};
 const DRAW: VertexBufferLayout<'static> = VertexBufferLayout {
     array_stride: 80,
     step_mode: VertexStepMode::Instance,
@@ -100,9 +110,14 @@ impl Pipelines {
         use PrimitiveTopology::*;
         Self {
             sky: build("sky", &[], TriangleList, false, false, false),
-            meshes: (0..if with_depth { 12 } else { 0 })
+            meshes: (0..if with_depth { 24 } else { 0 })
                 .map(|i| {
-                    let layout = if i >= 6 { SKINNED_MESH } else { MESH };
+                    let layout = match i / 6 {
+                        1 => SKINNED_MESH,
+                        2 => TANGENT_MESH,
+                        3 => SKINNED_TANGENT_MESH,
+                        _ => MESH,
+                    };
                     let j = i % 6;
                     let topology = if j % 3 == 2 { LineList } else { TriangleList };
                     build("mesh", &[layout, DRAW], topology, j % 3 == 0, true, j >= 3)

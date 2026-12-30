@@ -6,6 +6,7 @@ import {
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
   DRAW_UNLIT,
+  INPUT_MESH_TANGENT,
   MAX_TEXTURE_DIM,
   MESH_ALPHA_CUTOUT,
   MESH_DOUBLE_SIDED,
@@ -15,12 +16,13 @@ import {
   MESH_SKINNED,
   MESH_TRANSLUCENT,
   MESH_UNLIT,
-  SKINNED_VERTEX_BYTES,
+  TEX_COMPRESSED_MASK,
   TEX_INDEXED,
   TEX_MIPMAP,
   TEX_NEAREST,
   TEX_REPEAT,
   VERTEX_BYTES,
+  vertexStride,
   type FramePacket,
   type MeshOp,
   type SceneData,
@@ -309,6 +311,12 @@ export class SandboxRenderer {
 
   private lastDraws = 0
 
+  get gpuInputFlags(): number {
+    return INPUT_MESH_TANGENT
+  }
+
+  setProfiling(_enabled: boolean): void {}
+
   getStats(): {
     backend: 'WebGPU' | 'WebGL'
     width: number
@@ -316,6 +324,16 @@ export class SandboxRenderer {
     draws: number
     drawCalls: number
     renderScale?: number
+    gpuFrameMs?: number
+    passes?: Record<string, number>
+    pipelinesCompiled?: number
+    pipelineCompileMs?: number
+    maxPipelineCompileMs?: number
+    lastPipelines?: Array<{ label: string; ms: number }>
+    vramMeshBytes?: number
+    vramTexBytes?: number
+    compressedTextures?: string
+    timestampsSupported?: boolean
   } {
     return {
       backend: 'WebGL',
@@ -459,6 +477,7 @@ export class SandboxRenderer {
     rgba: Uint8Array,
     neededByHudSprite: boolean,
   ): boolean {
+    if ((flags & TEX_COMPRESSED_MASK) !== 0) return true
     const gl = this.gl!
     const existing = this.textures.get(slot)
     const indexed = (flags & TEX_INDEXED) !== 0
@@ -620,7 +639,7 @@ export class SandboxRenderer {
         continue
       }
       if (op.op === MESH_OP_UPLOAD) {
-        const stride = (op.flags & MESH_SKINNED) !== 0 ? SKINNED_VERTEX_BYTES : VERTEX_BYTES
+        const stride = vertexStride(op.flags)
         let m = this.meshes.get(op.meshId)
         const isNew = !m
         if (!m) {
