@@ -145,7 +145,7 @@ pub(crate) struct ActiveIndirect {
     pub src_count: u32,
     pub material: u32,
     pub aux: u32,
-    pub shadow_kind: u8,
+    pub needs_shadow: bool,
     pub lean: bool,
     pub mat_slot: u8,
     pub mirrored: u32,
@@ -435,7 +435,7 @@ impl IndirectCuller {
                 self.indirect_init[wi + 4] = 0;
             }
 
-            let s_slot = if a.shadow_kind > 0 {
+            let s_slot = if a.needs_shadow {
                 let s = indirect_slots as u32;
                 indirect_slots += 1;
                 a.shadow_indirect_slot = s as i32;

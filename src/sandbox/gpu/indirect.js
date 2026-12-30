@@ -289,7 +289,7 @@ export class IndirectCuller {
       }
 
       let sSlot = 0xffffffff
-      if (a.shadowKind > 0) {
+      if (a.needsShadow) {
         sSlot = indirectSlots++
         a.shadowIndirectSlot = sSlot
         const si = sSlot * 5
