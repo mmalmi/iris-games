@@ -1,9 +1,15 @@
 import { entryRoute } from './site-links'
 import './fonts.css'
 import { mount } from 'svelte'
+import { setHtreeImageLoader } from '@iris/svelte-ui/htreeImage'
 import Shell from './Shell.svelte'
 import { shouldReloadOnPreloadError } from './player-host'
 import { classifyRoute } from './router'
+
+setHtreeImageLoader(async (req) => {
+  const { loadHtreePictureBytes } = await import('./hashtree')
+  return loadHtreePictureBytes(req)
+})
 
 // Recover once if a newer deployment replaced hashed dynamic chunks while browsing the store.
 // Never reload mid-game — let in-game lazy panels fall back cleanly without dropping sessions.

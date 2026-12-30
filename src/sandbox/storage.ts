@@ -1,5 +1,4 @@
 import {
-  BlossomStore,
   FallbackStore,
   HashTree,
   LinkType,
@@ -8,6 +7,7 @@ import {
   nhashEncode,
   sha256,
   toHex,
+  type BlossomStore,
   type CID,
   type DirEntry,
   type Hash,
@@ -18,7 +18,8 @@ import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from '../relays.ts'
 import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
-import { resolveOwnBlossomServers, type BlossomServerEntry } from '../blossom-servers.ts'
+import { type BlossomServerEntry } from '../blossom-servers.ts'
+import { deriveConfiguredBlossomServers, getHashtreeInstance } from '../hashtree.ts'
 import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 import type { PermissionStorage } from './permissions.ts'
@@ -92,12 +93,6 @@ export const SAVE_V2_TAG_PREFIX = 'iris-games/save/v2/'
 const DB_NAME = 'iris-games-hashtree'
 const BLOCKS_STORE = 'blocks'
 const ROOTS_STORE = 'roots'
-
-const BLOSSOM_SERVERS: readonly BlossomServerEntry[] = [
-  { url: 'https://cdn.iris.to', read: true, write: false },
-  { url: 'https://blossom.primal.net', read: true, write: false },
-  { url: 'https://upload.iris.to', read: false, write: true },
-]
 
 export function saveRootKey(slot: string, pubkey?: string): string {
   return `${pubkey ?? 'guest'}:${slot}`
@@ -227,84 +222,10 @@ export type BlossomEventSigner = Pick<SaveSigner, 'pubkey' | 'signEvent'>
 
 export function createBlossomAdapter(
   signer?: BlossomEventSigner,
-  servers: readonly BlossomServerEntry[] = BLOSSOM_SERVERS,
+  servers: readonly BlossomServerEntry[] = deriveConfiguredBlossomServers(),
   onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
 ): BlossomStore {
-  return new BlossomStore({
-    servers: servers.map((s) => ({ ...s })),
-    ...(onUploadProgress ? { onUploadProgress } : {}),
-    ...(signer
-      ? {
-          signer: async (draft) => {
-            const signed = await signer.signEvent(draft)
-            return {
-              kind: signed.kind,
-              created_at: signed.created_at,
-              content: signed.content,
-              tags: signed.tags,
-              pubkey: signed.pubkey,
-              id: signed.id,
-              sig: signed.sig,
-            }
-          },
-        }
-      : {}),
-    getTimeoutMs: 12_000,
-    putTimeoutMs: 20_000,
-  })
-}
-
-/**
- * Create a Store that fans out writes to every write server in parallel and resolves as soon as
- * the first server confirms (never blocking on a slow or hung secondary Blossom server), while
- * secondary servers finish in the background and reads delegate to the combined BlossomStore.
- */
-function createNonBlockingMultiWriteStore(
-  signer: BlossomEventSigner | undefined,
-  servers: readonly BlossomServerEntry[],
-  onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void,
-): Store {
-  const combined = createBlossomAdapter(signer, servers, onUploadProgress)
-  const writeServers = servers.filter((s) => s.write)
-  if (!signer || writeServers.length <= 1) return combined
-
-  const perServerWriters = writeServers.map((server) =>
-    createBlossomAdapter(signer, [server], onUploadProgress),
-  )
-
-  return {
-    get: (hash: Hash) => combined.get(hash),
-    has: (hash: Hash) => combined.has(hash),
-    delete: (hash: Hash) => combined.delete(hash),
-    put: (hash: Hash, data: Uint8Array): Promise<boolean> =>
-      new Promise<boolean>((resolve, reject) => {
-        let settled = false
-        let remaining = perServerWriters.length
-        let firstError: unknown
-        let hasError = false
-        for (const writer of perServerWriters) {
-          writer.put(hash, data).then(
-            (stored) => {
-              if (!settled) {
-                settled = true
-                resolve(stored)
-              }
-            },
-            (err) => {
-              if (!hasError) {
-                hasError = true
-                firstError = err
-              }
-              remaining -= 1
-              if (!settled && remaining === 0) {
-                settled = true
-                reject(firstError)
-              }
-            },
-          )
-        }
-      }),
-  }
+  return getHashtreeInstance().createBlossomStore(signer, servers, onUploadProgress)
 }
 
 export async function createBlossomAdapterForUser(
@@ -315,11 +236,8 @@ export async function createBlossomAdapterForUser(
     onUploadProgress?: (serverUrl: string, status: 'uploaded' | 'skipped' | 'failed') => void
   },
 ): Promise<Store> {
-  const pubkey = options?.pubkey ?? signer?.pubkey
-  const servers = pubkey
-    ? await resolveOwnBlossomServers(pubkey, BLOSSOM_SERVERS, { signal: options?.signal })
-    : BLOSSOM_SERVERS
-  return createNonBlockingMultiWriteStore(signer, servers, options?.onUploadProgress)
+  // Delegate write-server selection (including Blossom-free P2P mode) to the shared Hashtree instance.
+  return getHashtreeInstance().createWriteStore(signer, options)
 }
 
 export type LocalSave = { key: string; slot: string; root: LocalRoot }

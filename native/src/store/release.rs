@@ -87,7 +87,7 @@ pub(crate) async fn serve(
     );
     let mut data = Vec::new();
     file.take(MAX_INDEX).read_to_end(&mut data)?;
-    let Release { head, blocks } = serde_json::from_slice(&data)?;
+    let Release { head, mut blocks } = serde_json::from_slice(&data)?;
     let name = crate::net::announce::single_tag(&head, "d").unwrap_or_default();
     ensure!(
         head.kind == Kind::from(32267)
@@ -95,6 +95,8 @@ pub(crate) async fn serve(
             && blocks.len() <= MAX_BLOCKS,
         "Mismatched public release"
     );
+    // Also allow seeding the host's explicitly published public blobs (e.g. profile picture).
+    blocks.extend(super::blobs::load_public_blobs(root));
     let source = Arc::new(InMemoryEventBus::with_policy(Arc::new(PublicGames)));
     let report = source
         .publish(
@@ -224,5 +226,12 @@ mod tests {
         set_sharing_paused(true);
         assert_eq!(get(allowed).await.unwrap(), BlobReply::NoResult);
         set_sharing_paused(false);
+
+        // Recorded public profile blobs are included in the local P2P seeding allowlist.
+        let pic = b"\x89PNG\r\n\x1a\nprofile-pic";
+        let pic_hash = sha256(pic);
+        super::super::blobs::record_public_blobs(root.path(), &[pic_hash]);
+        assert!(super::super::blobs::load_public_blobs(root.path()).contains(&pic_hash));
+        assert!(!super::super::blobs::load_public_blobs(root.path()).contains(&private));
     }
 }

@@ -1,5 +1,6 @@
 import type { SocialGraph } from 'nostr-social-graph'
 import type { Event } from 'nostr-tools/pure'
+import { sanitizeHtreePictureUrl } from './htree-picture.ts'
 
 /** Default Iris public social graph root (matches Haps, Iris Social and Iris Git). */
 export const PUBLIC_SOCIAL_ROOT = '4523be58d395b1b196a9b8c82b038b6895cb02b683d0c253a955068dba1facd0'
@@ -257,6 +258,11 @@ export function sanitizePictureUrl(value: unknown): string {
   }
 }
 
+/** Accept either a public HTTP(S) picture URL or a verified `htree://` / `nhash://` raster picture. */
+export function sanitizeProfilePictureUrl(value: unknown): string {
+  return sanitizePictureUrl(value) || sanitizeHtreePictureUrl(value)
+}
+
 export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'created_at'>): PublisherProfile | null {
   if (event.kind !== 0 || typeof event.content !== 'string' || event.content.length > 65536) return null
   try {
@@ -265,7 +271,7 @@ export function parseProfileEvent(event: Pick<Event, 'kind' | 'content' | 'creat
     const data = raw as Record<string, unknown>
     const display_name = cleanName(data.display_name ?? data.displayName)
     const name = cleanName(data.name ?? data.username)
-    const picture = sanitizePictureUrl(data.picture ?? data.image)
+    const picture = sanitizeProfilePictureUrl(data.picture ?? data.image)
     const about = cleanAbout(data.about)
     const lud16 = typeof data.lud16 === 'string' && data.lud16.trim().length > 0 && data.lud16.trim().length <= 512
       ? data.lud16.trim()

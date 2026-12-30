@@ -19,7 +19,7 @@
     type SimpleProfileFields,
   } from './profile-editor'
   import { ingestProfileEvent, publisherDirectory } from './publisher-directory'
-  import { sanitizePictureUrl } from './publisher-trust'
+  import { sanitizeProfilePictureUrl } from './publisher-trust'
 
   interface Props {
     pubkey: string
@@ -92,7 +92,7 @@
     name = fields.name
     about = fields.about
     picture = fields.picture
-    previewPicture = sanitizePictureUrl(fields.picture)
+    previewPicture = sanitizeProfilePictureUrl(fields.picture)
     localPreview = ''
   }
 
@@ -168,13 +168,13 @@
     }
     previewTimer = setTimeout(() => {
       previewTimer = undefined
-      previewPicture = sanitizePictureUrl(picture)
+      previewPicture = sanitizeProfilePictureUrl(picture)
     }, 300)
   }
 
   function handlePictureBlur() {
     clearPreviewTimer()
-    previewPicture = sanitizePictureUrl(picture)
+    previewPicture = sanitizeProfilePictureUrl(picture)
   }
 
   function readLocalPreview(file: File): Promise<string> {
@@ -222,7 +222,7 @@
       })
       if (controller.signal.aborted || uploadAbort !== controller || pubkey !== targetPubkey) return
       picture = result.url
-      previewPicture = sanitizePictureUrl(result.url)
+      previewPicture = sanitizeProfilePictureUrl(result.url)
     } catch (err) {
       if (controller.signal.aborted || uploadAbort !== controller) return
       if (pubkey === targetPubkey) {

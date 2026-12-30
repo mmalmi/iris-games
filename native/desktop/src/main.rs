@@ -1641,7 +1641,7 @@ fn main() -> Result<()> {
     let mut folder_rx: Option<Receiver<PathBuf>> = None;
     let mut profile_image_rx: Option<Receiver<PathBuf>> = None;
     let mut cover_cache = CoverCache::default();
-    let avatars_cache = ProfileCache::new(smoke);
+    let avatars_cache = ProfileCache::with_blocks_root(smoke, Some(lib.settings.app_data_root()));
     let mut avatar_revision = avatars_cache.revision();
     let mut hover_pos: Option<(f32, f32)> = None;
     let mut hover_hit: Option<Hit> = None;

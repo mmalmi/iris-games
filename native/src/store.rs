@@ -1,6 +1,7 @@
 //! One short-lived FIPS endpoint per explicit operation. Only scoped public
 //! filters and hashes are queried. Replay is restricted to public game events.
 pub mod bandwidth;
+pub mod blobs;
 mod events;
 pub(crate) use events::{game_address, game_like_target};
 pub(crate) mod release;
@@ -50,13 +51,13 @@ const MAX_AUTHOR_BLOSSOM_SERVERS: usize = 6;
 const MIRROR_HEDGE_DELAY: Duration = Duration::from_millis(150);
 
 fn display_mirror_host(raw: &str) -> String {
-    if let Ok(parsed) = Url::parse(raw) {
-        if let Some(host) = parsed.host_str() {
-            return match parsed.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_string(),
-            };
-        }
+    if let Ok(parsed) = Url::parse(raw)
+        && let Some(host) = parsed.host_str()
+    {
+        return match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
     }
     raw.trim_start_matches("https://")
         .trim_start_matches("http://")
@@ -349,6 +350,20 @@ impl Reader {
         } else {
             None
         };
+        // Seed any explicitly published local public blobs (e.g. profile pictures) over P2P.
+        if let (Some(peers), Some(dir)) = (peers.as_ref(), blocks_dir.as_ref())
+            && let Some(app_root) = dir.parent()
+        {
+            let public_hashes = blobs::load_public_blobs(app_root);
+            if !public_hashes.is_empty() {
+                peers.shared.enable();
+                for hash in public_hashes {
+                    if let Some(bytes) = cached_block(dir, hash, BLOCK_CACHE_MAX_ITEM) {
+                        peers.shared.insert_verified(hash, &bytes);
+                    }
+                }
+            }
+        }
         Ok(Self {
             peers,
             cache,
@@ -579,7 +594,13 @@ impl Reader {
         if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
             bail!("Mirrors disabled in the offline test");
         }
-        let mut hosts: Vec<String> = MIRRORS.iter().map(|s| (*s).to_string()).collect();
+        let mut hosts: Vec<String> = match blobs::configured_blossom_env() {
+            Some(configured) if configured.is_empty() => {
+                bail!("Blossom mirrors disabled");
+            }
+            Some(configured) => configured,
+            None => MIRRORS.iter().map(|s| (*s).to_string()).collect(),
+        };
         let mut seen: HashSet<String> = hosts.iter().cloned().collect();
         {
             let extra = self.author_mirrors.read().await;

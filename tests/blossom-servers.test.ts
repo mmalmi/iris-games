@@ -244,10 +244,10 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
   const sk = generateSecretKey()
   const pubkey = getPublicKey(sk)
   const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
-  const expectedHash = Buffer.from(await sha256(payload)).toString('hex')
   const file = Object.assign(new Blob([payload], { type: 'image/png' }), { name: 'avatar.png' })
 
   const seenUrls: string[] = []
+  let seenCipherHash = ''
   let signCalls = 0
   let resolveSlow: ((res: Response) => void) | undefined
 
@@ -262,9 +262,11 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
       },
     },
     serverUrls: ['https://hung.example.com', 'https://upload.iris.to'],
-    fetchImpl: (input) => {
+    fetchImpl: (input, init) => {
       const url = String(input)
       seenUrls.push(url)
+      const headers = new Headers(init?.headers)
+      seenCipherHash = headers.get('x-sha-256') ?? seenCipherHash
       if (url === 'https://hung.example.com/upload') {
         return new Promise<Response>((resolve) => {
           resolveSlow = resolve
@@ -273,9 +275,9 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
       return Promise.resolve(
         new Response(
           JSON.stringify({
-            url: `https://upload.iris.to/${expectedHash}.png`,
-            sha256: expectedHash,
-            type: 'image/png',
+            url: `https://upload.iris.to/${seenCipherHash}`,
+            sha256: seenCipherHash,
+            type: 'application/octet-stream',
           }),
           { status: 201, headers: { 'content-type': 'application/json' } },
         ),
@@ -289,11 +291,13 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
     'https://hung.example.com/upload',
     'https://upload.iris.to/upload',
   ])
-  assert.equal(result.url, `https://cdn.iris.to/${expectedHash}.png`)
+  assert.ok(result.nhash && result.nhash.startsWith('nhash1'))
+  assert.equal(result.url, `htree://${result.nhash}/avatar.png`)
+  assert.equal(result.hashHex, seenCipherHash)
   assert.deepEqual(result.servers, ['https://upload.iris.to'])
 
   // Cleanly settle the slow promise so Node exits promptly.
-  resolveSlow?.(new Response(JSON.stringify({ sha256: expectedHash }), { status: 201 }))
+  resolveSlow?.(new Response(JSON.stringify({ sha256: seenCipherHash }), { status: 201 }))
   assert.deepEqual(mergeOwnBlossomServers([], ['https://a.example']), [
     { url: 'https://a.example', read: true, write: true },
   ])

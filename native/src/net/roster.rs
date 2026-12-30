@@ -14,6 +14,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     io::Cursor,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -27,6 +28,30 @@ pub struct Avatar {
 impl Avatar {
     pub fn png(&self) -> &str {
         &self.png
+    }
+
+    pub fn png_bytes(&self) -> Option<Vec<u8>> {
+        STANDARD.decode(&self.png).ok()
+    }
+
+    pub fn from_shrunk_png_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() > 65536 {
+            return None;
+        }
+        let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(SIDE);
+        limits.max_image_height = Some(SIDE);
+        limits.max_alloc = Some(1024 * 1024);
+        reader.limits(limits);
+        let decoded = reader.decode().ok()?;
+        if decoded.width() != SIDE || decoded.height() != SIDE {
+            return None;
+        }
+        Some(Self {
+            rgba: decoded.into_rgba8().into_raw(),
+            png: STANDARD.encode(bytes),
+        })
     }
 
     pub fn from_png_base64(encoded: &str) -> Option<Self> {
@@ -127,7 +152,7 @@ impl Cache {
             let source = value["picture"]
                 .as_str()
                 .or_else(|| value["image"].as_str())
-                .and_then(proxy_url);
+                .and_then(avatar_source);
             let avatar = self
                 .profiles
                 .get(&event.pubkey)
@@ -161,7 +186,7 @@ impl Cache {
         let source = value["picture"]
             .as_str()
             .or_else(|| value["image"].as_str())
-            .and_then(proxy_url);
+            .and_then(avatar_source);
         let avatar = override_avatar.or_else(|| {
             self.profiles
                 .get(&event.pubkey)
@@ -211,7 +236,7 @@ impl Roster {
         if let Some(url) = url {
             let shared = self.cache.clone();
             self.runtime.spawn(async move {
-                fetch_single_avatar(&shared, key, url).await;
+                fetch_single_avatar(&shared, None, key, url).await;
             });
         }
     }
@@ -589,14 +614,20 @@ pub fn pubkey_hex(raw: &str) -> Option<String> {
 /// Open sessions, and Settings profile views. Never exposes profile data to games.
 pub struct ProfileCache {
     offline: bool,
+    blocks_root: Option<PathBuf>,
     cache: Arc<Mutex<Cache>>,
     failed_sources: Arc<Mutex<HashMap<PublicKey, (String, Instant)>>>,
 }
 
 impl ProfileCache {
     pub fn new(offline: bool) -> Self {
+        Self::with_blocks_root(offline, None)
+    }
+
+    pub fn with_blocks_root(offline: bool, blocks_root: Option<PathBuf>) -> Self {
         Self {
             offline,
+            blocks_root,
             cache: Default::default(),
             failed_sources: Default::default(),
         }
@@ -670,18 +701,18 @@ impl ProfileCache {
         let url = {
             let mut cache = self.cache.lock().unwrap();
             cache.apply_local(event, avatar);
-            (!self.offline)
-                .then(|| {
-                    cache
-                        .profiles
-                        .get(&key)
-                        .filter(|p| p.avatar.is_none())
-                        .and_then(|p| p.source.clone())
+            cache
+                .profiles
+                .get(&key)
+                .filter(|p| p.avatar.is_none())
+                .and_then(|p| p.source.clone())
+                .filter(|src| {
+                    !self.offline || (src.starts_with("htree://") && self.blocks_root.is_some())
                 })
-                .flatten()
         };
         if let Some(url) = url {
             let shared = self.cache.clone();
+            let blocks_root = self.blocks_root.clone();
             let _ = std::thread::Builder::new()
                 .name("iris-avatar-self".into())
                 .spawn(move || {
@@ -689,7 +720,12 @@ impl ProfileCache {
                         .enable_all()
                         .build()
                     {
-                        rt.block_on(fetch_single_avatar(&shared, key, url));
+                        rt.block_on(fetch_single_avatar(
+                            &shared,
+                            blocks_root.as_deref(),
+                            key,
+                            url,
+                        ));
                     }
                 });
         }
@@ -763,6 +799,7 @@ impl ProfileCache {
         }
         let shared = self.cache.clone();
         let failed = self.failed_sources.clone();
+        let blocks_root = self.blocks_root.clone();
         let spawned = std::thread::Builder::new()
             .name("iris-avatars".into())
             .spawn(move || {
@@ -775,7 +812,12 @@ impl ProfileCache {
                 };
                 let mut current = batch;
                 loop {
-                    rt.block_on(refresh_profile_cache(&shared, &failed, &current));
+                    rt.block_on(refresh_profile_cache(
+                        &shared,
+                        &failed,
+                        blocks_root.as_deref(),
+                        &current,
+                    ));
                     let next = {
                         let mut guard = shared.lock().unwrap();
                         let pending = guard.pending_authors.take();
@@ -814,6 +856,7 @@ impl ProfileCache {
 async fn refresh_profile_cache(
     shared: &Mutex<Cache>,
     failed_sources: &Mutex<HashMap<PublicKey, (String, Instant)>>,
+    blocks_root: Option<&Path>,
     authors: &[PublicKey],
 ) {
     let events = query_social_lists(authors, &[0]).await;
@@ -842,13 +885,11 @@ async fn refresh_profile_cache(
     if pending.is_empty() {
         return;
     }
-    let Some(client) = avatar_http_client() else {
-        return;
-    };
+    let client = avatar_http_client();
     let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
-        let client = &client;
+        let client = client.as_ref();
         async move {
-            if let Some(avatar) = download_avatar(client, &url).await {
+            if let Some(avatar) = fetch_avatar(client, blocks_root, key, &url).await {
                 failed_sources.lock().unwrap().remove(&key);
                 let mut guard = shared.lock().unwrap();
                 if let Some(p) = guard.profiles.get_mut(&key) {
@@ -867,12 +908,18 @@ async fn refresh_profile_cache(
     let _ = tokio::time::timeout(Duration::from_secs(12), work).await;
 }
 
-async fn fetch_single_avatar(shared: &Mutex<Cache>, key: PublicKey, url: String) {
-    let Some(client) = avatar_http_client() else {
-        return;
-    };
-    if let Ok(Some(avatar)) =
-        tokio::time::timeout(Duration::from_secs(10), download_avatar(&client, &url)).await
+async fn fetch_single_avatar(
+    shared: &Mutex<Cache>,
+    blocks_root: Option<&Path>,
+    key: PublicKey,
+    url: String,
+) {
+    let client = avatar_http_client();
+    if let Ok(Some(avatar)) = tokio::time::timeout(
+        Duration::from_secs(10),
+        fetch_avatar(client.as_ref(), blocks_root, key, &url),
+    )
+    .await
     {
         let mut guard = shared.lock().unwrap();
         if let Some(p) = guard.profiles.get_mut(&key)
@@ -899,13 +946,11 @@ async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
     if pending.is_empty() {
         return;
     }
-    let Some(client) = avatar_http_client() else {
-        return;
-    };
+    let client = avatar_http_client();
     let work = stream::iter(pending).for_each_concurrent(4, |(key, url)| {
-        let client = &client;
+        let client = client.as_ref();
         async move {
-            if let Some(avatar) = download_avatar(client, &url).await {
+            if let Some(avatar) = fetch_avatar(client, None, key, &url).await {
                 let mut guard = shared.lock().unwrap();
                 if let Some(p) = guard.profiles.get_mut(&key) {
                     p.avatar = Some(Arc::new(avatar));
@@ -915,6 +960,41 @@ async fn refresh(shared: &Mutex<Cache>, authors: &[PublicKey]) {
         }
     });
     let _ = tokio::time::timeout(Duration::from_secs(12), work).await;
+}
+
+fn avatar_source(raw: &str) -> Option<String> {
+    proxy_url(raw).or_else(|| crate::store::blobs::sanitize_htree_picture_url(raw))
+}
+
+async fn fetch_avatar(
+    client: Option<&reqwest::Client>,
+    blocks_root: Option<&Path>,
+    author: PublicKey,
+    source: &str,
+) -> Option<Avatar> {
+    if source.starts_with("htree://") {
+        if let Some(root) = blocks_root
+            && let Some(cached_png) = crate::store::blobs::load_shrunk_avatar_png(root, source)
+            && let Some(avatar) = Avatar::from_shrunk_png_bytes(&cached_png)
+        {
+            return Some(avatar);
+        }
+        let bytes = crate::store::blobs::read_htree_picture_bytes(
+            blocks_root,
+            source,
+            Some(author),
+            crate::profile_edit::MAX_AVATAR_UPLOAD_BYTES,
+        )
+        .await?;
+        let avatar = Avatar::from_image_bytes(&bytes)?;
+        if let Some(root) = blocks_root
+            && let Some(png) = avatar.png_bytes()
+        {
+            crate::store::blobs::save_shrunk_avatar_png(root, source, &png);
+        }
+        return Some(avatar);
+    }
+    download_avatar(client?, source).await
 }
 
 // Same public client defaults as @iris/svelte-ui/src/imgproxy.ts. A profile
@@ -1393,5 +1473,42 @@ mod tests {
         assert!(cache.avatar_for(&npub).is_some());
         assert_eq!(pubkey_hex(&npub).as_deref(), Some(hex.as_str()));
         assert!(proxy_url("  https://games.iris.to/icon-192.png  ").is_some());
+    }
+
+    #[tokio::test]
+    async fn fetch_avatar_resolves_and_caches_shrunk_htree_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = Keys::generate();
+        let img = image::RgbaImage::from_pixel(128, 128, image::Rgba([0x40, 0x90, 0xff, 0xff]));
+        let mut png = Cursor::new(Vec::new());
+        img.write_to(&mut png, ImageFormat::Png).unwrap();
+        let png_bytes = png.into_inner();
+
+        let written = crate::store::blobs::put_encrypted_file(
+            Some(dir.path()),
+            &keys,
+            &png_bytes,
+            "pic.png",
+            "image/png",
+            Some(&[]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            avatar_source(&written.url).as_deref(),
+            Some(written.url.as_str())
+        );
+        let avatar = fetch_avatar(None, Some(dir.path()), keys.public_key(), &written.url)
+            .await
+            .expect("resolve htree avatar locally");
+        assert_eq!(avatar.rgba.len(), (SIDE * SIDE * 4) as usize);
+
+        // Removing the raw Blocks/ directory proves the shrunk disk LRU cache serves repeat reads.
+        std::fs::remove_dir_all(dir.path().join("Blocks")).unwrap();
+        let from_thumb_lru = fetch_avatar(None, Some(dir.path()), keys.public_key(), &written.url)
+            .await
+            .expect("resolve htree avatar from shrunk disk LRU");
+        assert_eq!(from_thumb_lru.rgba, avatar.rgba);
     }
 }

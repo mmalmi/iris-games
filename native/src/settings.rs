@@ -416,6 +416,15 @@ impl Settings {
             });
     }
 
+    pub fn app_data_root(&self) -> PathBuf {
+        if self.root.file_name().and_then(|s| s.to_str()) == Some("Friends")
+            && let Some(parent) = self.root.parent()
+        {
+            return parent.to_path_buf();
+        }
+        self.root.clone()
+    }
+
     fn persist_prefs(&self) {
         if std::fs::create_dir_all(&self.root).is_ok()
             && let Ok(file) = tempfile::NamedTempFile::new_in(&self.root)
@@ -545,6 +554,7 @@ impl Settings {
         self.profile_edit.revision = self.profile_edit.revision.saturating_add(1);
 
         let slot = self.pending_profile_save.clone();
+        let app_root = self.app_data_root();
         std::thread::Builder::new()
             .name("iris-profile-save".into())
             .spawn(move || {
@@ -554,6 +564,7 @@ impl Settings {
                 {
                     Ok(rt) => rt
                         .block_on(profile_edit::save_profile(
+                            Some(&app_root),
                             &keys,
                             clean_name,
                             clean_picture,

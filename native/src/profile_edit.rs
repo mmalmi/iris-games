@@ -1,24 +1,25 @@
-//! Lossless Nostr kind-0 profile editing and BUD-02 Blossom picture upload.
-//! Matches `src/profile-editor.ts` semantics without adding new dependencies.
+//! Lossless Nostr kind-0 profile editing routed through the local Hashtree store.
+//! Picture uploads never talk to Blossom servers directly: they go through
+//! `crate::store::blobs::put_encrypted_file`, which CHK-encrypts into `htree://<nhash>/<filename>`
+//! (so servers like `upload.iris.to` accept the blocks and Iris Chat reads them directly),
+//! persists verified blocks locally for P2P seeding, and lets Hashtree decide which Blossom
+//! servers (if any) to mirror to.
 use crate::{
     net::{
         announce::{publish_event_to_relays, query_social_lists},
         roster::{Avatar, avatar_http_client, download_avatar, proxy_url},
     },
-    store::select_latest_blossom_servers,
+    store::blobs::{
+        MAX_PUBLIC_BLOB_BYTES, load_shrunk_avatar_png, put_encrypted_file,
+        read_htree_picture_bytes, sanitize_htree_picture_url, save_shrunk_avatar_png,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use nostr::{Event, EventBuilder, Keys, Kind, Tag, Timestamp};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
-use std::{cmp::Reverse, sync::Arc, time::Duration};
+use std::{cmp::Reverse, path::Path, sync::Arc};
 
-pub const BLOSSOM_UPLOAD_URL: &str = "https://upload.iris.to";
-pub const BLOSSOM_READ_HOST: &str = "cdn.iris.to";
-pub const BLOSSOM_AUTH_KIND: u16 = 24242;
-pub const BLOSSOM_AUTH_EXPIRATION_SECONDS: u64 = 300;
-pub const MAX_AVATAR_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_AVATAR_UPLOAD_BYTES: usize = MAX_PUBLIC_BLOB_BYTES;
 pub const MAX_PROFILE_NAME_LENGTH: usize = 64;
 
 #[derive(Clone)]
@@ -48,10 +49,14 @@ pub fn clean_editable_name(raw: &str) -> String {
         .collect()
 }
 
+/// Sanitize a profile picture reference: public `https://` URL or `htree://` / `nhash://` picture.
 pub fn sanitize_picture_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
         return None;
+    }
+    if let Some(htree) = sanitize_htree_picture_url(trimmed) {
+        return Some(htree);
     }
     let url = url::Url::parse(trimmed).ok()?;
     let domain = url.domain()?;
@@ -77,35 +82,13 @@ pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.len() >= 12
         && &bytes[4..8] == b"ftyp"
-        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis" || &bytes[8..12] == b"mif1")
     {
         Some("image/avif")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
     } else {
         None
-    }
-}
-
-fn extension_for_mime(mime: &str, file_name: &str) -> &'static str {
-    match mime {
-        "image/jpeg" => ".jpg",
-        "image/webp" => ".webp",
-        "image/gif" => ".gif",
-        "image/avif" => ".avif",
-        "image/png" => ".png",
-        _ => {
-            let lower = file_name.to_ascii_lowercase();
-            if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
-                ".jpg"
-            } else if lower.ends_with(".webp") {
-                ".webp"
-            } else if lower.ends_with(".gif") {
-                ".gif"
-            } else if lower.ends_with(".avif") {
-                ".avif"
-            } else {
-                ".png"
-            }
-        }
     }
 }
 
@@ -239,179 +222,6 @@ pub fn build_profile_event(
         .context("Could not sign profile update.")
 }
 
-fn normalize_uploaded_picture_url(
-    raw_url: Option<&str>,
-    hash_hex: &str,
-    mime: &str,
-    file_name: &str,
-) -> Result<String> {
-    if let Some(raw) = raw_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let safe = sanitize_picture_url(raw).context("Upload server returned an invalid URL.")?;
-        let mut parsed = url::Url::parse(&safe)?;
-        if matches!(
-            parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
-            Some("blossom.iris.to" | "upload.iris.to")
-        ) {
-            let _ = parsed.set_host(Some(BLOSSOM_READ_HOST));
-        }
-        return Ok(parsed.to_string());
-    }
-    Ok(format!(
-        "https://{BLOSSOM_READ_HOST}/{hash_hex}{}",
-        extension_for_mime(mime, file_name)
-    ))
-}
-
-fn build_blossom_auth_event(
-    keys: &Keys,
-    file_name: &str,
-    hash_hex: &str,
-    now_sec: u64,
-) -> Result<Event> {
-    let safe_name = file_name
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("avatar.png");
-    let expiration = now_sec.saturating_add(BLOSSOM_AUTH_EXPIRATION_SECONDS);
-    let tags = vec![
-        Tag::parse(["t", "upload"])?,
-        Tag::parse(["x", hash_hex])?,
-        Tag::parse(["expiration", &expiration.to_string()])?,
-    ];
-    EventBuilder::new(Kind::from(BLOSSOM_AUTH_KIND), format!("Upload {safe_name}"))
-        .tags(tags)
-        .custom_created_at(Timestamp::from(now_sec))
-        .sign_with_keys(keys)
-        .context("Could not authorize picture upload.")
-}
-
-fn parse_blossom_response(
-    status: u16,
-    body_text: &str,
-    reason_header: Option<&str>,
-    hash_hex: &str,
-    mime: &str,
-    file_name: &str,
-) -> Result<String> {
-    if !(200..300).contains(&status) {
-        if let Some(reason) = reason_header.map(str::trim).filter(|s| !s.is_empty()) {
-            bail!("{reason}");
-        }
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body_text) {
-            for key in ["error", "message"] {
-                if let Some(msg) = map.get(key).and_then(Value::as_str).map(str::trim)
-                    && !msg.is_empty()
-                {
-                    bail!("{msg}");
-                }
-            }
-        }
-        let plain = body_text.trim();
-        if !plain.is_empty() && plain.len() <= 160 {
-            bail!("{plain}");
-        }
-        bail!("Upload failed (HTTP {status}).");
-    }
-
-    let mut raw_url: Option<String> = None;
-    let mut final_mime = mime.to_owned();
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body_text) {
-        if let Some(sha) = map.get("sha256").and_then(Value::as_str)
-            && !sha.eq_ignore_ascii_case(hash_hex)
-        {
-            bail!("Uploaded file checksum did not match.");
-        }
-        if let Some(url) = map.get("url").and_then(Value::as_str) {
-            raw_url = Some(url.to_owned());
-        }
-        if let Some(t) = map.get("type").and_then(Value::as_str).map(str::trim)
-            && !t.is_empty()
-        {
-            final_mime = t.to_owned();
-        }
-    }
-    normalize_uploaded_picture_url(raw_url.as_deref(), hash_hex, &final_mime, file_name)
-}
-
-/// Upload an image to the user's BUD-03 Blossom server(s) (or `upload.iris.to` fallback).
-pub async fn upload_profile_picture(
-    keys: &Keys,
-    bytes: &[u8],
-    file_name: &str,
-    servers_override: Option<&[String]>,
-) -> Result<String> {
-    ensure!(!bytes.is_empty(), "Selected image file is empty.");
-    ensure!(
-        bytes.len() <= MAX_AVATAR_UPLOAD_BYTES,
-        "Image must be 10 MB or smaller."
-    );
-    let mime = detect_image_mime(bytes).context("Select a PNG, JPEG, WebP, GIF, or AVIF image.")?;
-    let hash_hex = hex::encode(Sha256::digest(bytes));
-    let now_sec = Timestamp::now().as_secs();
-    let auth_event = build_blossom_auth_event(keys, file_name, &hash_hex, now_sec)?;
-    let auth_json = serde_json::to_string(&auth_event)?;
-    let auth_header = format!("Nostr {}", STANDARD.encode(auth_json.as_bytes()));
-
-    let servers: Vec<String> = if let Some(list) = servers_override {
-        list.iter()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        let bud03 = query_social_lists(&[keys.public_key()], &[10063]).await;
-        let mut list = select_latest_blossom_servers(&bud03, keys.public_key());
-        if !list
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(BLOSSOM_UPLOAD_URL))
-        {
-            list.push(BLOSSOM_UPLOAD_URL.to_owned());
-        }
-        list
-    };
-    ensure!(!servers.is_empty(), "No picture upload server available.");
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .build()
-        .context("Could not start picture upload.")?;
-
-    let mut last_err = anyhow::anyhow!("Couldn’t upload picture.");
-    for server in servers {
-        let upload_url = format!("{}/upload", server.trim_end_matches('/'));
-        let resp = match client
-            .put(&upload_url)
-            .header("Accept", "application/json")
-            .header("Authorization", &auth_header)
-            .header("Content-Type", mime)
-            .header("X-SHA-256", &hash_hex)
-            .body(bytes.to_vec())
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                last_err = anyhow::anyhow!("Network error uploading picture: {err}");
-                continue;
-            }
-        };
-        let status = resp.status().as_u16();
-        let reason = resp
-            .headers()
-            .get("x-reason")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-        let body = resp.text().await.unwrap_or_default();
-        match parse_blossom_response(status, &body, reason.as_deref(), &hash_hex, mime, file_name) {
-            Ok(url) => return Ok(url),
-            Err(err) => last_err = err,
-        }
-    }
-    Err(last_err)
-}
-
 fn latest_profile_event(events: Vec<Event>, author: nostr::PublicKey) -> Option<Event> {
     let max_ts = Timestamp::now().as_secs().saturating_add(300);
     events
@@ -426,9 +236,11 @@ fn latest_profile_event(events: Vec<Event>, author: nostr::PublicKey) -> Option<
         .max_by_key(|e| (e.created_at, Reverse(e.id)))
 }
 
-/// Upload an optional image file, merge lossless kind-0 edits against the latest known
-/// profile event, sign and publish to relays, and return the resulting profile snapshot.
+/// Save an optional image through the local Hashtree store (which persists it for P2P
+/// seeding and decides which Blossom servers, if any, to mirror to), merge lossless
+/// kind-0 edits against the latest known profile event, sign and publish to relays.
 pub async fn save_profile(
+    app_root: Option<&Path>,
     keys: &Keys,
     name: Option<String>,
     mut picture: Option<String>,
@@ -436,9 +248,17 @@ pub async fn save_profile(
 ) -> Result<SavedProfile> {
     let mut local_avatar = None;
     if let Some((bytes, file_name)) = image_file {
+        let mime = detect_image_mime(&bytes)
+            .context("Select a PNG, JPEG, WebP, GIF, AVIF, or BMP image.")?;
         local_avatar = Avatar::from_image_bytes(&bytes).map(Arc::new);
-        let uploaded_url = upload_profile_picture(keys, &bytes, &file_name, None).await?;
-        picture = Some(uploaded_url);
+        let written = put_encrypted_file(app_root, keys, &bytes, &file_name, mime, None).await?;
+        if let Some(root) = app_root
+            && let Some(av) = local_avatar.as_ref()
+            && let Some(png) = av.png_bytes()
+        {
+            save_shrunk_avatar_png(root, &written.url, &png);
+        }
+        picture = Some(written.url);
     }
 
     let existing_events = query_social_lists(&[keys.public_key()], &[0]).await;
@@ -461,6 +281,31 @@ pub async fn save_profile(
         .and_then(sanitize_picture_url)
         .unwrap_or_default();
 
+    // Prefer shrunk avatar LRU / local Hashtree store for `htree://` pictures before HTTPS imgproxy.
+    if local_avatar.is_none() && final_picture.starts_with("htree://") {
+        if let Some(root) = app_root
+            && let Some(png) = load_shrunk_avatar_png(root, &final_picture)
+        {
+            local_avatar = Avatar::from_shrunk_png_bytes(&png).map(Arc::new);
+        }
+        if local_avatar.is_none()
+            && let Some(bytes) = read_htree_picture_bytes(
+                app_root,
+                &final_picture,
+                Some(keys.public_key()),
+                MAX_AVATAR_UPLOAD_BYTES,
+            )
+            .await
+            && let Some(av) = Avatar::from_image_bytes(&bytes)
+        {
+            if let Some(root) = app_root
+                && let Some(png) = av.png_bytes()
+            {
+                save_shrunk_avatar_png(root, &final_picture, &png);
+            }
+            local_avatar = Some(Arc::new(av));
+        }
+    }
     if local_avatar.is_none()
         && !final_picture.is_empty()
         && let Some(proxied) = proxy_url(&final_picture)
@@ -481,6 +326,11 @@ pub async fn save_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::blobs::{
+        load_public_blobs, load_shrunk_avatar_png, put_encrypted_file, read_htree_picture_bytes,
+        save_shrunk_avatar_png,
+    };
+    use sha2::Digest;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -530,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_secret_keys_and_unsafe_picture_urls() {
+    fn rejects_secret_keys_and_unsafe_picture_urls_while_allowing_htree_pictures() {
         let keys = Keys::generate();
         assert!(build_profile_event(&keys, None, Some("hi nsec1secret"), None, 10).is_err());
         assert!(
@@ -557,6 +407,35 @@ mod tests {
             build_profile_event(&keys, None, Some("Alice"), Some("javascript:alert(1)"), 10)
                 .is_err()
         );
+        assert!(
+            build_profile_event(&keys, None, Some("Alice"), Some("htree://not-an-nhash"), 10)
+                .is_err()
+        );
+        let plain_nhash = hashtree_core::nhash_encode(&[0x42u8; 32]).unwrap();
+        assert!(
+            build_profile_event(
+                &keys,
+                None,
+                Some("Alice"),
+                Some(&format!("htree://{plain_nhash}/evil.svg")),
+                10
+            )
+            .is_err()
+        );
+        let chk_nhash = hashtree_core::nhash_encode_full(&hashtree_core::NHashData {
+            hash: [0x42u8; 32],
+            decrypt_key: Some(hashtree_core::ObjectKey::from_bytes(&[0x11u8; 32]).unwrap()),
+        })
+        .unwrap();
+        let htree_url = format!("htree://{chk_nhash}/avatar.png");
+        assert_eq!(
+            sanitize_picture_url(&htree_url).as_deref(),
+            Some(htree_url.as_str())
+        );
+        assert_eq!(
+            sanitize_picture_url(&format!("nhash://{chk_nhash}/avatar.png")).as_deref(),
+            Some(htree_url.as_str())
+        );
         assert_eq!(
             sanitize_picture_url("https://cdn.iris.to/pic.png").as_deref(),
             Some("https://cdn.iris.to/pic.png")
@@ -564,7 +443,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blossom_upload_signs_bud02_auth_and_normalizes_cdn_host() -> Result<()> {
+    async fn hashtree_put_encrypted_file_stores_locally_mirrors_ciphertext_and_decrypts()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
         let keys = Keys::generate();
         let png = {
             let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x20, 0x80, 0xff, 0xff]));
@@ -572,42 +453,106 @@ mod tests {
             img.write_to(&mut out, image::ImageFormat::Png)?;
             out.into_inner()
         };
-        let expected_hash = hex::encode(Sha256::digest(&png));
 
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let expected_hash_srv = expected_hash.clone();
+        let png_for_srv = png.clone();
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = vec![0u8; 8192];
+            let mut buf = vec![0u8; 16384];
             let n = socket.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.starts_with("PUT /upload HTTP/1.1"), "{req}");
+            let raw = &buf[..n];
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP header separator");
+            let head = String::from_utf8_lossy(&raw[..sep]);
+            let body_bytes = &raw[sep + 4..];
+            assert!(head.starts_with("PUT /upload HTTP/1.1"), "{head}");
             assert!(
-                req.to_ascii_lowercase()
-                    .contains(&format!("x-sha-256: {expected_hash_srv}")),
-                "{req}"
+                head.to_ascii_lowercase()
+                    .contains("content-type: application/octet-stream"),
+                "{head}"
             );
-            assert!(req.contains("authorization: Nostr ") || req.contains("Authorization: Nostr "));
-            let body = serde_json::json!({
-                "url": format!("https://upload.iris.to/{expected_hash_srv}.png"),
-                "sha256": expected_hash_srv,
-                "type": "image/png"
+            assert!(
+                head.contains("authorization: Nostr ") || head.contains("Authorization: Nostr ")
+            );
+            // Must upload CHK-encrypted ciphertext (never raw plaintext PNG bytes) so upload.iris.to accepts it.
+            assert_ne!(body_bytes, png_for_srv.as_slice());
+            assert!(!body_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+            let cipher_hex = hex::encode(sha2::Sha256::digest(body_bytes));
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains(&format!("x-sha-256: {cipher_hex}")),
+                "{head}"
+            );
+            let resp_body = serde_json::json!({
+                "url": format!("https://upload.iris.to/{cipher_hex}"),
+                "sha256": cipher_hex,
+                "type": "application/octet-stream"
             })
             .to_string();
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
+                resp_body.len(),
+                resp_body
             );
             socket.write_all(resp.as_bytes()).await.unwrap();
         });
 
-        let url =
-            upload_profile_picture(&keys, &png, "face.png", Some(&[format!("http://{addr}")]))
-                .await?;
+        let written = put_encrypted_file(
+            Some(dir.path()),
+            &keys,
+            &png,
+            "face.png",
+            "image/png",
+            Some(&[format!("http://{addr}")]),
+        )
+        .await?;
         server.await?;
-        assert_eq!(url, format!("https://cdn.iris.to/{expected_hash}.png"));
+        assert!(written.stored_local);
+        assert!(written.cid.key.is_some());
+        assert_eq!(written.url, format!("htree://{}/face.png", written.nhash));
+        assert!(load_public_blobs(dir.path()).contains(&written.hash));
+
+        // Decrypting from local Hashtree recovers the exact original PNG bytes.
+        let decrypted =
+            read_htree_picture_bytes(Some(dir.path()), &written.url, None, 1024 * 1024).await;
+        assert_eq!(decrypted.as_deref(), Some(png.as_slice()));
+
+        // Shrunk avatar disk LRU round-trips cleanly.
+        let avatar = Avatar::from_image_bytes(&png).expect("decode avatar");
+        let shrunk_png = avatar.png_bytes().expect("shrunk png");
+        save_shrunk_avatar_png(dir.path(), &written.url, &shrunk_png);
+        assert_eq!(
+            load_shrunk_avatar_png(dir.path(), &written.url).as_deref(),
+            Some(shrunk_png.as_slice())
+        );
+
+        // Blossom-free mode (0 write servers): persists locally + P2P index without HTTP.
+        let local_dir = tempfile::tempdir()?;
+        let local_only = put_encrypted_file(
+            Some(local_dir.path()),
+            &keys,
+            &png,
+            "face.png",
+            "image/png",
+            Some(&[]),
+        )
+        .await?;
+        assert!(local_only.stored_local);
+        assert!(local_only.servers.is_empty());
+        assert_eq!(
+            local_only.url,
+            format!("htree://{}/face.png", local_only.nhash)
+        );
+        assert!(load_public_blobs(local_dir.path()).contains(&local_only.hash));
+        assert_eq!(
+            read_htree_picture_bytes(Some(local_dir.path()), &local_only.url, None, 1024 * 1024)
+                .await
+                .as_deref(),
+            Some(png.as_slice())
+        );
         Ok(())
     }
 }

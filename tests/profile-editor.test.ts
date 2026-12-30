@@ -5,6 +5,10 @@ import test from 'node:test'
 import { WebSocketServer } from 'ws'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { nsecEncode } from 'nostr-tools/nip19'
+import { fromHex } from '@hashtree/core'
+import { getSharedBlockCache, resetSharedBlockCacheForTests, BoundedBlockStore } from '../src/block-cache.ts'
+import { getHashtreeInstance } from '../src/hashtree.ts'
+import { setBlossomServersOverride } from '../src/pack.ts'
 import {
   BLOSSOM_AUTH_KIND,
   buildSimpleProfileDraft,
@@ -157,17 +161,18 @@ test('normalizeUploadedPictureUrl rewrites upload.iris.to and blossom.iris.to to
   )
 })
 
-test('uploadProfilePicture signs BUD-02 kind 24242 auth, sends PUT /upload, and returns cdn.iris.to URL', async () => {
+test('uploadProfilePicture CHK-encrypts into local Hashtree, mirrors ciphertext via BUD-02, and returns htree://<nhash>/<filename>', async () => {
+  resetSharedBlockCacheForTests(new BoundedBlockStore({ useIndexedDb: false }))
   const sk = generateSecretKey()
   const pubkey = getPublicKey(sk)
   const payload = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
-  const expectedHash = createHash('sha256').update(payload).digest('hex')
   const file = Object.assign(new Blob([payload], { type: 'image/png' }), { name: 'avatar.png' })
 
   let seenUrl = ''
   const seenAuthEvents: Event[] = []
   let seenShaHeader = ''
   let seenContentType = ''
+  let seenBody: Uint8Array | undefined
 
   const result = await uploadProfilePicture(file, {
     pubkey,
@@ -178,15 +183,21 @@ test('uploadProfilePicture signs BUD-02 kind 24242 auth, sends PUT /upload, and 
       const headers = new Headers(init?.headers)
       seenShaHeader = headers.get('x-sha-256') ?? ''
       seenContentType = headers.get('content-type') ?? ''
+      const bodyBytes = init?.body instanceof Uint8Array ? init.body : new Uint8Array()
+      seenBody = bodyBytes
+      const cipherHash = createHash('sha256').update(bodyBytes).digest('hex')
+      assert.equal(seenShaHeader, cipherHash)
+      // Must upload CHK-encrypted ciphertext (never raw PNG bytes) so upload.iris.to accepts it.
+      assert.notDeepEqual(bodyBytes, payload)
       const auth = headers.get('authorization') ?? ''
       assert.ok(auth.startsWith('Nostr '))
       seenAuthEvents.push(JSON.parse(Buffer.from(auth.slice(6), 'base64').toString('utf8')) as Event)
       return new Response(
         JSON.stringify({
-          url: `https://upload.iris.to/${expectedHash}.png`,
-          sha256: expectedHash,
-          type: 'image/png',
-          size: payload.byteLength,
+          url: `https://upload.iris.to/${cipherHash}`,
+          sha256: cipherHash,
+          type: 'application/octet-stream',
+          size: bodyBytes.byteLength,
         }),
         { status: 201, headers: { 'content-type': 'application/json' } },
       )
@@ -194,20 +205,63 @@ test('uploadProfilePicture signs BUD-02 kind 24242 auth, sends PUT /upload, and 
   })
 
   assert.equal(seenUrl, 'https://upload.iris.to/upload')
-  assert.equal(seenShaHeader, expectedHash)
-  assert.equal(seenContentType, 'image/png')
+  assert.ok(seenBody && seenBody.byteLength > 0)
+  assert.equal(seenShaHeader, result.hashHex)
+  assert.equal(seenContentType, 'application/octet-stream')
   assert.equal(seenAuthEvents.length, 1)
   const seenAuthEvent = seenAuthEvents[0]
   assert.ok(verifyEvent(seenAuthEvent))
   assert.equal(seenAuthEvent.kind, BLOSSOM_AUTH_KIND)
   assert.equal(seenAuthEvent.pubkey, pubkey)
   assert.ok(seenAuthEvent.tags.some((t) => t[0] === 't' && t[1] === 'upload'))
-  assert.ok(seenAuthEvent.tags.some((t) => t[0] === 'x' && t[1] === expectedHash))
-  assert.equal(result.url, `https://cdn.iris.to/${expectedHash}.png`)
-  assert.equal(result.hashHex, expectedHash)
+  assert.ok(seenAuthEvent.tags.some((t) => t[0] === 'x' && t[1] === result.hashHex))
+  assert.ok(result.nhash && result.nhash.startsWith('nhash1'))
+  assert.equal(result.url, `htree://${result.nhash}/avatar.png`)
   assert.equal(result.size, payload.byteLength)
+  assert.equal(result.storedLocal, true)
+  const cachedCipherBlock = await getSharedBlockCache().get(fromHex(result.hashHex))
+  assert.deepEqual(
+    cachedCipherBlock,
+    seenBody,
+    'uploaded encrypted profile pic block must be saved in local Hashtree for P2P seeding',
+  )
+  // Reading back via Hashtree instance decrypts the exact original image bytes.
+  const decrypted = await getHashtreeInstance().readHtreeFile(
+    (await import('../src/hashtree.ts')).parseHtreePictureUrl(result.url)!.cid,
+  )
+  assert.deepEqual(decrypted, payload)
 
-  // Rejects non-image files and surfaces server errors cleanly.
+  // Blossom-free mode: Hashtree instance decides zero Blossom writes, persists locally, and returns htree://<nhash>/<filename>.
+  resetSharedBlockCacheForTests(new BoundedBlockStore({ useIndexedDb: false }))
+  setBlossomServersOverride([])
+  try {
+    let blossomCalls = 0
+    const localOnly = await uploadProfilePicture(file, {
+      pubkey,
+      signer: { pubkey, signEvent: (draft) => finalizeEvent(draft, sk) },
+      fetchImpl: async () => {
+        blossomCalls += 1
+        throw new Error('Blossom must not be called in Blossom-free mode')
+      },
+    })
+    assert.equal(blossomCalls, 0)
+    assert.equal(localOnly.storedLocal, true)
+    assert.deepEqual(localOnly.servers, [])
+    assert.equal(localOnly.url, `htree://${localOnly.nhash}/avatar.png`)
+    assert.deepEqual(await getSharedBlockCache().get(fromHex(localOnly.hashHex)), seenBody)
+    const draft = buildSimpleProfileDraft(null, { name: 'LAN Player', picture: localOnly.url }, 1000)
+    assert.equal(JSON.parse(draft.content).picture, localOnly.url)
+
+    const writeStore = await getHashtreeInstance().createWriteStore({
+      pubkey,
+      signEvent: (draft) => finalizeEvent(draft, sk),
+    })
+    assert.equal(writeStore, getHashtreeInstance().localStore)
+  } finally {
+    setBlossomServersOverride(undefined)
+  }
+
+  // Rejects non-image & SVG files and surfaces server errors cleanly.
   const textFile = Object.assign(new Blob(['hello'], { type: 'text/plain' }), { name: 'note.txt' })
   await assert.rejects(
     () =>
@@ -215,7 +269,16 @@ test('uploadProfilePicture signs BUD-02 kind 24242 auth, sends PUT /upload, and 
         pubkey,
         signer: { pubkey, signEvent: (draft) => finalizeEvent(draft, sk) },
       }),
-    /Select an image file/,
+    /Select a PNG, JPEG, WebP/,
+  )
+  const svgFile = Object.assign(new Blob(['<svg/>'], { type: 'image/svg+xml' }), { name: 'evil.svg' })
+  await assert.rejects(
+    () =>
+      uploadProfilePicture(svgFile, {
+        pubkey,
+        signer: { pubkey, signEvent: (draft) => finalizeEvent(draft, sk) },
+      }),
+    /Select a PNG, JPEG, WebP/,
   )
 
   await assert.rejects(
@@ -232,7 +295,7 @@ test('uploadProfilePicture signs BUD-02 kind 24242 auth, sends PUT /upload, and 
     /Raw media uploads require write access/,
   )
 
-  const authDraft = createBlossomUploadAuthEvent('dir/my-pic.webp', expectedHash, 1000)
+  const authDraft = createBlossomUploadAuthEvent('dir/my-pic.webp', result.hashHex, 1000)
   assert.equal(authDraft.content, 'Upload my-pic.webp')
 })
 

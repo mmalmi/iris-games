@@ -50,6 +50,7 @@ import {
   type Broadcast,
 } from './links.ts'
 import { computePipLayout, type PipLayout } from './media.ts'
+import { deriveConfiguredBlossomServers } from '../hashtree.ts'
 
 const MAX_LIVE_RAM_BYTES = 32 * 1024 * 1024
 const CAPTURE_FPS = 24
@@ -57,7 +58,6 @@ const MAX_CAPTURE_EDGE = 1280
 const LIVE_HEARTBEAT_MS = 5 * 60_000
 const BLOSSOM_BACKOFF_BASE_MS = 5_000
 const BLOSSOM_BACKOFF_MAX_MS = 30_000
-const DEFAULT_LIVE_BLOSSOM_WRITERS = ['https://upload.iris.to'] as const
 const NIP71_VIDEO_KIND = 34235
 
 function nowSec(): number {
@@ -76,10 +76,10 @@ function hasExplicitBlossomEnv(): boolean {
 }
 
 export function resolveLiveBlossomWriters(): string[] {
-  const configured = getBlossomServers()
-  if (configured.length === 0) return []
+  const servers = deriveConfiguredBlossomServers().filter((s) => s.write).map((s) => s.url)
+  if (servers.length === 0) return []
   if (isLoopbackHost() && !hasExplicitBlossomEnv()) return []
-  return [...DEFAULT_LIVE_BLOSSOM_WRITERS]
+  return servers
 }
 
 function buildRoundedRectPath(x: number, y: number, w: number, h: number, r: number): Path2D | undefined {
@@ -801,7 +801,7 @@ function createLiveReadStore(
       if (useBlossom) {
         try {
           return await remoteBlock(hash, MAX_CACHE_BLOCK_BYTES, signal, undefined, {
-            extraBlossomServers: DEFAULT_LIVE_BLOSSOM_WRITERS,
+            extraBlossomServers: resolveLiveBlossomWriters(),
           })
         } catch {
           return null

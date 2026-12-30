@@ -53,7 +53,7 @@ function rewriteAssetHref(el: HtmlRewriterElement, attr: 'href' | 'src'): void {
 const FALLBACK_SECURITY_HEADERS: readonly (readonly [string, string])[] = [
   [
     'Content-Security-Policy',
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://imgproxy.iris.to; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; frame-src https://login.iris.to; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'",
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://imgproxy.iris.to; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; frame-src https://login.iris.to; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'",
   ],
   ['Referrer-Policy', 'no-referrer'],
   ['Permissions-Policy', 'camera=(self), microphone=(self), geolocation=()'],

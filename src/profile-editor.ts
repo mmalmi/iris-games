@@ -2,13 +2,21 @@ import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays } from './relays.ts'
 import { publishPublicNostr, queryPublicNostr } from './nostr-bus.ts'
 import { resolveBrowserSigner, type PresenceSigner } from './presence.ts'
-import { isHexPubkey, sanitizePictureUrl } from './publisher-trust.ts'
-import { resolveOwnBlossomWriteUrls } from './blossom-servers.ts'
+import { isHexPubkey, sanitizeProfilePictureUrl } from './publisher-trust.ts'
+import {
+  BLOSSOM_AUTH_EXPIRATION_SECONDS,
+  BLOSSOM_AUTH_KIND,
+  DEFAULT_BLOSSOM_READ_HOST,
+  DEFAULT_BLOSSOM_WRITE_URL,
+  SAFE_RASTER_IMAGE_MIMES,
+  createBlossomUploadAuthEvent,
+  getHashtreeInstance,
+  normalizeUploadedBlobUrl,
+} from './hashtree.ts'
 
-export const BLOSSOM_UPLOAD_URL = 'https://upload.iris.to'
-export const BLOSSOM_READ_HOST = 'cdn.iris.to'
-export const BLOSSOM_AUTH_KIND = 24242
-export const BLOSSOM_AUTH_EXPIRATION_SECONDS = 300
+export const BLOSSOM_UPLOAD_URL = DEFAULT_BLOSSOM_WRITE_URL
+export const BLOSSOM_READ_HOST = DEFAULT_BLOSSOM_READ_HOST
+export { BLOSSOM_AUTH_EXPIRATION_SECONDS, BLOSSOM_AUTH_KIND, createBlossomUploadAuthEvent }
 export const MAX_AVATAR_UPLOAD_BYTES = 10 * 1024 * 1024
 export const MAX_PROFILE_NAME_LENGTH = 64
 export const MAX_PROFILE_ABOUT_LENGTH = 280
@@ -22,31 +30,28 @@ export interface SimpleProfileFields {
 export interface UploadedPicture {
   url: string
   hashHex: string
+  nhash?: string
   mimeType: string
   size: number
-  /** Blossom servers that accepted the upload. */
+  storedLocal?: boolean
+  /** Blossom servers that accepted the upload (empty when stored local/P2P-only). */
   servers?: string[]
 }
 
 export type ProfileEditorSigner = PresenceSigner
 
-const MIME_EXTENSIONS: Record<string, string> = {
-  'image/avif': '.avif',
-  'image/gif': '.gif',
-  'image/jpeg': '.jpg',
-  'image/png': '.png',
-  'image/svg+xml': '.svg',
-  'image/webp': '.webp',
-}
-
 const EXT_MIMES: Record<string, string> = {
   '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
   '.gif': 'image/gif',
   '.jpeg': 'image/jpeg',
   '.jpg': 'image/jpeg',
   '.png': 'image/png',
-  '.svg': 'image/svg+xml',
   '.webp': 'image/webp',
+}
+
+function sanitizeEditablePictureRef(raw: string): string {
+  return sanitizeProfilePictureUrl(raw)
 }
 
 function isNewerEvent(candidate: Pick<Event, 'created_at' | 'id'>, existing: Pick<Event, 'created_at' | 'id'> | null): boolean {
@@ -234,7 +239,7 @@ export function buildSimpleProfileDraft(
   if (edits.picture !== undefined) {
     const trimmed = edits.picture.trim()
     if (trimmed) {
-      const safe = sanitizePictureUrl(trimmed)
+      const safe = sanitizeEditablePictureRef(trimmed)
       if (!safe) {
         throw new Error('Enter a valid http(s) picture URL.')
       }
@@ -286,180 +291,13 @@ export function normalizeImageMimeType(fileType: string | undefined, fileName: s
   return ''
 }
 
-function extensionForImage(mimeType: string, fileName: string): string {
-  if (MIME_EXTENSIONS[mimeType]) return MIME_EXTENSIONS[mimeType]
-  const dot = fileName.lastIndexOf('.')
-  if (dot >= 0) {
-    const ext = fileName.slice(dot).toLowerCase()
-    if (/^\.[a-z0-9]{1,8}$/.test(ext)) return ext
-  }
-  return '.png'
-}
-
 export function normalizeUploadedPictureUrl(
   rawUrl: unknown,
   hashHex: string,
   mimeType: string,
   fileName: string,
 ): string {
-  if (typeof rawUrl === 'string' && rawUrl.trim()) {
-    const safe = sanitizePictureUrl(rawUrl)
-    if (!safe) throw new Error('Upload server returned an invalid URL.')
-    const parsed = new URL(safe)
-    const host = parsed.hostname.toLowerCase()
-    if (host === 'blossom.iris.to' || host === 'upload.iris.to') {
-      parsed.hostname = BLOSSOM_READ_HOST
-    }
-    return parsed.href
-  }
-  return `https://${BLOSSOM_READ_HOST}/${hashHex}${extensionForImage(mimeType, fileName)}`
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let out = ''
-  for (const byte of bytes) out += byte.toString(16).padStart(2, '0')
-  return out
-}
-
-function utf8ToBase64(text: string): string {
-  const bytes = new TextEncoder().encode(text)
-  if (typeof btoa === 'function') {
-    let binary = ''
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-    }
-    return btoa(binary)
-  }
-  return Buffer.from(bytes).toString('base64')
-}
-
-export function createBlossomUploadAuthEvent(
-  fileName: string,
-  hashHex: string,
-  nowSec = Math.floor(Date.now() / 1000),
-): EventTemplate {
-  const safeName = fileName.trim().split('/').filter(Boolean).pop() || 'avatar.png'
-  return {
-    kind: BLOSSOM_AUTH_KIND,
-    created_at: nowSec,
-    content: `Upload ${safeName}`,
-    tags: [
-      ['t', 'upload'],
-      ['x', hashHex],
-      ['expiration', String(nowSec + BLOSSOM_AUTH_EXPIRATION_SECONDS)],
-    ],
-  }
-}
-
-function extractUploadError(status: number, bodyText: string, reasonHeader: string | null): string {
-  const header = reasonHeader?.trim()
-  if (header) return header
-  try {
-    const parsed = JSON.parse(bodyText) as { error?: unknown; message?: unknown }
-    if (typeof parsed.error === 'string' && parsed.error.trim()) return parsed.error.trim()
-    if (typeof parsed.message === 'string' && parsed.message.trim()) return parsed.message.trim()
-  } catch {
-    /* Plain text fallback. */
-  }
-  const plain = bodyText.trim()
-  if (plain && plain.length <= 160) return plain
-  return `Upload failed (HTTP ${status}).`
-}
-
-function parseBlossomResponse(
-  status: number,
-  bodyText: string,
-  reasonHeader: string | null,
-  hashHex: string,
-  mimeType: string,
-  fileName: string,
-): { url: string; mimeType: string } {
-  if (status < 200 || status >= 300) {
-    throw new Error(extractUploadError(status, bodyText, reasonHeader))
-  }
-  let descriptor: { url?: unknown; sha256?: unknown; type?: unknown } = {}
-  if (bodyText.trim()) {
-    try {
-      const parsed: unknown = JSON.parse(bodyText)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        descriptor = parsed as { url?: unknown; sha256?: unknown; type?: unknown }
-      }
-    } catch {
-      /* Empty or non-JSON 2xx falls back to hash URL. */
-    }
-  }
-  if (typeof descriptor.sha256 === 'string' && descriptor.sha256.toLowerCase() !== hashHex) {
-    throw new Error('Uploaded file checksum did not match.')
-  }
-  const finalMime =
-    typeof descriptor.type === 'string' && descriptor.type.trim() ? descriptor.type.trim() : mimeType
-  return {
-    url: normalizeUploadedPictureUrl(descriptor.url, hashHex, finalMime, fileName),
-    mimeType: finalMime,
-  }
-}
-
-function uploadWithXhr(
-  uploadUrl: string,
-  bytes: Uint8Array<ArrayBuffer>,
-  mimeType: string,
-  fileName: string,
-  hashHex: string,
-  authHeader: string,
-  signal: AbortSignal | undefined,
-  onProgress: ((progress: number) => void) | undefined,
-): Promise<{ url: string; mimeType: string }> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    let settled = false
-    const finish = (fn: () => void) => {
-      if (settled) return
-      settled = true
-      signal?.removeEventListener('abort', onAbort)
-      fn()
-    }
-    const onAbort = () => {
-      xhr.abort()
-      finish(() => reject(new DOMException('Upload cancelled', 'AbortError')))
-    }
-    if (signal?.aborted) {
-      finish(() => reject(new DOMException('Upload cancelled', 'AbortError')))
-      return
-    }
-    signal?.addEventListener('abort', onAbort, { once: true })
-    xhr.open('PUT', uploadUrl)
-    xhr.timeout = 45_000
-    xhr.setRequestHeader('Accept', 'application/json')
-    xhr.setRequestHeader('Authorization', authHeader)
-    xhr.setRequestHeader('Content-Type', mimeType)
-    xhr.setRequestHeader('X-SHA-256', hashHex)
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable && ev.total > 0) {
-        onProgress?.(Math.max(0, Math.min(1, ev.loaded / ev.total)))
-      }
-    }
-    xhr.onload = () => {
-      finish(() => {
-        try {
-          resolve(
-            parseBlossomResponse(
-              xhr.status,
-              xhr.responseText || '',
-              xhr.getResponseHeader('x-reason'),
-              hashHex,
-              mimeType,
-              fileName,
-            ),
-          )
-        } catch (err) {
-          reject(err)
-        }
-      })
-    }
-    xhr.onerror = () => finish(() => reject(new Error('Network error uploading picture.')))
-    xhr.ontimeout = () => finish(() => reject(new Error('Picture upload timed out.')))
-    xhr.send(new Blob([bytes], { type: mimeType }))
-  })
+  return normalizeUploadedBlobUrl(rawUrl, hashHex, mimeType, fileName)
 }
 
 export async function uploadProfilePicture(
@@ -480,8 +318,8 @@ export async function uploadProfilePicture(
   }
   const fileName = file.name?.trim() || 'avatar.png'
   const mimeType = normalizeImageMimeType(file.type, fileName)
-  if (!mimeType.startsWith('image/')) {
-    throw new Error('Select an image file.')
+  if (!SAFE_RASTER_IMAGE_MIMES.has(mimeType)) {
+    throw new Error('Select a PNG, JPEG, WebP, GIF, AVIF, or BMP image.')
   }
   if (file.size <= 0) {
     throw new Error('Selected image file is empty.')
@@ -494,119 +332,36 @@ export async function uploadProfilePicture(
   options.signal?.throwIfAborted()
   const bytes = new Uint8Array(new ArrayBuffer(rawBuffer.byteLength))
   bytes.set(new Uint8Array(rawBuffer))
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
-  options.signal?.throwIfAborted()
-  const hashHex = bytesToHex(digest)
 
   const signer = options.signer ?? (await resolveBrowserSigner(options.pubkey))
   if (!signer || signer.pubkey !== options.pubkey) {
     throw new Error('Sign in to upload a picture.')
   }
-  const authDraft = createBlossomUploadAuthEvent(fileName, hashHex)
-  const signedAuth = await signer.signEvent(authDraft)
-  options.signal?.throwIfAborted()
-  if (!signedAuth || signedAuth.kind !== BLOSSOM_AUTH_KIND || signedAuth.pubkey !== options.pubkey || !verifyEvent(signedAuth)) {
-    throw new Error('Couldn’t authorize the picture upload.')
-  }
 
-  const authHeader = `Nostr ${utf8ToBase64(JSON.stringify(signedAuth))}`
-
-  let targetServers: string[]
-  if (options.serverUrls && options.serverUrls.length > 0) {
-    targetServers = [...new Set(options.serverUrls.map((u) => u.trim().replace(/\/+$/, '')).filter(Boolean))]
-  } else if (options.serverUrl) {
-    targetServers = [options.serverUrl.trim().replace(/\/+$/, '')]
-  } else if (options.discoverOwnServers === false || (options.fetchImpl && options.discoverOwnServers !== true)) {
-    targetServers = [BLOSSOM_UPLOAD_URL]
-  } else {
-    targetServers = await resolveOwnBlossomWriteUrls(options.pubkey, BLOSSOM_UPLOAD_URL, {
-      signal: options.signal,
-    })
-  }
-  if (targetServers.length === 0) targetServers = [BLOSSOM_UPLOAD_URL]
-
-  const uploadToOne = (serverBase: string, reportProgress: boolean): Promise<{ server: string; url: string; mimeType: string }> => {
-    const uploadUrl = `${serverBase}/upload`
-    const run =
-      !options.fetchImpl && typeof XMLHttpRequest === 'function'
-        ? uploadWithXhr(
-            uploadUrl,
-            bytes,
-            mimeType,
-            fileName,
-            hashHex,
-            authHeader,
-            options.signal,
-            reportProgress ? options.onProgress : undefined,
-          )
-        : (async () => {
-            const fetcher = options.fetchImpl ?? fetch
-            const timeoutSignal = AbortSignal.timeout(45_000)
-            const reqSignal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal
-            const response = await fetcher(uploadUrl, {
-              method: 'PUT',
-              credentials: 'omit',
-              headers: {
-                Accept: 'application/json',
-                Authorization: authHeader,
-                'Content-Type': mimeType,
-                'X-SHA-256': hashHex,
-              },
-              body: bytes,
-              signal: reqSignal,
-            })
-            const text = await response.text()
-            return parseBlossomResponse(
-              response.status,
-              text,
-              response.headers.get('x-reason'),
-              hashHex,
-              mimeType,
-              fileName,
-            )
-          })()
-    return run.then((res) => ({ server: serverBase, ...res }))
-  }
-
-  // Fan out the single signed upload to all write servers in parallel and resolve as soon as
-  // any server confirms so a slow or hung Blossom server never blocks the user.
-  const acceptedServers: string[] = []
-  const uploaded = await new Promise<{ server: string; url: string; mimeType: string }>((resolve, reject) => {
-    let settled = false
-    let remaining = targetServers.length
-    let firstError: unknown
-    let hasError = false
-
-    targetServers.forEach((serverBase, idx) => {
-      uploadToOne(serverBase, idx === 0).then(
-        (res) => {
-          acceptedServers.push(res.server)
-          if (!settled) {
-            settled = true
-            resolve(res)
-          }
-        },
-        (err) => {
-          if (!hasError) {
-            hasError = true
-            firstError = err
-          }
-          remaining -= 1
-          if (!settled && remaining === 0) {
-            settled = true
-            reject(firstError)
-          }
-        },
-      )
-    })
+  // Write CHK-encrypted through the shared Hashtree instance: persists locally for P2P seeding,
+  // formats as `htree://<nhash>/<filename>` (matching Iris Chat), and mirrors ciphertext blocks
+  // to whichever Blossom servers Hashtree selects (so servers like upload.iris.to accept them).
+  const stored = await getHashtreeInstance().putEncryptedFile(bytes, {
+    mimeType,
+    fileName,
+    pubkey: options.pubkey,
+    signer,
+    serverUrl: options.serverUrl,
+    serverUrls: options.serverUrls,
+    discoverOwnServers: options.discoverOwnServers,
+    signal: options.signal,
+    onProgress: options.onProgress,
+    fetchImpl: options.fetchImpl,
   })
 
   return {
-    url: uploaded.url,
-    hashHex,
-    mimeType: uploaded.mimeType,
-    size: bytes.byteLength,
-    servers: [...acceptedServers],
+    url: stored.url,
+    hashHex: stored.hashHex,
+    nhash: stored.nhash,
+    mimeType: stored.mimeType,
+    size: stored.size,
+    storedLocal: stored.storedLocal,
+    servers: stored.servers,
   }
 }
 

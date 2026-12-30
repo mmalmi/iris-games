@@ -87,8 +87,8 @@ test('signed-in user can edit name, picture (via Blossom upload), and about in S
   )
 
   const published: Event[] = []
-  const uploadCalls: Array<{ sha256: string; authKind: number; authPubkey: string; contentType: string }> = []
-  const expectedHash = createHash('sha256').update(TINY_PNG).digest('hex')
+  const uploadCalls: Array<{ sha256: string; authKind: number; authPubkey: string; contentType: string; isPlainPng: boolean }> = []
+  const uploadedBlobs = new Map<string, Buffer>()
 
   await setupSignedInContext(context, baseURL!, async (route) => {
     const req = route.request()
@@ -98,24 +98,41 @@ test('signed-in user can edit name, picture (via Blossom upload), and about in S
       expect(authHeader.startsWith('Nostr ')).toBe(true)
       const authEvent = JSON.parse(Buffer.from(authHeader.slice(6), 'base64').toString('utf8')) as Event
       expect(verifyEvent(authEvent)).toBe(true)
+      const bodyBuf = req.postDataBuffer() ?? Buffer.alloc(0)
+      const cipherHash = createHash('sha256').update(bodyBuf).digest('hex')
+      uploadedBlobs.set(cipherHash, bodyBuf)
       uploadCalls.push({
         sha256: headers['x-sha-256'] ?? '',
         authKind: authEvent.kind,
         authPubkey: authEvent.pubkey,
         contentType: headers['content-type'] ?? '',
+        isPlainPng: bodyBuf.equals(TINY_PNG),
       })
       await route.fulfill({
         status: 201,
         contentType: 'application/json',
         headers: { 'access-control-allow-origin': '*' },
         body: JSON.stringify({
-          url: `https://upload.iris.to/${expectedHash}.png`,
-          sha256: expectedHash,
-          type: 'image/png',
-          size: TINY_PNG.byteLength,
+          url: `https://upload.iris.to/${cipherHash}`,
+          sha256: cipherHash,
+          type: 'application/octet-stream',
+          size: bodyBuf.byteLength,
         }),
       })
       return true
+    }
+    if (req.url().startsWith('https://cdn.iris.to/') && req.method() === 'GET') {
+      const hash = req.url().slice('https://cdn.iris.to/'.length).split('.')[0] ?? ''
+      const hit = uploadedBlobs.get(hash)
+      if (hit) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/octet-stream',
+          headers: { 'access-control-allow-origin': '*' },
+          body: hit,
+        })
+        return true
+      }
     }
     if (req.url().startsWith('https://imgproxy.iris.to/')) {
       await route.fulfill({
@@ -190,21 +207,22 @@ test('signed-in user can edit name, picture (via Blossom upload), and about in S
   await expect(editor.getByTestId('profile-editor-picture')).toHaveValue('https://cdn.iris.to/old-avatar.png')
   await expect(editor.getByTestId('profile-editor-save')).toBeDisabled()
 
-  // Upload a picture via Blossom -> normalizes upload.iris.to URL to cdn.iris.to.
+  // Upload a picture via Hashtree -> CHK-encrypts for upload.iris.to and sets htree://<nhash>/arcade-icon.png.
   await editor.getByTestId('profile-editor-picture-file').setInputFiles({
     name: 'arcade-icon.png',
     mimeType: 'image/png',
     buffer: TINY_PNG,
   })
-  await expect(editor.getByTestId('profile-editor-picture')).toHaveValue(`https://cdn.iris.to/${expectedHash}.png`)
-  expect(uploadCalls).toEqual([
-    {
-      sha256: expectedHash,
-      authKind: BLOSSOM_AUTH_KIND,
-      authPubkey: pk,
-      contentType: 'image/png',
-    },
-  ])
+  await expect(editor.getByTestId('profile-editor-picture')).toHaveValue(/^htree:\/\/nhash1[a-z0-9]+\/arcade-icon\.png$/)
+  const uploadedHtreeUrl = await editor.getByTestId('profile-editor-picture').inputValue()
+  expect(uploadCalls.length).toBe(1)
+  expect(uploadCalls[0]).toMatchObject({
+    authKind: BLOSSOM_AUTH_KIND,
+    authPubkey: pk,
+    contentType: 'application/octet-stream',
+    isPlainPng: false,
+  })
+  expect(uploadCalls[0]!.sha256).toMatch(/^[0-9a-f]{64}$/)
 
   // Edit Name & About, then save.
   await editor.getByTestId('profile-editor-name').fill('Neon Hopper')
@@ -222,15 +240,16 @@ test('signed-in user can edit name, picture (via Blossom upload), and about in S
     name: 'arcade_handle',
     display_name: 'Neon Hopper',
     about: 'Building tiny browser games.',
-    picture: `https://cdn.iris.to/${expectedHash}.png`,
+    picture: uploadedHtreeUrl,
     website: 'https://arcade.example',
     nip05: 'arcade@example.com',
     lud16: 'arcade@npub.cash',
   })
   expect(kind0Published[0].tags).toEqual([['i', 'github:arcade', 'verified']])
 
-  // Settings header pill updates immediately with the new name.
+  // Settings header pill updates immediately with the new name and renders the htree:// avatar via blob URL.
   await expect(page.locator('.viewer-pill')).toContainText('Neon Hopper')
+  await expect(page.locator('.viewer-pill img.iris-avatar-image')).toHaveAttribute('src', /^blob:/)
 
   // 3. Edit profile from the top-right "Your profile" modal as well.
   await page.getByRole('button', { name: 'Your profile', exact: true }).click()
