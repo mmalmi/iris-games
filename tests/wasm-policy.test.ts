@@ -60,6 +60,8 @@ test('wasm-v1 games allow bounded memory, tables, optional hooks and extra expor
       ['write_save', [], i32],
       ['alloc_asset', [i32], i32],
       ['load_asset', [i32, i32, i32], i32],
+      ['alloc_job', [i32], i32],
+      ['run_job', [i32, i32, i32], i32],
       ['extra', [i32]],
     ],
     {
@@ -119,6 +121,8 @@ test('required and optional game exports must have exact numeric signatures and 
     [...gameFns, ['write_save', [i32], i32]],
     [...gameFns, ['alloc_asset', [f32], i32]],
     [...gameFns, ['load_asset', [i32, i32], i32]],
+    [...gameFns, ['alloc_job', [f32], i32]],
+    [...gameFns, ['run_job', [i32, i32], i32]],
   ]
   for (const fns of bad) {
     const bytes = fixture(fns)

@@ -743,3 +743,145 @@ fn cwasm_disk_cache_handles_concurrent_access() -> Result<()> {
     assert!(hit);
     Ok(())
 }
+
+#[test]
+fn stateless_compute_pool_runs_jobs_deterministically_and_recovers_from_traps() -> Result<()> {
+    // Module with io_in at 4096 (cap 4096), io_out at 8192 (cap 4096).
+    // Step 1 submits 4 compute jobs out of order (reqId 30, 10, 20, 40) plus one non-compute op (op 5).
+    //   kind 1: doubles input u32
+    //   kind 2: returns 0 (invalid)
+    //   kind 3: traps (unreachable) -> worker must recover cleanly for subsequent jobs
+    // Step N copies InputState.flags, compute_workers byte, and io_in_len into memory[256..268]
+    // and mirrors received io_in bytes into memory[12288..].
+    let code = guest(
+        r#"
+        (i32.store (i32.const 100) (i32.const 4096))
+        (i32.store (i32.const 104) (i32.const 4096))
+        (i32.store (i32.const 112) (i32.const 8192))
+        (i32.store (i32.const 116) (i32.const 4096))
+        "#,
+        r#"
+        ;; Record INPUT_COMPUTE flag and compute_workers byte (input is at 128)
+        (i32.store (i32.const 256) (i32.load (i32.const 140)))
+        (i32.store (i32.const 260) (i32.load8_u (i32.const 222)))
+        ;; On first step (memory[264] == 0), emit 4 compute jobs + 1 host status op (op=5)
+        (if (i32.eqz (i32.load (i32.const 264)))
+          (then
+            (i32.store (i32.const 264) (i32.const 1))
+            ;; Frame 0 (off 0): reqId=30, op=21, kind=1, len=4, payload=7
+            (i32.store (i32.const 8192) (i32.const 30))
+            (i32.store (i32.const 8196) (i32.const 0x00010015))
+            (i32.store (i32.const 8200) (i32.const 4))
+            (i32.store (i32.const 8204) (i32.const 7))
+            ;; Frame 1 (off 16): reqId=10, op=21, kind=1, len=4, payload=21
+            (i32.store (i32.const 8208) (i32.const 10))
+            (i32.store (i32.const 8212) (i32.const 0x00010015))
+            (i32.store (i32.const 8216) (i32.const 4))
+            (i32.store (i32.const 8220) (i32.const 21))
+            ;; Frame 2 (off 32): reqId=20, op=21, kind=2 (invalid), len=0
+            (i32.store (i32.const 8224) (i32.const 20))
+            (i32.store (i32.const 8228) (i32.const 0x00020015))
+            (i32.store (i32.const 8232) (i32.const 0))
+            ;; Frame 3 (off 44): reqId=40, op=21, kind=3 (trap), len=0
+            (i32.store (i32.const 8236) (i32.const 40))
+            (i32.store (i32.const 8240) (i32.const 0x00030015))
+            (i32.store (i32.const 8244) (i32.const 0))
+            ;; Frame 4 (off 56): reqId=99, op=5 (non-compute host IO), len=0
+            (i32.store (i32.const 8248) (i32.const 99))
+            (i32.store (i32.const 8252) (i32.const 5))
+            (i32.store (i32.const 8256) (i32.const 0))
+            (i32.store (i32.const 120) (i32.const 68))
+          )
+        )
+        ;; Append received io_in bytes into log at 12288 using write cursor at 268
+        (if (i32.gt_u (i32.load (i32.const 108)) (i32.const 0))
+          (then
+            (memory.copy
+              (i32.add (i32.const 12288) (i32.load (i32.const 268)))
+              (i32.const 4096)
+              (i32.load (i32.const 108)))
+            (i32.store (i32.const 268)
+              (i32.add (i32.load (i32.const 268)) (i32.load (i32.const 108))))
+          )
+        )
+        "#,
+        r#"
+        (func (export "alloc_job") (param $len i32) (result i32)
+          (i32.const 16384))
+        (func (export "run_job") (param $kind i32) (param $ptr i32) (param $len i32) (result i32)
+          (if (i32.eq (local.get $kind) (i32.const 1))
+            (then
+              ;; Output at 20480: [len=4, val*2]
+              (i32.store (i32.const 20480) (i32.const 4))
+              (i32.store (i32.const 20484) (i32.mul (i32.load (local.get $ptr)) (i32.const 2)))
+              (return (i32.const 20480))
+            )
+          )
+          (if (i32.eq (local.get $kind) (i32.const 3))
+            (then (unreachable))
+          )
+          (i32.const 0))
+        "#,
+    );
+    let mut game = run(&code)?;
+    let frame1 = game.step(&[0; 128], 16.0, |_| vec![])?;
+    // Non-compute IO frame (reqId=99, op=5) must remain in frame1.io_out while compute frames were intercepted.
+    assert_eq!(frame1.io_out.len(), 12);
+    assert_eq!(u32::from_le_bytes(frame1.io_out[0..4].try_into().unwrap()), 99);
+    assert_eq!(u16::from_le_bytes(frame1.io_out[4..6].try_into().unwrap()), 5);
+
+    let meta = game.read_memory_for_test(256, 16);
+    let flags = u32::from_le_bytes(meta[0..4].try_into().unwrap());
+    let workers = u32::from_le_bytes(meta[4..8].try_into().unwrap());
+    assert_ne!(flags & INPUT_COMPUTE, 0, "INPUT_COMPUTE flag must be set");
+    assert!((1..=8).contains(&workers), "compute_workers={workers}");
+
+    // Poll a few steps until all 4 compute responses arrive.
+    let mut log_len = 0usize;
+    for _ in 0..80 {
+        let _ = game.step(&[0; 128], 16.0, |_| vec![])?;
+        let m = game.read_memory_for_test(268, 4);
+        log_len = u32::from_le_bytes(m.try_into().unwrap()) as usize;
+        if log_len >= 56 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(log_len, 56, "expected 4 compute replies (16 + 12 + 16 + 12 bytes)");
+    let log = game.read_memory_for_test(12288, log_len);
+    let mut got = Vec::new();
+    let mut off = 0usize;
+    while off + 12 <= log.len() {
+        let req_id = u32::from_le_bytes(log[off..off + 4].try_into().unwrap());
+        let status = u16::from_le_bytes(log[off + 4..off + 6].try_into().unwrap());
+        let op = u16::from_le_bytes(log[off + 6..off + 8].try_into().unwrap());
+        let plen = u32::from_le_bytes(log[off + 8..off + 12].try_into().unwrap()) as usize;
+        let val = if plen == 4 {
+            Some(u32::from_le_bytes(log[off + 12..off + 16].try_into().unwrap()))
+        } else {
+            None
+        };
+        assert_eq!(op, IO_OP_COMPUTE);
+        got.push((req_id, status, val));
+        off += (12 + plen).next_multiple_of(4);
+    }
+    // Check all 4 replies arrived with expected statuses/values.
+    got.sort_by_key(|r| r.0);
+    assert_eq!(
+        got,
+        vec![
+            (10, IO_STATUS_OK, Some(42)),
+            (20, IO_STATUS_INVALID, None),
+            (30, IO_STATUS_OK, Some(14)),
+            (40, IO_STATUS_ERROR, None),
+        ]
+    );
+
+    // Module without alloc_job/run_job must NOT receive INPUT_COMPUTE.
+    let plain = guest("", "(i32.store (i32.const 256) (i32.load (i32.const 140)))", "");
+    let mut plain_game = run(&plain)?;
+    let _ = plain_game.step(&[0; 128], 16.0, |_| vec![])?;
+    let p_flags = u32::from_le_bytes(plain_game.read_memory_for_test(256, 4).try_into().unwrap());
+    assert_eq!(p_flags & INPUT_COMPUTE, 0);
+    Ok(())
+}

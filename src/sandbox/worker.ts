@@ -2,12 +2,17 @@ import type { SandboxBinaryAsset } from './runtime.ts'
 import { checkModule } from '../wasm-policy.ts'
 import {
   DRAW_BYTES,
+  INPUT_COMPUTE,
   INPUT_WORLD_ONLY_LOAD,
+  IO_OP_COMPUTE,
+  IO_STATUS_QUOTA,
+  MAX_COMPUTE_IN_FLIGHT,
   MAX_DRAWS,
   STEP_OPEN_MULTIPLAYER,
   STEP_QUIT,
   STEP_RENDER,
   checkSlice,
+  mergeIoInSlabs,
   readAudioCues,
   readHeader,
   readHudOps,
@@ -17,6 +22,7 @@ import {
   readPcm,
   readScene,
   readTexOps,
+  splitComputeIoOut,
   takeReusableBuffer,
   writeInput,
   writeTouches,
@@ -24,6 +30,7 @@ import {
   writeNetInSlab,
   type FramePacket,
   type InputPacket,
+  type IoResponse,
 } from './abi.ts'
 
 type GameExports = {
@@ -34,6 +41,8 @@ type GameExports = {
   write_save?: () => number
   alloc_asset?: (len: number) => number
   load_asset?: (slot: number, ptr: number, len: number) => number
+  alloc_job?: (len: number) => number
+  run_job?: (kind: number, inPtr: number, inLen: number) => number
 }
 
 type InitRequest = {
@@ -56,7 +65,14 @@ type StepRequest = {
 type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
 type DeliverAssetRequest = { type: 'deliverAsset'; reqId: number; slot: number; bytes: Blob }
-type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest | DeliverAssetRequest
+type AttachComputeRequest = { type: 'attachCompute'; ports: MessagePort[] }
+type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest | DeliverAssetRequest | AttachComputeRequest
+
+type ComputeReplyMessage = {
+  reqId: number
+  status: number
+  payload?: ArrayBuffer
+}
 
 const post = self.postMessage.bind(self) as (message: unknown, transfer?: Transferable[]) => void
 
@@ -72,6 +88,61 @@ const bufferPool: ArrayBuffer[] = []
 const EMPTY_HUD: FramePacket['hudOps'] = []
 let lastHudLen = -1
 let lastHudBytes = new Uint8Array(0)
+let computePorts: MessagePort[] = []
+let computeInFlight: number[] = []
+let totalComputeInFlight = 0
+let computeCursor = 0
+const completedCompute: IoResponse[] = []
+
+function closeComputePorts() {
+  for (let i = 0; i < computePorts.length; i++) {
+    computePorts[i].onmessage = null
+    computePorts[i].close()
+  }
+  computePorts = []
+  computeInFlight = []
+  totalComputeInFlight = 0
+  computeCursor = 0
+  completedCompute.length = 0
+}
+
+function handleAttachCompute(req: AttachComputeRequest) {
+  closeComputePorts()
+  computePorts = req.ports
+  computeInFlight = new Array(computePorts.length).fill(0)
+  for (let i = 0; i < computePorts.length; i++) {
+    const idx = i
+    const port = computePorts[i]
+    port.onmessage = ({ data }: MessageEvent<ComputeReplyMessage>) => {
+      if (computePorts[idx] !== port) return
+      if (computeInFlight[idx] > 0) computeInFlight[idx]--
+      if (totalComputeInFlight > 0) totalComputeInFlight--
+      completedCompute.push({
+        reqId: data.reqId >>> 0,
+        op: IO_OP_COMPUTE,
+        status: data.status & 0xffff,
+        payload: data.payload ? new Uint8Array(data.payload) : undefined,
+      })
+    }
+  }
+}
+
+function pickComputePort(): number {
+  const n = computePorts.length
+  let best = computeCursor % n
+  let bestLoad = computeInFlight[best]
+  for (let step = 1; step < n; step++) {
+    const idx = (computeCursor + step) % n
+    const load = computeInFlight[idx]
+    if (load < bestLoad) {
+      best = idx
+      bestLoad = load
+      if (load === 0) break
+    }
+  }
+  computeCursor = (best + 1) % n
+  return best
+}
 
 function hudBytesEqual(bytes: Uint8Array, ptr: number, len: number): boolean {
   if (len !== lastHudLen) return false
@@ -112,6 +183,7 @@ function memView() {
 }
 
 async function handleInit(req: InitRequest) {
+  closeComputePorts()
   cachedMemBuf = cachedMemView = cachedMemBytes = undefined
   bufferPool.length = 0
   lastHudLen = -1
@@ -139,7 +211,23 @@ async function handleInit(req: InitRequest) {
     bytes.set(req.save, header.savePtr)
     if (!exportsObj.load_save(req.save.byteLength)) throw Error('Game rejected save.')
   }
-  post({ type: 'ready', netInCap: header.netInCap, ioInCap: header.ioInCap, memoryBytes: bytes.byteLength })
+  const hasCompute = Boolean(exportsObj.alloc_job && exportsObj.run_job)
+  const readyBase = {
+    type: 'ready',
+    netInCap: header.netInCap,
+    ioInCap: header.ioInCap,
+    memoryBytes: bytes.byteLength,
+    hasCompute,
+  }
+  if (hasCompute) {
+    try {
+      post({ ...readyBase, computeModule: module })
+      return
+    } catch {
+      // Fallback when the host environment cannot structured-clone WebAssembly.Module.
+    }
+  }
+  post(readyBase)
 }
 
 // Games keep one buffer for the file that is on its way in, and copying a file waits in between. So one file at a time:
@@ -191,13 +279,29 @@ function handleStep(req: StepRequest) {
 
   let { view, bytes } = memView()
   let header = readHeader(view, headerBase)
-  writeInput(view, header.inputPtr, req.input)
-  writeTouches(view, header.inputPtr, header.touchPtr, req.input)
+  const computeActive = computePorts.length > 0
+  const stepInput = computeActive
+    ? {
+        ...req.input,
+        flags: (req.input.flags | INPUT_COMPUTE) >>> 0,
+        computeWorkers: computePorts.length,
+      }
+    : req.input
+  writeInput(view, header.inputPtr, stepInput)
+  writeTouches(view, header.inputPtr, header.touchPtr, stepInput)
   if (header.netInCap > 0) {
     writeNetInSlab(view, bytes, headerBase, header.netInPtr, header.netInCap, req.netIn)
   }
   if (header.ioInCap > 0) {
-    writeIoInSlab(view, bytes, headerBase, header.ioInPtr, header.ioInCap, req.ioIn)
+    let ioSlab = req.ioIn
+    if (completedCompute.length > 0) {
+      // Sort completed compute jobs by reqId for deterministic delivery order across cores.
+      completedCompute.sort((a, b) => a.reqId - b.reqId)
+      const merged = mergeIoInSlabs(req.ioIn, completedCompute, header.ioInCap)
+      ioSlab = merged.slab
+      if (merged.taken > 0) completedCompute.splice(0, merged.taken)
+    }
+    writeIoInSlab(view, bytes, headerBase, header.ioInPtr, header.ioInCap, ioSlab)
   }
   // Reset WASM-produced lengths before step so stale outputs are never re-read.
   view.setUint32(headerBase + 20, 0, true) // mesh_ops_len
@@ -232,10 +336,25 @@ function handleStep(req: StepRequest) {
       : undefined
   if (netOut) transfer.push(netOut)
 
-  const ioOut =
+  let ioOut =
     header.ioOutCap > 0
       ? readIoOutSlab(view, bytes, header.ioOutPtr, header.ioOutLen, header.ioOutCap)
       : undefined
+  if (ioOut && computePorts.length > 0) {
+    const split = splitComputeIoOut(ioOut)
+    for (let i = 0; i < split.compute.length; i++) {
+      const job = split.compute[i]
+      if (totalComputeInFlight >= MAX_COMPUTE_IN_FLIGHT) {
+        completedCompute.push({ reqId: job.reqId, op: IO_OP_COMPUTE, status: IO_STATUS_QUOTA })
+        continue
+      }
+      const idx = pickComputePort()
+      computeInFlight[idx]++
+      totalComputeInFlight++
+      computePorts[idx].postMessage(job, [job.payload])
+    }
+    ioOut = split.host
+  }
   if (ioOut) transfer.push(ioOut)
 
   const { pcm, pcmRate } = readPcm(view, bytes, header.pcmPtr, header.pcmFrames, header.pcmRate, transfer, bufferPool)
@@ -340,6 +459,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
     else if (data.type === 'save') handleSave()
     else if (data.type === 'loadSave') handleLoadSave(data)
     else if (data.type === 'deliverAsset') await queueDelivery(data)
+    else if (data.type === 'attachCompute') handleAttachCompute(data)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Simulation failed'
     post({ type: 'error', message })

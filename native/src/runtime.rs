@@ -11,17 +11,18 @@ pub(crate) mod tests;
 use crate::frame::Frame;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
+    collections::VecDeque,
     path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wasmtime::{
-    Config, Engine, Instance, Memory, OptLevel, Store, StoreLimits, StoreLimitsBuilder, Trap,
-    TypedFunc, UpdateDeadline, WasmBacktraceDetails, WasmParams,
+    Config, Engine, Instance, Memory, Module, OptLevel, Store, StoreLimits, StoreLimitsBuilder,
+    Trap, TypedFunc, UpdateDeadline, WasmBacktraceDetails, WasmParams,
 };
 
 pub(crate) const DEFAULT_MEMORY_MIB: u16 = 128;
@@ -49,6 +50,14 @@ const STEP_OPEN_MULTIPLAYER: u32 = 1 << 3;
 const STEP_QUIT: u32 = 1 << 4;
 const INPUT_MULTIPLAYER_MENU: u32 = 1 << 4;
 const INPUT_QUIT: u32 = 1 << 5;
+const INPUT_COMPUTE: u32 = 1 << 22;
+const IO_OP_COMPUTE: u16 = 21;
+const IO_STATUS_OK: u16 = 0;
+const IO_STATUS_INVALID: u16 = 3;
+const IO_STATUS_QUOTA: u16 = 4;
+const IO_STATUS_ERROR: u16 = 5;
+const MAX_IO_PAYLOAD: usize = 240 * 1024;
+const MAX_COMPUTE_IN_FLIGHT: usize = 128;
 
 struct ControlState {
     paused: bool,
@@ -321,6 +330,344 @@ fn run_call<P: WasmParams>(
     function.call(store, args).map_err(|e| wasm_err(e, label))
 }
 
+struct ComputeJob {
+    req_id: u32,
+    kind: u16,
+    payload: Vec<u8>,
+}
+
+struct ComputeResult {
+    req_id: u32,
+    status: u16,
+    payload: Vec<u8>,
+}
+
+struct ComputeQueue {
+    jobs: Mutex<VecDeque<ComputeJob>>,
+    ready: Condvar,
+    done: Mutex<Vec<ComputeResult>>,
+    in_flight: AtomicUsize,
+    shutdown: AtomicBool,
+}
+
+struct ComputeWorkerInstance {
+    store: Store<StoreLimits>,
+    memory: Memory,
+    alloc_job: TypedFunc<u32, u32>,
+    run_job: TypedFunc<(u32, u32, u32), u32>,
+}
+
+impl ComputeWorkerInstance {
+    fn new(
+        engine: &Engine,
+        module: &Module,
+        memory_mib: u16,
+        cancel: &CancelToken,
+    ) -> Result<Self> {
+        let limits = StoreLimitsBuilder::new()
+            .memories(1)
+            .memory_size(usize::from(memory_mib) * 1024 * 1024)
+            .build();
+        let mut store = Store::new(engine, limits);
+        store.limiter(|limits| limits);
+        let ctrl = cancel.inner.clone();
+        store.epoch_deadline_callback(move |_store| {
+            let mut guard = ctrl.state.lock().unwrap();
+            while guard.paused && !guard.cancelled {
+                guard = ctrl.wake.wait(guard).unwrap();
+            }
+            if guard.cancelled {
+                return Ok(UpdateDeadline::Interrupt);
+            }
+            Ok(UpdateDeadline::Continue(EPOCH_STEP_TICKS))
+        });
+        let instance = {
+            cancel.prepare_call(&mut store)?;
+            let _guard = EpochGuard::enter(engine);
+            Instance::new(&mut store, module, &[])
+                .map_err(|e| wasm_err(e, "Compute worker instantiation failed"))?
+        };
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .context("Missing compute memory")?;
+        let alloc_job = instance
+            .get_typed_func::<u32, u32>(&mut store, "alloc_job")
+            .map_err(|e| wasm_err(e, "Invalid alloc_job export"))?;
+        let run_job = instance
+            .get_typed_func::<(u32, u32, u32), u32>(&mut store, "run_job")
+            .map_err(|e| wasm_err(e, "Invalid run_job export"))?;
+        Ok(Self {
+            store,
+            memory,
+            alloc_job,
+            run_job,
+        })
+    }
+
+    fn execute(
+        &mut self,
+        engine: &Engine,
+        cancel: &CancelToken,
+        kind: u16,
+        payload: &[u8],
+    ) -> Result<(u16, Vec<u8>)> {
+        if payload.len() > MAX_IO_PAYLOAD {
+            return Ok((IO_STATUS_QUOTA, Vec::new()));
+        }
+        let in_len = payload.len() as u32;
+        let in_ptr = if in_len > 0 {
+            let ptr = run_call(
+                &mut self.store,
+                engine,
+                cancel,
+                &self.alloc_job,
+                in_len,
+                "Compute alloc_job failed",
+            )?;
+            let mem = self.memory.data_mut(&mut self.store);
+            let Some(dst) = mem.get_mut(ptr as usize..).and_then(|t| t.get_mut(..payload.len())) else {
+                return Ok((IO_STATUS_QUOTA, Vec::new()));
+            };
+            if ptr == 0 {
+                return Ok((IO_STATUS_QUOTA, Vec::new()));
+            }
+            dst.copy_from_slice(payload);
+            ptr
+        } else {
+            0
+        };
+        let out_ptr = run_call(
+            &mut self.store,
+            engine,
+            cancel,
+            &self.run_job,
+            (u32::from(kind), in_ptr, in_len),
+            "Compute run_job failed",
+        )?;
+        if out_ptr == 0 {
+            return Ok((IO_STATUS_INVALID, Vec::new()));
+        }
+        let mem = self.memory.data(&self.store);
+        if !out_ptr.is_multiple_of(4) {
+            return Ok((IO_STATUS_ERROR, Vec::new()));
+        }
+        let Some(len_bytes) = mem.get(out_ptr as usize..).and_then(|t| t.get(..4)) else {
+            return Ok((IO_STATUS_ERROR, Vec::new()));
+        };
+        let out_len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+        if out_len > MAX_IO_PAYLOAD {
+            return Ok((IO_STATUS_QUOTA, Vec::new()));
+        }
+        let Some(out_slice) = mem
+            .get((out_ptr as usize).saturating_add(4)..)
+            .and_then(|t| t.get(..out_len))
+        else {
+            return Ok((IO_STATUS_ERROR, Vec::new()));
+        };
+        Ok((IO_STATUS_OK, out_slice.to_vec()))
+    }
+}
+
+struct ComputePool {
+    worker_count: usize,
+    queue: Arc<ComputeQueue>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl ComputePool {
+    fn new(
+        engine: Engine,
+        module: Module,
+        memory_mib: u16,
+        cancel: CancelToken,
+    ) -> Result<Self> {
+        let worker_count = thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2).clamp(1, 8))
+            .unwrap_or(2);
+        let queue = Arc::new(ComputeQueue {
+            jobs: Mutex::new(VecDeque::new()),
+            ready: Condvar::new(),
+            done: Mutex::new(Vec::new()),
+            in_flight: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+        });
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let eng = engine.clone();
+            let mdl = module.clone();
+            let c = cancel.clone();
+            let q = queue.clone();
+            let handle = thread::Builder::new()
+                .name(format!("iris-compute-{idx}"))
+                .stack_size(SIM_STACK_BYTES)
+                .spawn(move || compute_worker_loop(eng, mdl, memory_mib, c, q))
+                .context("Failed to start compute worker thread")?;
+            workers.push(handle);
+        }
+        Ok(Self {
+            worker_count,
+            queue,
+            workers,
+        })
+    }
+
+    fn worker_count(&self) -> usize {
+        self.worker_count
+    }
+
+    fn submit(&self, req_id: u32, kind: u16, payload: Vec<u8>) -> bool {
+        let prev = self.queue.in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_COMPUTE_IN_FLIGHT {
+            self.queue.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        let mut guard = self.queue.jobs.lock().unwrap();
+        guard.push_back(ComputeJob {
+            req_id,
+            kind,
+            payload,
+        });
+        drop(guard);
+        self.queue.ready.notify_one();
+        true
+    }
+
+    fn take_ready(&self, out: &mut Vec<ComputeResult>) {
+        let mut guard = self.queue.done.lock().unwrap();
+        if !guard.is_empty() {
+            out.append(&mut guard);
+        }
+    }
+}
+
+impl Drop for ComputePool {
+    fn drop(&mut self) {
+        self.queue.shutdown.store(true, Ordering::Release);
+        {
+            let mut guard = self.queue.jobs.lock().unwrap();
+            guard.clear();
+        }
+        self.queue.ready.notify_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn compute_worker_loop(
+    engine: Engine,
+    module: Module,
+    memory_mib: u16,
+    cancel: CancelToken,
+    queue: Arc<ComputeQueue>,
+) {
+    let mut instance: Option<ComputeWorkerInstance> = None;
+    loop {
+        let job = {
+            let mut guard = queue.jobs.lock().unwrap();
+            loop {
+                if queue.shutdown.load(Ordering::Acquire) || cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(job) = guard.pop_front() {
+                    break job;
+                }
+                guard = queue.ready.wait(guard).unwrap();
+            }
+        };
+        if instance.is_none() {
+            match ComputeWorkerInstance::new(&engine, &module, memory_mib, &cancel) {
+                Ok(inst) => instance = Some(inst),
+                Err(_) => {
+                    queue.in_flight.fetch_sub(1, Ordering::AcqRel);
+                    if cancel.is_cancelled() || queue.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    queue.done.lock().unwrap().push(ComputeResult {
+                        req_id: job.req_id,
+                        status: IO_STATUS_ERROR,
+                        payload: Vec::new(),
+                    });
+                    continue;
+                }
+            }
+        }
+        let outcome = instance
+            .as_mut()
+            .unwrap()
+            .execute(&engine, &cancel, job.kind, &job.payload);
+        queue.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if cancel.is_cancelled() || queue.shutdown.load(Ordering::Acquire) {
+            return;
+        }
+        let (status, payload) = match outcome {
+            Ok(pair) => pair,
+            Err(_) => {
+                // Discard stateless worker instance after a trap so future jobs start clean.
+                instance = None;
+                (IO_STATUS_ERROR, Vec::new())
+            }
+        };
+        queue.done.lock().unwrap().push(ComputeResult {
+            req_id: job.req_id,
+            status,
+            payload,
+        });
+    }
+}
+
+fn dispatch_compute_io_out(
+    pool: &ComputePool,
+    io_out: &mut Vec<u8>,
+    overflow: &mut Vec<ComputeResult>,
+) {
+    let mut has_compute = false;
+    let mut off = 0usize;
+    while off + 12 <= io_out.len() {
+        let op = u16::from_le_bytes(io_out[off + 4..off + 6].try_into().unwrap());
+        let len = u32::from_le_bytes(io_out[off + 8..off + 12].try_into().unwrap()) as usize;
+        if off + 12 + len > io_out.len() {
+            break;
+        }
+        if op == IO_OP_COMPUTE {
+            has_compute = true;
+            break;
+        }
+        off += (12 + len).next_multiple_of(4);
+    }
+    if !has_compute {
+        return;
+    }
+    let mut remaining = Vec::new();
+    off = 0;
+    while off + 12 <= io_out.len() {
+        let req_id = u32::from_le_bytes(io_out[off..off + 4].try_into().unwrap());
+        let op = u16::from_le_bytes(io_out[off + 4..off + 6].try_into().unwrap());
+        let flags = u16::from_le_bytes(io_out[off + 6..off + 8].try_into().unwrap());
+        let len = u32::from_le_bytes(io_out[off + 8..off + 12].try_into().unwrap()) as usize;
+        if off + 12 + len > io_out.len() {
+            break;
+        }
+        let total = (12 + len).next_multiple_of(4);
+        if op == IO_OP_COMPUTE {
+            let payload = io_out[off + 12..off + 12 + len].to_vec();
+            if !pool.submit(req_id, flags, payload) {
+                overflow.push(ComputeResult {
+                    req_id,
+                    status: IO_STATUS_QUOTA,
+                    payload: Vec::new(),
+                });
+            }
+        } else {
+            let end = (off + total).min(io_out.len());
+            remaining.extend_from_slice(&io_out[off..end]);
+            remaining.resize(remaining.len().next_multiple_of(4), 0);
+        }
+        off += total;
+    }
+    *io_out = remaining;
+}
+
 struct Core {
     engine: Engine,
     cancel: CancelToken,
@@ -331,6 +678,8 @@ struct Core {
     write_save: Option<TypedFunc<(), u32>>,
     alloc_asset: Option<TypedFunc<u32, u32>>,
     load_asset: Option<TypedFunc<(u32, u32, u32), u32>>,
+    compute: Option<ComputePool>,
+    pending_compute_done: Vec<ComputeResult>,
     net_in_cap: usize,
     io_in_cap: usize,
 }
@@ -441,6 +790,27 @@ impl Core {
                     .map_err(|e| wasm_err(e, "Invalid load_asset export"))
             })
             .transpose()?;
+        let has_alloc_job = instance
+            .get_export(&mut store, "alloc_job")
+            .map(|_| {
+                instance
+                    .get_typed_func::<u32, u32>(&mut store, "alloc_job")
+                    .map_err(|e| wasm_err(e, "Invalid alloc_job export"))
+            })
+            .transpose()?
+            .is_some();
+        let has_run_job = instance
+            .get_export(&mut store, "run_job")
+            .map(|_| {
+                instance
+                    .get_typed_func::<(u32, u32, u32), u32>(&mut store, "run_job")
+                    .map_err(|e| wasm_err(e, "Invalid run_job export"))
+            })
+            .transpose()?
+            .is_some();
+        let compute = (has_alloc_job && has_run_job)
+            .then(|| ComputePool::new(engine.clone(), module.clone(), memory_mib, cancel.clone()))
+            .transpose()?;
 
         if !assets.is_empty() {
             let (alloc, load) = alloc_asset
@@ -525,6 +895,8 @@ impl Core {
             write_save,
             alloc_asset,
             load_asset,
+            compute,
+            pending_compute_done: Vec::new(),
             net_in_cap,
             io_in_cap,
         })
@@ -551,12 +923,18 @@ impl Core {
             .and_then(|d| u32::try_from(d.as_secs()).ok())
             .unwrap_or_default();
         let mut flags = u32::from_le_bytes(input[12..16].try_into().unwrap());
-        flags &= !INPUT_UNIX_SECONDS;
+        flags &= !(INPUT_UNIX_SECONDS | INPUT_COMPUTE);
         if seconds > 0 {
             flags |= INPUT_UNIX_SECONDS;
         }
+        let compute_workers = self.compute.as_ref().map_or(0u8, |pool| {
+            flags |= INPUT_COMPUTE;
+            pool.worker_count().min(255) as u8
+        });
         mem[at + 12..at + 16].copy_from_slice(&flags.to_le_bytes());
         mem[at + 88..at + 92].copy_from_slice(&seconds.to_le_bytes());
+        mem[at + 94] = compute_workers;
+        mem[at + 95] = 0;
 
         ensure!(inbox.len() <= h[15] as usize, "Network inbox overflow");
         if !inbox.is_empty() {
@@ -566,8 +944,11 @@ impl Core {
         mem[self.header + 64..self.header + 68]
             .copy_from_slice(&(inbox.len() as u32).to_le_bytes());
 
+        if let Some(ref pool) = self.compute {
+            pool.take_ready(&mut self.pending_compute_done);
+        }
         let io_in_cap = h[26] as usize;
-        let io_len = if io_in_cap > 0 && io_in.len() <= io_in_cap {
+        let mut io_len = if io_in_cap > 0 && io_in.len() <= io_in_cap {
             if !io_in.is_empty() {
                 let start = h[25] as usize;
                 mem[start..start + io_in.len()].copy_from_slice(io_in);
@@ -576,6 +957,46 @@ impl Core {
         } else {
             0
         };
+        if io_in_cap > 0 && !self.pending_compute_done.is_empty() {
+            // Sort completed compute jobs by req_id for deterministic delivery order across cores.
+            self.pending_compute_done.sort_by_key(|r| r.req_id);
+            let start = h[25] as usize;
+            let mut off = io_len.next_multiple_of(4);
+            if off > io_len && off <= io_in_cap {
+                mem[start + io_len..start + off].fill(0);
+            }
+            let mut taken = 0usize;
+            for res in &self.pending_compute_done {
+                let plen = res.payload.len();
+                if plen > MAX_IO_PAYLOAD {
+                    if taken == 0 {
+                        taken = 1;
+                    }
+                    break;
+                }
+                let total = (12 + plen).next_multiple_of(4);
+                if off + total > io_in_cap {
+                    break;
+                }
+                let dst = start + off;
+                mem[dst..dst + 4].copy_from_slice(&res.req_id.to_le_bytes());
+                mem[dst + 4..dst + 6].copy_from_slice(&res.status.to_le_bytes());
+                mem[dst + 6..dst + 8].copy_from_slice(&IO_OP_COMPUTE.to_le_bytes());
+                mem[dst + 8..dst + 12].copy_from_slice(&(plen as u32).to_le_bytes());
+                if plen > 0 {
+                    mem[dst + 12..dst + 12 + plen].copy_from_slice(&res.payload);
+                }
+                if total > 12 + plen {
+                    mem[dst + 12 + plen..dst + total].fill(0);
+                }
+                off += total;
+                taken += 1;
+            }
+            if taken > 0 {
+                self.pending_compute_done.drain(..taken);
+                io_len = off;
+            }
+        }
         mem[self.header + 108..self.header + 112].copy_from_slice(&(io_len as u32).to_le_bytes());
 
         for offset in [20, 28, 36, 44, 52, 76, 92, 120] {
@@ -598,6 +1019,11 @@ impl Core {
         self.net_in_cap = h_after[15] as usize;
         self.io_in_cap = h_after[26] as usize;
         abi::decode_into(data, self.header, step_flags, frame)?;
+        if let Some(ref pool) = self.compute {
+            if !frame.io_out.is_empty() {
+                dispatch_compute_io_out(pool, &mut frame.io_out, &mut self.pending_compute_done);
+            }
+        }
         Ok((step_flags, data.len(), self.net_in_cap, self.io_in_cap))
     }
 

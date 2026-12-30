@@ -3,7 +3,14 @@ import { memoryLimitMiB, sandboxLimits } from './sandbox/spec.ts'
 // Numeric core Wasm only, plus bounded funcref dispatch for Rust. This policy
 // constrains storage and the ABI. Execution still needs a killable worker.
 const game = { memory: 'memory', init: 'ii>i', step: 'f>i' }
-const optionalGame = { load_save: 'i>i', write_save: '>i', alloc_asset: 'i>i', load_asset: 'iii>i' }
+const optionalGame = {
+  load_save: 'i>i',
+  write_save: '>i',
+  alloc_asset: 'i>i',
+  load_asset: 'iii>i',
+  alloc_job: 'i>i',
+  run_job: 'iii>i',
+}
 
 function check(ok: boolean, what = 'malformed module'): asserts ok {
   if (!ok) throw new Error('Wasm policy: ' + what)

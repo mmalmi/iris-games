@@ -68,6 +68,8 @@ export const IO_OP_PUBLIC_WORLD_PUBLISH = 17
 export const IO_OP_PUBLIC_WORLD_READ = 18
 export const IO_OP_SETTINGS_READ = 19
 export const IO_OP_SETTINGS_WRITE = 20
+export const IO_OP_COMPUTE = 21
+export const MAX_COMPUTE_IN_FLIGHT = 128
 
 export const IO_STATUS_OK = 0
 export const IO_STATUS_NOT_FOUND = 1
@@ -174,6 +176,7 @@ export const INPUT_MANY_REQUESTS = 1 << 18
 export const INPUT_TEX_BC = 1 << 19
 export const INPUT_TEX_ASTC = 1 << 20
 export const INPUT_MESH_TANGENT = 1 << 21
+export const INPUT_COMPUTE = 1 << 22
 
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
@@ -339,6 +342,8 @@ export type InputPacket = {
   timeMs: number
   text?: Uint8Array
   textFlags?: number
+  /** Active host compute-worker pool size (`0..=255`), written at InputState byte 94. */
+  computeWorkers?: number
   /** Raw canvas touches as `[id, flags, x, y]` quads in CSS pixels, sent only while the game owns touch input. */
   touches?: number[]
 }
@@ -680,7 +685,8 @@ export function writeInput(view: DataView, ptr: number, input: InputPacket) {
   const textLen = Math.min(32, input.text?.byteLength ?? 0)
   view.setUint8(ptr + 92, textLen)
   view.setUint8(ptr + 93, (input.textFlags ?? 0) & 0xff)
-  view.setUint16(ptr + 94, 0, true)
+  view.setUint8(ptr + 94, Math.max(0, Math.min(255, (input.computeWorkers ?? 0) | 0)))
+  view.setUint8(ptr + 95, 0)
   if (textLen > 0 && input.text) {
     const memBytes = new Uint8Array(view.buffer, view.byteOffset + ptr + 96, 32)
     memBytes.set(input.text.subarray(0, textLen), 0)
@@ -972,6 +978,89 @@ export function parseIoOut(slab: ArrayBuffer): IoRequest[] {
     offset += align4(12 + size)
   }
   return out
+}
+
+export type ComputeJobRequest = {
+  reqId: number
+  kind: number
+  payload: ArrayBuffer
+}
+
+/**
+ * Splits `IO_OP_COMPUTE` requests out of an `io_out` slab so compute jobs dispatch
+ * straight to stateless compute workers without waking main-thread host I/O.
+ * Returns the original `slab` untouched (zero copy) when no compute frames are present.
+ */
+export function splitComputeIoOut(slab: ArrayBuffer): {
+  compute: ComputeJobRequest[]
+  host?: ArrayBuffer
+} {
+  const len = slab.byteLength
+  if (len === 0) return { compute: [] }
+  const view = new DataView(slab)
+  const bytes = new Uint8Array(slab)
+  let hasCompute = false
+  let hostBytes = 0
+  let offset = 0
+  while (offset + 12 <= len) {
+    const op = view.getUint16(offset + 4, true)
+    const size = view.getUint32(offset + 8, true)
+    if (size > MAX_IO_PAYLOAD || offset + 12 + size > len) break
+    const total = align4(12 + size)
+    if (op === IO_OP_COMPUTE) hasCompute = true
+    else hostBytes += total
+    offset += total
+  }
+  if (!hasCompute) return { compute: [], host: slab }
+  const compute: ComputeJobRequest[] = []
+  const hostBuf = hostBytes > 0 ? new ArrayBuffer(hostBytes) : undefined
+  const hostDst = hostBuf ? new Uint8Array(hostBuf) : undefined
+  let hostOff = 0
+  offset = 0
+  while (offset + 12 <= len) {
+    const reqId = view.getUint32(offset + 0, true)
+    const op = view.getUint16(offset + 4, true)
+    const flags = view.getUint16(offset + 6, true)
+    const size = view.getUint32(offset + 8, true)
+    if (size > MAX_IO_PAYLOAD || offset + 12 + size > len) break
+    const total = align4(12 + size)
+    if (op === IO_OP_COMPUTE) {
+      compute.push({
+        reqId,
+        kind: flags,
+        payload: bytes.slice(offset + 12, offset + 12 + size).buffer,
+      })
+    } else if (hostDst) {
+      const sliceEnd = Math.min(len, offset + total)
+      hostDst.set(bytes.subarray(offset, sliceEnd), hostOff)
+      hostOff += total
+    }
+    offset += total
+  }
+  return { compute, host: hostBuf }
+}
+
+/**
+ * Merges an incoming host `io_in` slab with completed compute job responses into a single
+ * `io_in` slab bounded by `maxBytes`. Host responses come first; compute responses fill
+ * remaining space and any overflow stays queued for the next step.
+ */
+export function mergeIoInSlabs(
+  hostSlab: ArrayBuffer | undefined,
+  extra: IoResponse[],
+  maxBytes = MAX_IO_BYTES,
+): { slab?: ArrayBuffer; taken: number } {
+  if (extra.length === 0) return { slab: hostSlab, taken: 0 }
+  if (!hostSlab || hostSlab.byteLength === 0) return packIoIn(extra, maxBytes)
+  const hostLen = align4(hostSlab.byteLength)
+  if (hostLen >= maxBytes) return { slab: hostSlab, taken: 0 }
+  const { slab: extraSlab, taken } = packIoIn(extra, maxBytes - hostLen)
+  if (!extraSlab || extraSlab.byteLength === 0) return { slab: hostSlab, taken }
+  const merged = new ArrayBuffer(hostLen + extraSlab.byteLength)
+  const dst = new Uint8Array(merged)
+  dst.set(new Uint8Array(hostSlab), 0)
+  dst.set(new Uint8Array(extraSlab), hostLen)
+  return { slab: merged, taken }
 }
 
 export function readScene(

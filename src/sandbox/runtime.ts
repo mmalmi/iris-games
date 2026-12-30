@@ -24,8 +24,17 @@ export type SandboxBinaryAsset = { slot: number; bytes: Blob }
 
 const DEFAULT_SLOW_THRESHOLD_MS = 4000
 
+function computePoolSize(): number {
+  const cores = typeof navigator !== 'undefined' && typeof navigator.hardwareConcurrency === 'number'
+    ? navigator.hardwareConcurrency
+    : 4
+  return Math.max(1, Math.min(8, Math.floor(cores) - 2))
+}
+
 export class SandboxRuntime {
   private worker?: Worker
+  private computeWorkers: Worker[] = []
+  private _computeWorkerCount = 0
   private cancelInit?: (error: Error) => void
   private initSince = 0
   private pending = false
@@ -84,6 +93,9 @@ export class SandboxRuntime {
           this._netInCap = typeof data.netInCap === 'number' && data.netInCap > 0 ? data.netInCap : 0
           this._ioInCap = typeof data.ioInCap === 'number' && data.ioInCap > 0 ? data.ioInCap : 0
           this._memoryBytes = typeof data.memoryBytes === 'number' && data.memoryBytes > 0 ? data.memoryBytes : 0
+          if (data.hasCompute) {
+            this.startComputePool(worker, data.computeModule as WebAssembly.Module | undefined, wasm)
+          }
           this.initSince = 0
           this.cancelInit = undefined
           this.syncSlowState()
@@ -159,6 +171,54 @@ export class SandboxRuntime {
 
   get memoryBytes() {
     return this._memoryBytes
+  }
+
+  get computeWorkerCount() {
+    return this._computeWorkerCount
+  }
+
+  private startComputePool(
+    simWorker: Worker,
+    compiledModule: WebAssembly.Module | undefined,
+    wasm: Uint8Array,
+  ) {
+    this.stopComputePool()
+    if (typeof Worker === 'undefined' || typeof MessageChannel === 'undefined') return
+    const count = computePoolSize()
+    const workers: Worker[] = []
+    const simPorts: MessagePort[] = []
+    try {
+      for (let i = 0; i < count; i++) {
+        const cw = new Worker(new URL('./compute-worker.ts', import.meta.url), { type: 'module' })
+        const ch = new MessageChannel()
+        const transfer: Transferable[] = [ch.port1]
+        if (compiledModule) {
+          cw.postMessage({ type: 'init', module: compiledModule, port: ch.port1 }, transfer)
+        } else {
+          const copy = new Uint8Array(wasm)
+          transfer.push(copy.buffer)
+          cw.postMessage({ type: 'init', wasm: copy, port: ch.port1 }, transfer)
+        }
+        workers.push(cw)
+        simPorts.push(ch.port2)
+      }
+      simWorker.postMessage({ type: 'attachCompute', ports: simPorts }, simPorts)
+      this.computeWorkers = workers
+      this._computeWorkerCount = workers.length
+    } catch {
+      for (const cw of workers) cw.terminate()
+      for (const p of simPorts) p.close()
+      this.computeWorkers = []
+      this._computeWorkerCount = 0
+    }
+  }
+
+  private stopComputePool() {
+    for (let i = 0; i < this.computeWorkers.length; i++) {
+      this.computeWorkers[i].terminate()
+    }
+    this.computeWorkers = []
+    this._computeWorkerCount = 0
   }
 
   recycleBuffers(buffers: ArrayBuffer[]) {
@@ -320,6 +380,7 @@ export class SandboxRuntime {
     for (const waiter of this.loadWaiters.splice(0)) waiter(false)
     for (const waiter of this.assetWaiters.values()) waiter(false)
     this.assetWaiters.clear()
+    this.stopComputePool()
     this.worker?.terminate()
     this.worker = undefined
   }

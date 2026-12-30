@@ -1202,6 +1202,8 @@
   let bgTimer: ReturnType<typeof setInterval> | undefined
   let ensureRenderLoop: (() => void) | undefined
   let syncBackgroundLoop: (() => void) | undefined
+  let kickMissedStep: (() => void) | undefined
+  let missedRaf = false
   $: {
     void freezeGame
     void muted
@@ -3668,6 +3670,26 @@
           document.visibilityState !== 'hidden' &&
           Boolean(frame.stepFlags & STEP_RENDER) &&
           !(gpuBusyNow && frame.meshOps.length === 0 && frame.texOps.length === 0)
+        // If a rAF fired while the worker was finishing this step, kick the next step now so
+        // the WASM worker runs in parallel with main-thread GPU encoding/uploads instead of
+        // waiting an entire vsync interval and snapping to 30 fps.
+        const canOverlapNextStep =
+          wantVisual &&
+          missedRaf &&
+          !gpuBusyNow &&
+          !paused &&
+          !minimized &&
+          !anyModalOpen &&
+          !quitting &&
+          !(frame.stepFlags & (STEP_QUIT | STEP_OPEN_MULTIPLAYER))
+        if (canOverlapNextStep) {
+          if (frame.netOut?.byteLength && gamePermissions.networking) {
+            actTxBytes += frame.netOut.byteLength
+            net?.sendOutbox(frame.netOut)
+          }
+          if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
+          kickMissedStep?.()
+        }
         if (wantVisual) {
           try {
             if (minimized || paused || anyModalOpen) {
@@ -3722,11 +3744,13 @@
             actFrames++
           }
         }
-        if (frame.netOut?.byteLength && gamePermissions.networking) {
-          actTxBytes += frame.netOut.byteLength
-          net?.sendOutbox(frame.netOut)
+        if (!canOverlapNextStep) {
+          if (frame.netOut?.byteLength && gamePermissions.networking) {
+            actTxBytes += frame.netOut.byteLength
+            net?.sendOutbox(frame.netOut)
+          }
+          if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
         }
-        if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
         if (showActivity && !minimized) syncActivitySnapshot(performance.now())
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
         if ((frame.stepFlags & STEP_QUIT) && !paused && !minimized && !anyModalOpen && document.hasFocus()) {
@@ -5036,16 +5060,24 @@
               for (const msg of inbox) actRxBytes += 8 + (msg.payload?.byteLength ?? 0)
             }
             const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
+            missedRaf = false
             runtime.step(dt, inputPacket, inbox, ioIn)
           }
+        }
+        kickMissedStep = () => {
+          if (!missedRaf || cancelled || freezeGame || quitting || !runtime || runtime.busy) return
+          missedRaf = false
+          stepOnce(performance.now())
         }
         const loop = (now: number) => {
           raf = 0
           if (cancelled || !runtime || !renderReady || failure) return
           if (freezeGame) {
             suspendedAt ??= now
+            missedRaf = false
             return
           }
+          if (runtime.busy && !quitting) missedRaf = true
           stepOnce(now)
           raf = requestAnimationFrame(loop)
         }
