@@ -1234,6 +1234,18 @@ impl Library {
         )
     }
 
+    pub fn is_session_host(&self, key: &str, now: u64) -> bool {
+        self.cached_activity
+            .iter()
+            .flatten()
+            .chain(self.cached_listing_sessions.values().flatten())
+            .any(|item| {
+                item.kind == "session"
+                    && item.expires > now
+                    && item.host_pubkey.as_deref() == Some(key)
+            })
+    }
+
     pub fn open_activity(&mut self, section: &str, refresh: bool) -> Result<()> {
         self.options = false;
         self.lobby = None;
@@ -2457,6 +2469,7 @@ fn listing_detail_activity_filtering_and_cancel_load_work() -> Result<()> {
                     "url": "https://games.iris.to/npub1pub/liero/play#join=abc",
                     "expires": now + 600,
                     "host": "Alice",
+                    "hostPubkey": "ab".repeat(32),
                     "hostBadge": "Verified",
                     "access": "Open",
                     "players": 2,
@@ -2488,6 +2501,10 @@ fn listing_detail_activity_filtering_and_cancel_load_work() -> Result<()> {
     assert_eq!(lib.view, ViewKind::Activity("session".into()));
     assert_eq!(lib.heading(), "Open sessions");
     assert_eq!(lib.visible_activity_indices(now), vec![0]);
+
+    assert!(lib.is_session_host(&"ab".repeat(32), now));
+    assert!(!lib.is_session_host(&"ab".repeat(32), now + 600));
+    assert!(!lib.is_session_host(&"cd".repeat(32), now));
 
     // Switching to Live uses cached activity immediately.
     lib.open_activity("live", false)?;

@@ -438,6 +438,11 @@ impl Chat {
             };
         }
         let rows = &friends.threads;
+        // A public session says nothing about direct message reachability.
+        let now = crate::library::now_unix_sec();
+        let hosting = |row: &iris_games::friends::Thread| {
+            row.friend && !row.online && lib.is_session_host(&row.key, now)
+        };
         if !rows.is_empty() {
             p.card([28., 82., 222., h - 117.], PANEL, 14);
         }
@@ -449,6 +454,7 @@ impl Chat {
             if chosen {
                 p.card([32., y, 214., 46.], 0xff493332, 10);
             }
+            let host = hosting(row);
             let detail = if row.request {
                 if row.lan {
                     "Friend request · LAN".into()
@@ -480,10 +486,12 @@ impl Chat {
                 } else {
                     base.into()
                 }
+            } else if host {
+                "Hosting a game".into()
             } else {
                 "Offline".into()
             };
-            let accent = !row.request && row.online && !(!row.friend && row.outgoing);
+            let accent = !row.request && (row.online || host) && !(!row.friend && row.outgoing);
             let label = display_name(&row.key, &row.name);
             portrait(&mut p, &row.key, 40., y + 7., 32.);
             p.text(82., y + 4., 16., WHITE, &label, 156.);
@@ -516,6 +524,7 @@ impl Chat {
                         (w - 470.).max(140.)
                     },
                 );
+                let host = hosting(row);
                 let status = if row.request {
                     if row.lan {
                         "Friend request · LAN".into()
@@ -535,6 +544,8 @@ impl Chat {
                     } else {
                         base.into()
                     }
+                } else if host {
+                    "Hosting a game".into()
                 } else {
                     "Offline".into()
                 };
@@ -543,7 +554,7 @@ impl Chat {
                         w - 284.,
                         91.,
                         13.,
-                        if row.online { LIME } else { DIM },
+                        if row.online || host { LIME } else { DIM },
                         &status,
                         110.,
                     );
@@ -565,7 +576,7 @@ impl Chat {
                         w - 150.,
                         91.,
                         13.,
-                        if row.online { LIME } else { DIM },
+                        if row.online || host { LIME } else { DIM },
                         &status,
                         124.,
                     );
@@ -648,6 +659,8 @@ impl Chat {
                         "Switch to Online to send"
                     } else if !row.friend && !friends.lan_visible() {
                         "Turn on Visible on local network to message"
+                    } else if host {
+                        "Direct chat unavailable"
                     } else if !row.online {
                         "Offline"
                     } else {

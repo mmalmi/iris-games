@@ -1,3 +1,4 @@
+import { readable } from 'svelte/store'
 import { bytesToHex, hexToBytes } from '@noble/hashes/utils.js'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { directoryRelays as relays } from '../relays.ts'
@@ -354,12 +355,42 @@ function recordCachedSessionEvent(key: string, event: Event, nowSec: number): vo
     }
   }
   cachedSessionEvents.set(key, event)
+  refreshHosts?.()
 }
 
 export function getCachedOpenSessions(filterGameKey?: string, nowSec = Math.floor(Date.now() / 1000)): OpenSession[] {
   pruneSessionMap(cachedSessionEvents, nowSec)
   return selectSessions([...cachedSessionEvents.values()], nowSec, filterGameKey)
 }
+
+// Display only. A public room never supplies private chat or call credentials.
+let refreshHosts: (() => void) | undefined
+export const sessionHosts = readable<ReadonlySet<string>>(new Set(), (set) => {
+  let previous: Set<string> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const refresh = () => {
+    const hosts = new Set<string>()
+    for (const room of getCachedOpenSessions()) {
+      if (!room.anonymous && room.players < room.maxPlayers) hosts.add(room.host)
+    }
+    if (!previous || previous.size !== hosts.size || [...hosts].some((key) => !previous?.has(key))) {
+      previous = hosts
+      set(hosts)
+    }
+    if (hosts.size && !timer) {
+      timer = setTimeout(() => {
+        timer = undefined
+        refresh()
+      }, SESSION_PRUNE_MS)
+    }
+  }
+  refreshHosts = refresh
+  refresh()
+  return () => {
+    clearTimeout(timer)
+    refreshHosts = undefined
+  }
+})
 
 export function subscribeOpenSessions(
   onUpdate: (sessions: OpenSession[], state: OpenSessionsState) => void,

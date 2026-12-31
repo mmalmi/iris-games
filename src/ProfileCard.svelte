@@ -19,6 +19,7 @@
     removePrivateFriend,
     sendPrivateFriendRequest,
   } from './friend-chat'
+  import { sessionHosts } from './sandbox/lobby'
   import type { FriendPresence } from './presence'
   import {
     ensureGraph,
@@ -419,6 +420,8 @@
                   <span>Online on Iris Games</span>
                 {/if}
               </div>
+            {:else if isStoredFriend && validPubkey && $sessionHosts.has(validPubkey)}
+              <div class="presence-line"><span class="dot" aria-hidden="true"></span>Hosting a game</div>
             {/if}
           </div>
         </div>

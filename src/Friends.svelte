@@ -37,6 +37,7 @@
     setRelationsViewer,
     userRelations,
   } from './user-relations'
+  import { sessionHosts } from './sandbox/lobby'
   import Icon from './Icon.svelte'
 
   export let viewer: string | null
@@ -109,16 +110,18 @@
     incomingRequests.map((r) => r.pubkey),
   )
 
-  $: onlineCount = allEntries.filter((p) => friendSet.has(p.pubkey) && presence.has(p.pubkey)).length
+  $: onlineKeys = new Set([...presence.keys(), ...$sessionHosts])
+  $: onlineCount = allEntries.filter((p) => friendSet.has(p.pubkey) && onlineKeys.has(p.pubkey)).length
   $: favoritesCount = allEntries.filter((p) => $userRelations.favorites.has(p.pubkey)).length
   $: matches = rankEntries(
     findFriends(allEntries, term).filter((p) => {
-      if (filter === 'online') return friendSet.has(p.pubkey) && presence.has(p.pubkey)
+      if (filter === 'online') return friendSet.has(p.pubkey) && onlineKeys.has(p.pubkey)
       if (filter === 'favorites') return $userRelations.favorites.has(p.pubkey)
       return true
     }),
     friendSet,
     outgoingSet,
+    onlineKeys,
     presence,
     $userRelations.favorites,
     $friendChatStore.unread,
@@ -194,6 +197,7 @@
     entries: Friend[],
     friends: ReadonlySet<string>,
     outgoing: ReadonlySet<string>,
+    onlineKeys: ReadonlySet<string>,
     statusMap: ReadonlyMap<string, { fipsPeer?: string }>,
     favorites: ReadonlySet<string>,
     unreadMap: ReadonlyMap<string, number>,
@@ -204,7 +208,7 @@
         idx,
         unread: unreadMap.get(item.pubkey) ?? 0,
         isFriend: friends.has(item.pubkey),
-        online: friends.has(item.pubkey) && statusMap.has(item.pubkey),
+        online: friends.has(item.pubkey) && onlineKeys.has(item.pubkey),
         fips: friends.has(item.pubkey) && Boolean(statusMap.get(item.pubkey)?.fipsPeer),
         pending: outgoing.has(item.pubkey),
         fav: favorites.has(item.pubkey),
@@ -464,6 +468,7 @@
   {@const isPendingOut = outgoingSet.has(person.pubkey)}
   {@const isPendingIn = incomingSet.has(person.pubkey)}
   {@const status = isFriend ? presence.get(person.pubkey) : undefined}
+  {@const hosting = isFriend && $sessionHosts.has(person.pubkey)}
   {@const isFav = $userRelations.favorites.has(person.pubkey)}
   {@const unreadCount = $friendChatStore.unread.get(person.pubkey) ?? 0}
   {@const hasThread = $friendChatStore.threads.has(person.pubkey)}
@@ -488,8 +493,8 @@
           loadOriginalIfProxyFails={false}
           class="friend-face"
         />
-        {#if status}
-          <span class="avatar-dot" class:playing={status.status === 'playing'}></span>
+        {#if status || hosting}
+          <span class="avatar-dot" class:playing={status?.status === 'playing'}></span>
         {/if}
       </span>
       <span class="name-line">
@@ -511,6 +516,11 @@
             {:else}
               <span>Online</span>
             {/if}
+          </div>
+        {:else if hosting}
+          <div class="status-sub">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span>Hosting a game</span>
           </div>
         {:else}
           <small class="offline-sub">Offline</small>
@@ -657,6 +667,7 @@
     {@const friendLabel = publisherLabel(friend.pubkey, prof, friend.name)}
     {@const isFriend = friendSet.has(friend.pubkey)}
     {@const friendStatus = isFriend ? presence.get(friend.pubkey) : undefined}
+    {@const hosting = isFriend && $sessionHosts.has(friend.pubkey)}
     {@const canSendLive = Boolean(isOnline && isFriend && $friendChatStore.connected && friendStatus?.fipsPeer)}
     <div class="dm-head">
       <button type="button" class="back" aria-label="Back to friends" onclick={closeDm}
@@ -669,13 +680,15 @@
         onclick={() => openProfile(friend)}
       >
         <strong dir="auto">{friendLabel}</strong>
-        <small class="dm-status" class:online={Boolean(friendStatus)}>
+        <small class="dm-status" class:online={Boolean(friendStatus) || hosting}>
           {#if friendStatus?.status === 'playing' && friendStatus.gameName}
             Playing {friendStatus.gameName}
           {:else if friendStatus?.fipsPeer}
             Online · Direct chat
           {:else if friendStatus}
             Online
+          {:else if hosting}
+            Hosting a game
           {:else}
             Offline
           {/if}
@@ -792,7 +805,7 @@
         <p class="dm-empty">
           {friendStatus?.fipsPeer
             ? 'Encrypted direct chat. Messages stay live while both of you are online.'
-            : `${friendLabel} is offline. Messages sent here stay queued on this device until both of you are online.`}
+            : 'Messages stay queued on this device until direct chat connects.'}
         </p>
       {/each}
     </div>
@@ -818,7 +831,7 @@
           </div>
         {:else if !friendStatus?.fipsPeer}
           <div class="dm-offline-bar">
-            <span>{!$friendChatStore.connected ? 'Connecting…' : 'Offline · Messages queue until online'}</span>
+            <span>{!$friendChatStore.connected ? 'Connecting…' : 'Messages queue until direct chat connects'}</span>
             <a class="iris-chat-link" href={chatAddress(friend.pubkey)} target="_blank" rel="noopener noreferrer"
               >Iris Chat {@render external()}</a
             >

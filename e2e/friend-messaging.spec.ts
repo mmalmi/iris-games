@@ -8,6 +8,8 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event
 import { WebSocket } from 'ws'
 import * as nip44 from 'nostr-tools/nip44'
 import { FRIEND_WRAP_KIND, PRESENCE_KIND } from '../src/presence'
+import { gameQuery } from '../src/haps-address'
+import { buildSessionEvent } from '../src/sandbox/lobby'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
 import { buildPublishedWasmGame } from '../tests/wasm-fixture'
 import { startLocalFipsWebSocketSeed } from './fixtures/localFipsWebSocketSeed'
@@ -45,6 +47,15 @@ class MemoryRelay {
     this.events.push(event)
   }
 
+  broadcast(ev: Event) {
+    this.events.push(ev)
+    for (const [client, requests] of this.clients) {
+      for (const [id, filters] of requests) {
+        if (matchFilters(filters, ev)) client.send(JSON.stringify(['EVENT', id, ev]))
+      }
+    }
+  }
+
   accept(socket: WebSocketRoute) {
     const subs = new Map<string, Filter[]>()
     this.clients.set(socket, subs)
@@ -67,12 +78,7 @@ class MemoryRelay {
         socket.send(JSON.stringify(['OK', ev.id, valid, valid ? '' : 'bad sig']))
         if (!valid) return
         this.published.push(ev)
-        this.events.push(ev)
-        for (const [client, requests] of this.clients) {
-          for (const [id, filters] of requests) {
-            if (matchFilters(filters, ev)) client.send(JSON.stringify(['EVENT', id, ev]))
-          }
-        }
+        this.broadcast(ev)
       }
     })
   }
@@ -658,6 +664,33 @@ test('online friends exchange encrypted FIPS messages and live game invites, plu
     await page.keyboard.press('Escape')
     await expect(page.locator(`[data-friend="${bobPk}"]`)).toHaveCount(0)
     await expect(bobPage.locator('.dm-status')).toContainText('Offline', { timeout: 10_000 })
+
+    // Bob still has Alice as a friend, but no private heartbeat or direct connection.
+    const startedAt = Math.floor(Date.now() / 1000)
+    const announce = (offset: number, anonymous = false, ended = false) => relay.broadcast(finalizeEvent(
+      buildSessionEvent({
+        gameKey: `${studioAuthor}/star-catch`,
+        gameQuery: gameQuery({ author: studioAuthor, name: 'star-catch' }),
+        title: 'Star Catch', access: 'open', players: 1,
+        peer: '02' + 'a'.repeat(64), secret: 'b'.repeat(48),
+        startedAt, nowSec: startedAt + offset, anonymous, ended,
+      }),
+      aliceSk,
+    ))
+    announce(0, true)
+    await expect(bobPage.locator('button.sessions .session-count')).toHaveText('1')
+    await expect(bobPage.locator('.dm-status')).toContainText('Offline')
+    announce(1)
+    await expect(bobPage.locator('.dm-status')).toHaveText('Hosting a game')
+    await expect(bobPage.locator('.dm-offline-bar')).toContainText('Messages queue')
+    if (shotDir) await bobPage.screenshot({ path: `${shotDir}/hosting.png` })
+    await bobPage.getByRole('button', { name: 'Back to friends' }).click()
+    await bobPage.getByRole('button', { name: 'Online (1)', exact: true }).click()
+    await bobPage.setViewportSize({ width: 360, height: 740 })
+    await expect(aliceQuickRow).toContainText('Hosting a game')
+    if (shotDir) await bobPage.screenshot({ path: `${shotDir}/hosting-mobile.png` })
+    announce(2, false, true)
+    await expect(aliceQuickRow).toHaveCount(0)
 
     expect(errors).toEqual([])
   } finally {
