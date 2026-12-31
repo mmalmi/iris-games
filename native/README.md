@@ -4,7 +4,7 @@ Native standalone player for zero-import `wasm-v1` games, powered by Wasmtime (C
 
 ## Downloads and packages
 
-Download via **Settings** on [games.iris.to](https://games.iris.to/), Iris App Store (Haps for macOS arm64/x64, Linux x64/arm64, Windows x64), or Zapstore (Android ARM64). Desktop checks verified Haps updates via `hashtree-updater` (auto-check/auto-install toggles in **Settings**; Haps installs run `haps update`, standalone installs swap atomically on return to library). macOS is ad-hoc signed (not notarized); Windows has no Authenticode signature. See [security notes](AUDIT.md).
+Download via **Settings** on [games.iris.to](https://games.iris.to/), Iris App Store (Haps for macOS arm64/x64, Linux x64/arm64, Windows x64), or Zapstore (Android ARM64). Desktop checks verified Haps updates via `hashtree-updater` (auto-check/auto-install toggles in **Settings**; Haps installs run `haps update`, standalone installs swap atomically on return to library). Local Mac builds use ad hoc signatures. Mac distribution builds require Developer ID signing and notarization. Windows has no Authenticode signature. See [security notes](AUDIT.md).
 
 Desktop, Android, and web enforce the same [wasm-v1 package limits](../docs/wasm-v1.md#files-and-limits) (source: [src/package.rs](src/package.rs), [src/runtime.rs](src/runtime.rs)), including `lazyAssets` and external CHK `assetSources`. Deferred `lazyAssets` download on demand from Hashtree; local folder imports include all files offline.
 
@@ -51,6 +51,10 @@ cargo run --release --locked -p iris-games-desktop -- --smoke
 bash smoke.sh
 cargo test --release --locked net::tests::browser_interop -- --ignored
 ```
+
+For Mac distribution, run `bash native/macos/sign-release.sh arm64` (or `x86_64`) on the trusted release Mac after verifying the isolated build. Set `MACOS_SIGNING_IDENTITY` to the verified Developer ID Application certificate SHA-1 and supply either `MACOS_NOTARY_PROFILE` or `ASC_AUTH_KEY_PATH`, `ASC_AUTH_KEY_ID` and `ASC_AUTH_KEY_ISSUER_ID`. Keep credentials outside the build sandbox.
+
+Use the final printed directory as the Haps `--payload` for that architecture. It contains the signed app with the notarization ticket attached. Check the unpacked download with `xcrun stapler validate` and `spctl --assess --type execute` before release. Never distribute the ad hoc build. Record the signed payload separately because the secure timestamp and ticket change its bytes.
 
 Platform smoke scripts: `native/macos/smoke.sh`, `native/linux/smoke.sh`, `native/windows/smoke.ps1`, `native/android/smoke.py`. `native/smoke.sh` runs Rust tests, `scripts/test-parity.sh`, and host/package checks.
 
