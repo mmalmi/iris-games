@@ -10,6 +10,10 @@ import {
   DRAW_INDIRECT_GROUP,
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
+  INPUT_RENDERER_MASK,
+  INPUT_WEBGL,
+  INPUT_WEBGL_MANUAL,
+  INPUT_WEBGPU,
   MAX_GPU_LIGHTS,
   MAX_GPU_PALETTE,
   MAX_GPU_UNIFORMS,
@@ -31,6 +35,7 @@ import {
   TEX_MIPMAP,
   VERTEX_BYTES,
   readScene,
+  type SceneData,
 } from '../src/sandbox/abi.ts'
 import { RES_MODE_50, RES_MODE_75, RES_MODE_AUTO, RES_MODE_NATIVE, RenderScale } from '../src/sandbox/gpu/scale.ts'
 import { gameRenderer } from '../src/sandbox/gpu/render.js'
@@ -515,6 +520,12 @@ test('WebGPU Studio reuses dynamic mesh buffers, honors TEX_MIPMAP, coalesces in
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas)
     await renderer.ready
 
+    assert.equal(renderer.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGPU)
+    const toggle = () => (renderer as unknown as { toggle(e: { key: string }): void }).toggle({ key: 'F8' })
+    toggle()
+    assert.equal(renderer.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGL_MANUAL)
+    toggle()
+    assert.equal(renderer.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGPU)
     const draws = new ArrayBuffer(4 * DRAW_BYTES)
     const u = new Uint32Array(draws)
     for (let i = 0; i < 4; i++) {
@@ -1587,6 +1598,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     for (let i = 1; i < pendingResolvers.length; i++) pendingResolvers[i].resolve({ getBindGroupLayout: () => ({}) })
     await badRenderer.ready
     assert.equal(fakePreview.dataset.studio, 'fallback')
+    assert.equal(badRenderer.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGL)
     badRenderer.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
@@ -2318,5 +2330,36 @@ test('Studio packs MeshUpload 16-bit shaderTag into Instance.info.w for direct a
     ;(globalThis as Record<string, unknown>).document = saved.document
     if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
     else Reflect.deleteProperty(globalThis, 'navigator')
+  }
+})
+
+test('WebGL reads moving bones past custom uniforms and lights even without a WebGPU adapter or module', async () => {
+  const { SandboxRenderer } = await import('../src/sandbox/renderer.ts')
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'WebGL2RenderingContext')
+  Object.defineProperty(globalThis, 'WebGL2RenderingContext', { value: class {}, configurable: true })
+  try {
+    const canvas = { style: {}, getContext: () => ({}) } as unknown as HTMLCanvasElement
+    const layout = gameShaders(pack(body, body, { skinning: true, uniformBytes: 8192, lights: true, lightsBytes: 60672 }))!
+    class Probe extends SandboxRenderer {
+      readBones(uniforms: Uint8Array) {
+        return this.palette({ uniforms } as SceneData)
+      }
+    }
+    const host = new Probe(canvas, canvas, layout)
+    assert.equal(host.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGL)
+    assert.equal(new Probe(canvas, canvas).gpuInputFlags & INPUT_RENDERER_MASK, 0)
+    const at = layout.uniformBytes! + layout.lightsBytes!
+    const bytes = new Uint8Array(16 + at + 64)
+    const tail = bytes.subarray(16)
+    const bone = new Float32Array(bytes.buffer, 16 + at)
+    for (const value of [0.25, -0.75]) {
+      bone[12] = value
+      assert.equal(host.readBones(tail)?.[12], value)
+    }
+    assert.equal(host.readBones(tail.subarray(0, at + 48)), undefined)
+    assert.equal(new Probe(canvas, canvas).readBones(tail), undefined)
+  } finally {
+    if (old) Object.defineProperty(globalThis, 'WebGL2RenderingContext', old)
+    else Reflect.deleteProperty(globalThis, 'WebGL2RenderingContext')
   }
 })

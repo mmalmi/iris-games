@@ -285,6 +285,7 @@ async function setupHapsSandbox(
   requestMenu: boolean | 'quit' = false,
   pcm = false,
   minSaveLen = 4,
+  wasm = buildSandboxTestWasm(requestMenu, pcm, false, minSaveLen),
 ) {
   const key = generateSecretKey()
   const manifest = {
@@ -303,7 +304,7 @@ async function setupHapsSandbox(
   }
   const files = {
     'game.json': json(manifest),
-    'game.wasm': buildSandboxTestWasm(requestMenu, pcm, false, minSaveLen),
+    'game.wasm': wasm,
   }
   const { blocks, release, put } = await catalog(files)
   const pkg = release.package
@@ -3719,7 +3720,7 @@ test('multiplayer WASM gameplay renders live pixels, exchanges fragmented reliab
  *     live guest input received -> blue (45, 110, 235)
  *     peer left (NET_LEAVE) -> amber (230, 175, 40)
  */
-function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
+function buildIndexedScreenQuadMultiplayerWasm(skinned = false): Uint8Array {
   const bytes: number[] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
   const uleb = (n: number) => {
     const out: number[] = []
@@ -3755,7 +3756,8 @@ function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
   const i32Store16 = (offset: number) => [0x3b, 1, ...uleb(offset)]
 
   // Prebuilt 6-vertex fullscreen screen quad matching renderer.ts isScreenQuad() at mem[2048] (216 bytes)
-  const quadBuf = new ArrayBuffer(6 * 36)
+  const stride = skinned ? 44 : 36
+  const quadBuf = new ArrayBuffer(6 * stride)
   const qf = new Float32Array(quadBuf)
   const qu = new Uint8Array(quadBuf)
   const corners: [number, number][] = [
@@ -3768,7 +3770,7 @@ function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
   ]
   for (let i = 0; i < 6; i++) {
     const [x, y] = corners[i]
-    const foff = i * 9
+    const foff = i * stride / 4
     qf[foff] = x
     qf[foff + 1] = y
     qf[foff + 2] = 0
@@ -3777,7 +3779,8 @@ function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
     qf[foff + 5] = 1
     qf[foff + 6] = (x + 1) / 2
     qf[foff + 7] = (1 - y) / 2
-    const boff = i * 36 + 32
+    const boff = i * stride + 32
+    if (skinned) qu[boff + 8] = 255 // fully weighted to bone 0
     qu[boff] = 255
     qu[boff + 1] = 255
     qu[boff + 2] = 255
@@ -3844,7 +3847,7 @@ function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
     ...i32Const(1024), ...i32Const(1), ...i32Store16(0),
     ...i32Const(1024), ...i32Const(1), ...i32Store16(2),
     ...i32Const(1024), ...i32Const(1), ...i32Store(4),
-    ...i32Const(1024), ...i32Const(4), ...i32Store(8),
+    ...i32Const(1024), ...i32Const(skinned ? 4 | 32 : 4), ...i32Store(8),
     ...i32Const(1024), ...i32Const(2048), ...i32Store(12),
     ...i32Const(1024), ...i32Const(6), ...i32Store(16),
     ...i32Const(1024), ...i32Const(0), ...i32Store(20),
@@ -3986,15 +3989,51 @@ function buildIndexedScreenQuadMultiplayerWasm(): Uint8Array {
     ...uleb(writeSaveCode.length), ...writeSaveCode,
     ...uleb(loadSaveCode.length), ...loadSaveCode,
   ])
+  // The bone shifts the quad one unit right. Only the right half should be red.
+  const pose = idMat.slice()
+  pose[12] = 1
+  const sceneTail = (offset: number, value: number) => [
+    0, ...i32Const(512 + offset), 0x0b, 4, ...new Uint8Array(new Uint32Array([value]).buffer),
+  ]
   section(11, [
-    4,
+    skinned ? 8 : 4,
+    ...(skinned ? [
+      ...sceneTail(76, 256 | 512), ...sceneTail(120, 40000), ...sceneTail(124, 32 + 64),
+      0, ...i32Const(40032), 0x0b, 64, ...new Uint8Array(pose.buffer),
+    ] : []),
     0, ...i32Const(512), 0x0b, ...uleb(idMat.byteLength), ...Array.from(new Uint8Array(idMat.buffer)),
     0, ...i32Const(656), 0x0b, ...uleb(idMat.byteLength), ...Array.from(new Uint8Array(idMat.buffer)),
     0, ...i32Const(2048), 0x0b, ...uleb(quadBuf.byteLength), ...Array.from(new Uint8Array(quadBuf)),
     0, ...i32Const(2560 + 1024), 0x0b, ...uleb(idxPixels.length), ...Array.from(idxPixels),
   ])
+  if (skinned) section(0, [...str('iris.gpu.v1'), ...new TextEncoder().encode(JSON.stringify({
+    world: 'fn w() {}', lens: 'fn l() {}', skinning: true, uniformBytes: 16, lights: true, lightsBytes: 16,
+  }))])
   return new Uint8Array(bytes)
 }
+
+test('without navigator.gpu WebGL still poses the mesh and reports the fallback', async ({ page }) => {
+  await page.addInitScript(() => {
+    Reflect.deleteProperty(Navigator.prototype, 'gpu')
+    const draw = WebGL2RenderingContext.prototype.drawArrays
+    WebGL2RenderingContext.prototype.drawArrays = function (mode, first, count) {
+      draw.call(this, mode, first, count)
+      if (count !== 6 || !(this.canvas instanceof HTMLCanvasElement) || this.canvas.dataset.pose) return
+      const red = (x: number) => {
+        const pixel = new Uint8Array(4)
+        this.readPixels(this.drawingBufferWidth * x, this.drawingBufferHeight / 2, 1, 1, this.RGBA, this.UNSIGNED_BYTE, pixel)
+        return pixel[0]
+      }
+      this.canvas.dataset.pose = [red(0.25), red(0.75)].join(',')
+    }
+  })
+  const { pin } = await setupHapsSandbox([page], undefined, false, false, 4, buildIndexedScreenQuadMultiplayerWasm(true))
+  await page.goto('/' + pin)
+  expect(await page.evaluate(() => 'gpu' in navigator)).toBe(false)
+  await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-pose', '0,220')
+  await page.keyboard.press('Shift+Tab')
+  await expect(page.getByTestId('overlay-renderer')).toHaveText('WebGL · WebGPU unavailable')
+})
 
 test('multiplayer TEX_INDEXED screen-quad renders live palette updates across FIPS join, gameplay, and peer leave', async ({
   browser,

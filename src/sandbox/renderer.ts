@@ -1,8 +1,12 @@
 import {
+  DEFAULT_GPU_LIGHTS,
+  DEFAULT_GPU_UNIFORMS,
+  INPUT_WEBGL,
   DRAW_ALPHA_CUTOUT,
   DRAW_BYTES,
   DRAW_DOUBLE_SIDED,
   DRAW_LINES,
+  DRAW_SKY,
   DRAW_OVERLAY,
   DRAW_TRANSLUCENT,
   DRAW_UNLIT,
@@ -14,7 +18,9 @@ import {
   MESH_OP_DELETE,
   MESH_OP_INSTANCES,
   MESH_OP_UPLOAD,
+  MESH_PROJECTED,
   MESH_SKINNED,
+  SCENE_WEBGL_DETAIL,
   MESH_TRANSLUCENT,
   MESH_UNLIT,
   TEX_COMPRESSED_MASK,
@@ -29,6 +35,7 @@ import {
   type SceneData,
   type TexUpload,
 } from './abi.ts'
+import type { GameShaders } from './lighting.ts'
 import { HudLayer } from './hud.ts'
 
 export { SandboxAudio } from './audio.ts'
@@ -210,12 +217,53 @@ uniform vec3 uAmbientColor;
 uniform vec3 uFogColor;
 uniform vec2 uFogRange;
 uniform int uFlags;
+uniform vec4 uDetail[12];
 
 out vec4 fragColor;
 
+// The same point stays on the same texel when the game's local origin moves.
+// Blend projections at steep faces instead of stretching the image up a wall.
+vec4 projected(vec3 n) {
+  mat3 axes = mat3(uDetail[9].xyz, uDetail[10].xyz, uDetail[11].xyz);
+  vec3 p = (axes * vWorldPos + vec3(uDetail[9].w, uDetail[10].w, uDetail[11].w)) * 0.25;
+  vec3 w = axes * n;
+  w *= w;
+  w *= w;
+  w /= max(dot(w, vec3(1.0)), 0.0001);
+  return texture(uTex, p.yz) * w.x + texture(uTex, p.zx) * w.y + texture(uTex, p.xy) * w.z;
+}
+
+// Four lights in order of importance. A negative softness marks a directed beam.
+vec3 localLight(vec3 n) {
+  vec3 sum = vec3(0.0);
+  for (int i = 0; i < 8; i += 2) {
+    vec4 source = uDetail[i];
+    if (source.w <= 0.0) break;
+    vec3 ray = source.xyz - vWorldPos;
+    float d2 = max(dot(ray, ray), 0.001);
+    float window = max(0.0, 1.0 - d2 / (source.w * source.w));
+    vec3 l = ray * inversesqrt(d2);
+    vec4 power = uDetail[i + 1];
+    float gain = 1.0 / (d2 + abs(power.w));
+    if (power.w < 0.0) {
+      float c = dot(-l, uDetail[8].xyz);
+      float open = power.w <= -2.0 ? fract(-power.w) : 0.0;
+      float spot = mix(17.0, 12.0, min(1.0, -power.w / 20.0)) * smoothstep(0.90, 0.985, c)
+                 + min(18.0, -0.9 * power.w) * smoothstep(0.985, 0.9995, c);
+      gain = ((1.0 - 0.55 * open) * spot + mix(3.2, 14.0, open) * smoothstep(0.2, 0.9, c))
+           / (d2 + 4.7 - power.w);
+    }
+    sum += max(power.rgb, vec3(0.0)) * (gain * window * window * max(dot(n, l), 0.0));
+  }
+  return sum;
+}
+
 void main() {
+  vec3 n = length(vNormal) > 0.001 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
   vec4 tex;
-  if ((uFlags & 16) != 0) {
+  if ((uFlags & 32) != 0) {
+    tex = projected(n);
+  } else if ((uFlags & 16) != 0) {
     ivec2 sz = textureSize(uTex, 0);
     int fullW = sz.x * 4;
     vec2 uv = clamp(vUv, 0.0, 0.999999);
@@ -235,10 +283,13 @@ void main() {
 
   vec3 col = base.rgb;
   if ((uFlags & 2) == 0) {
-    vec3 n = length(vNormal) > 0.001 ? normalize(vNormal) : vec3(0.0, 1.0, 0.0);
     float ndl = max(dot(n, uSunDir), 0.0);
     float hemi = 0.5 + 0.5 * n.y;
     vec3 light = uAmbientColor * mix(0.68, 1.08, hemi) + uSunColor * ndl;
+    if ((uFlags & 64) != 0) {
+      vec3 irradiance = localLight(n);
+      light = sqrt(light * light + irradiance / (1.0 + 0.25 * irradiance));
+    }
     col *= light;
   }
 
@@ -316,6 +367,8 @@ export class SandboxRenderer {
   private uFogColor!: WebGLUniformLocation
   private uFogRange!: WebGLUniformLocation
   private uFlags!: WebGLUniformLocation
+  private uDetail!: WebGLUniformLocation
+  private detailed = false
   private uBoneBase!: WebGLUniformLocation
   private bones?: WebGLTexture
   private boneRows = 0
@@ -332,7 +385,18 @@ export class SandboxRenderer {
   private overlayPass: number[] = []
   private overlayMeshes: GpuMesh[] = []
 
-  constructor(glCanvas: HTMLCanvasElement, hudCanvas: HTMLCanvasElement) {
+  private readonly paletteOffset: number
+  private readonly lightsOffset: number
+  private readonly hasShaders: boolean
+
+  constructor(glCanvas: HTMLCanvasElement, hudCanvas: HTMLCanvasElement, layout?: GameShaders) {
+    // WebGL still needs the scene layout when the browser has no WebGPU API.
+    // Keep only the offsets so the shader sources can be collected.
+    this.hasShaders = Boolean(layout)
+    const uniforms = layout?.uniformBytes ?? DEFAULT_GPU_UNIFORMS
+    const lights = layout?.lights ? (layout.lightsBytes ?? DEFAULT_GPU_LIGHTS) : 0
+    this.lightsOffset = lights >= 192 ? uniforms : -1
+    this.paletteOffset = layout?.skinning ? uniforms + lights : -1
     if (typeof WebGL2RenderingContext === 'undefined') {
       throw Error('WebGL 2 is required to play this game.')
     }
@@ -343,7 +407,7 @@ export class SandboxRenderer {
   private lastDraws = 0
 
   get gpuInputFlags(): number {
-    return INPUT_MESH_TANGENT
+    return INPUT_MESH_TANGENT | (this.hasShaders ? INPUT_WEBGL : 0)
   }
 
   setProfiling(_enabled: boolean): void {}
@@ -416,6 +480,7 @@ export class SandboxRenderer {
     this.uFogColor = gl.getUniformLocation(this.meshProg, 'uFogColor')!
     this.uFogRange = gl.getUniformLocation(this.meshProg, 'uFogRange')!
     this.uFlags = gl.getUniformLocation(this.meshProg, 'uFlags')!
+    this.uDetail = gl.getUniformLocation(this.meshProg, 'uDetail[0]')!
     this.uBoneBase = gl.getUniformLocation(this.meshProg, 'uBoneBase')!
 
     gl.useProgram(this.blitProg)
@@ -960,9 +1025,11 @@ export class SandboxRenderer {
       const shaderFlags =
         (cutout ? 1 : 0) |
         (unlit ? 2 : 0) |
-        passFog |
+        (this.detailed && (dFlags & DRAW_SKY) ? 0 : passFog) |
         (indexed ? 8 : 0) |
-        (indexed && tex.packedIndexed ? 16 : 0)
+        (indexed && tex.packedIndexed ? 16 : 0) |
+        (this.detailed && !indexed && (mesh.flags & MESH_PROJECTED) ? 32 : 0) |
+        (this.detailed ? 64 : 0)
       if (shaderFlags !== state.flags) {
         gl.uniform1i(this.uFlags, shaderFlags)
         state.flags = shaderFlags
@@ -999,8 +1066,11 @@ export class SandboxRenderer {
   }
 
   /** Where the bones of all bodies stand in what the game sends with each frame, for a game that has any. */
-  protected palette(_scene: SceneData): Float32Array | undefined {
-    return undefined
+  protected palette(scene: SceneData): Float32Array | undefined {
+    const at = this.paletteOffset
+    const sent = scene.uniforms
+    if (at < 0 || !sent || sent.byteLength < at + 64) return
+    return new Float32Array(sent.buffer, sent.byteOffset + at, ((sent.byteLength - at) >> 6) << 4)
   }
 
   /** Sends the bones to the graphics card, and tells how many there are. */
@@ -1083,6 +1153,14 @@ export class SandboxRenderer {
     gl.uniform3f(this.uAmbientColor, (ac & 0xff) * INV255, ((ac >>> 8) & 0xff) * INV255, ((ac >>> 16) & 0xff) * INV255)
     gl.uniform3f(this.uFogColor, (fc & 0xff) * INV255, ((fc >>> 8) & 0xff) * INV255, ((fc >>> 16) & 0xff) * INV255)
     gl.uniform2f(this.uFogRange, scene.fogNear, scene.fogFar)
+
+    const sent = scene.uniforms
+    const at = this.lightsOffset
+    this.detailed = false
+    if (scene.flags & SCENE_WEBGL_DETAIL && at >= 0 && sent && sent.byteLength >= at + 192) {
+      gl.uniform4fv(this.uDetail, new Float32Array(sent.buffer, sent.byteOffset + at, 48))
+      this.detailed = true
+    }
 
     const opaque = this.opaquePass
     const opaqueMeshes = this.opaqueMeshes

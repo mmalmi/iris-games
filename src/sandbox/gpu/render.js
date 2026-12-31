@@ -2,8 +2,8 @@
 // without duplicating meshes, textures, or framebuffers into WebGL2 while WebGPU is active.
 import { SandboxRenderer as Original } from '../renderer.ts'
 import {
-  DEFAULT_GPU_LIGHTS,
-  DEFAULT_GPU_UNIFORMS,
+  INPUT_WEBGL_MANUAL,
+  INPUT_WEBGPU,
   INPUT_GPU_INDIRECT,
   INPUT_MESH_TANGENT,
   INPUT_TEX_ASTC,
@@ -45,7 +45,7 @@ export function gameRenderer(shaders, onProgress) {
 
 class GameRenderer extends Original {
   constructor(canvas, hud, shaders, onProgress) {
-    super(canvas, hud)
+    super(canvas, hud, shaders)
     this.preview = document.createElement('canvas')
     this.preview.dataset.studio = 'waiting'
     this.preview.style.cssText =
@@ -62,7 +62,7 @@ class GameRenderer extends Original {
     this.lastShow = false
     this.lastStudioAttr = 'waiting'
     this.toggle = (e) => {
-      if (e.key === 'F8' && !e.repeat) this.enabled = !this.enabled
+      if (this.studio && e.key === 'F8' && !e.repeat) this.enabled = !this.enabled
     }
     window.addEventListener('keydown', this.toggle)
     this.ready = this.open(onProgress, 2)
@@ -88,12 +88,12 @@ class GameRenderer extends Original {
     if (this.reopening) return this.lastFlags
     if (this.studio && this.enabled) {
       return (this.lastFlags =
-        INPUT_MESH_TANGENT |
+        INPUT_WEBGPU | INPUT_MESH_TANGENT |
         (this.studio.hasBc ? INPUT_TEX_BC : 0) |
         (this.studio.hasAstc ? INPUT_TEX_ASTC : 0) |
         (this.studio.hasIndirect ? INPUT_GPU_INDIRECT : 0))
     }
-    return super.gpuInputFlags
+    return this.studio ? INPUT_MESH_TANGENT | INPUT_WEBGL_MANUAL : super.gpuInputFlags
   }
   setProfiling(enabled) {
     this.profilingEnabled = Boolean(enabled)
@@ -215,7 +215,7 @@ class GameRenderer extends Original {
       bitmap.close()
       return
     }
-    if (!this.enabled || !(this.studio || this.reopening)) return super.uploadAssetBitmap(slot, bitmap)
+    if (!(this.studio || this.reopening)) return super.uploadAssetBitmap(slot, bitmap)
     // Stage for lazy 3D WebGPU upload so 2D-only HUD backdrops never allocate 4K WebGPU textures/mipmaps.
     this.studio?.stageBitmap(slot, bitmap)
     this.hold(slot, bitmap)
@@ -225,7 +225,7 @@ class GameRenderer extends Original {
       for (const { bitmap } of entries) bitmap.close()
       return
     }
-    if (!this.enabled || !(this.studio || this.reopening)) return super.uploadAssetBitmaps(entries)
+    if (!(this.studio || this.reopening)) return super.uploadAssetBitmaps(entries)
     for (const { slot, bitmap } of entries) this.hold(slot, bitmap)
     const batch = { enc: null }
     try {
@@ -237,8 +237,10 @@ class GameRenderer extends Original {
   }
   // The page keeps the decoded pictures of the game's files, for the HUD and for a new device.
   hold(slot, bitmap) {
-    this.hudLayer.setImage(slot, bitmap)
     this.kept.dropPicture(slot)
+    // While F8 keeps WebGL live, upload just this picture instead of replaying every mesh.
+    if (!this.enabled && !this.untold) return super.uploadAssetBitmap(slot, bitmap)
+    this.hudLayer.setImage(slot, bitmap)
     this.untold = true
   }
   async loadAssetTexture(slot, bytes, mime) {
@@ -330,13 +332,6 @@ class GameRenderer extends Original {
     if (this.studio || this.reopening) return spare
     this.kept = null
     return spare.concat(read)
-  }
-  palette(scene) {
-    const { skinning, lights, uniformBytes = DEFAULT_GPU_UNIFORMS, lightsBytes = DEFAULT_GPU_LIGHTS } = this.shaders
-    const at = uniformBytes + (lights ? lightsBytes : 0)
-    const sent = scene.uniforms
-    if (!skinning || !sent || sent.byteLength < at + 64) return
-    return new Float32Array(sent.buffer, sent.byteOffset + at, ((sent.byteLength - at) >> 6) << 4)
   }
   drawScene(scene, buf, count) {
     let show = false

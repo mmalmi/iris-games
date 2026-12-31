@@ -105,6 +105,7 @@ export const MESH_DOUBLE_SIDED = 1 << 3
 export const MESH_LINES = 1 << 4
 export const MESH_SKINNED = 1 << 5
 export const MESH_TANGENT = 1 << 6
+export const MESH_PROJECTED = 1 << 7
 export const MESH_MATERIAL_SHIFT = 8
 export const MESH_MATERIAL_MASK = 0xf << MESH_MATERIAL_SHIFT
 export const MESH_SHADER_TAG_SHIFT = 16
@@ -118,6 +119,7 @@ export const DRAW_ALPHA_CUTOUT = 1 << 4
 export const DRAW_LINES = 1 << 5
 export const DRAW_ALT_SOLID = 1 << 6
 export const DRAW_LEAN = 1 << 7
+export const DRAW_SKY = 1 << 8
 export const DRAW_MATERIAL_SHIFT = 16
 export const DRAW_MATERIAL_MASK = 0xf << DRAW_MATERIAL_SHIFT
 export const DRAW_INDIRECT_GROUP = 1 << 30
@@ -186,6 +188,13 @@ export const INPUT_GPU_INDIRECT = 1 << 23
 /** The item picker returns a model with its skeleton (`IMD3`) to a game that asks for one. */
 export const INPUT_PICK_RIG = 1 << 24
 
+// Renderer selected for games with custom shaders. Older players leave both bits clear.
+export const INPUT_WEBGL = 1 << 25
+export const INPUT_WEBGPU = 1 << 26
+export const INPUT_RENDERER_MASK = INPUT_WEBGL | INPUT_WEBGPU
+export const INPUT_WEBGL_MANUAL = 3 << 25
+
+export const SCENE_WEBGL_DETAIL = 1 << 2
 export const SCENE_GPU = 1 << 8
 export const SCENE_GPU_PALETTE = 1 << 9
 // 2-bit internal 3D render-resolution mode in SceneState.flags [10..12]:

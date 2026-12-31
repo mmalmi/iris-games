@@ -146,6 +146,10 @@
     INPUT_QUIT,
     INPUT_PICK_MODEL,
     INPUT_PICK_RIG,
+    INPUT_RENDERER_MASK,
+    INPUT_WEBGL,
+    INPUT_WEBGL_MANUAL,
+    INPUT_WEBGPU,
     INPUT_MANY_REQUESTS,
     STEP_POINTER_LOCK,
     STEP_TOUCH_GESTURES,
@@ -1211,6 +1215,7 @@
   let cancelled = false
   let binaryAssets: SandboxBinaryAsset[] = []
   let renderer: SandboxRenderer | undefined
+  let graphicsMode = 0
   let audio: SandboxAudio | undefined
   // Suspending a solo game must not stop serving peers or recording a broadcast.
   let suspendedAt: number | undefined
@@ -4785,7 +4790,8 @@
       let renderReady = false
       let startupDone = false
       let networkLoading = false
-      const shaders = 'gpu' in navigator && gameShaders(bundle.wasm)
+      const layout = gameShaders(bundle.wasm)
+      const shaders = 'gpu' in navigator && layout
       const assetCount = bundle.spec.assets.length
       binaryAssets = []
       const imageAssets: Array<{ slot: number; bytes: Uint8Array; mime: string }> = []
@@ -5036,6 +5042,8 @@
               (worldTreeSession ? INPUT_WORLD_TREE : 0) |
               (publicWorldHub ? INPUT_PUBLIC_WORLDS : 0) |
               (skipVisual ? INPUT_SKIP_RENDER : 0)
+            const mode = inputPacket.flags & INPUT_RENDERER_MASK
+            if (mode !== graphicsMode) graphicsMode = mode
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
             inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0
@@ -5213,7 +5221,7 @@
               return
             }
           }
-          renderer = new Renderer(glCanvas, hudCanvas)
+          renderer = new Renderer(glCanvas, hudCanvas, layout)
           if (showActivity || gpuProfileRequested) renderer.setProfiling(true)
           if (typeof window !== 'undefined') {
             const w = window as unknown as Record<string, unknown>
@@ -5898,6 +5906,13 @@
               <Icon name="pause" size={13} />Paused
             {/if}
           </span>
+          {#if graphicsMode === INPUT_WEBGL}
+            <span data-testid="overlay-renderer">WebGL · WebGPU unavailable</span>
+          {:else if graphicsMode === INPUT_WEBGL_MANUAL}
+            <span data-testid="overlay-renderer">WebGL · F8 for WebGPU</span>
+          {:else if graphicsMode === INPUT_WEBGPU}
+            <span data-testid="overlay-renderer">WebGPU</span>
+          {/if}
         </div>
         <div class="overlay-actions">
           <button class="resume" aria-label="Resume game" onclick={() => closeOverlay(true)}>
@@ -6135,7 +6150,7 @@
         data-testid="overlay-activity-toggle"
         aria-label="Show activity monitor"
         aria-pressed={showActivity}
-        title="Show CPU, memory, network, and storage"
+        title="Show CPU, graphics, memory, network, and storage"
         onclick={toggleActivity}
       >Activity</button>
       <Live
