@@ -2823,7 +2823,7 @@ impl Layout {
                     SURFACE
                 },
             );
-            p.text_centered(hr, 13., WHITE, host_label, true);
+            p.text_centered(hr, 13., WHITE, "Host", true);
 
             bx -= 68.;
             let jr = [bx, y + 32., 60., 34.];
