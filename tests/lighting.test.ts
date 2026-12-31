@@ -1851,19 +1851,24 @@ test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails 
   }
 })
 
-test('integrated desktop GPUs start at 1024x576, climb toward 1440p with headroom, and drop to 640x360 under crisis', () => {
+test('integrated desktop GPUs start native up to 1080p, prefer quality shedding first, and still drop to 640x360 under crisis', () => {
   const scale = RenderScale.forDisplay(false, true)
   let time = 1
-  const run = (w: number, h: number, dt = 16, frames = 1) => {
+  const run = (w: number, h: number, dt = 16, frames = 1, preferQualityFirst = false) => {
     let size: number[] = []
-    for (let i = 0; i < frames; i++) size = scale.update((time += dt), w, h)
+    for (let i = 0; i < frames; i++) {
+      scale.updateSize((time += dt), w, h, RES_MODE_AUTO, preferQualityFirst)
+      size = [scale.outW, scale.outH]
+    }
     return size
   }
-  assert.deepEqual(run(1920, 1080), [1024, 576])
-  // Sustained heavy load (>32 ms) sheds all the way to the 640x360 crisis floor.
-  assert.deepEqual(run(1920, 1080, 40, 260), [640, 360])
-  // Locked 60 Hz climbs smoothly back past 1024x576 toward native 1080p (capped at 1440p on larger screens).
-  const recovered = run(1920, 1080, 16, 8000)
+  assert.deepEqual(run(1920, 1080), [1920, 1080])
+  // Moderate load holds native resolution while quality tiers are shedding first.
+  assert.deepEqual(run(1920, 1080, 25, 120, true), [1920, 1080])
+  // Once quality is at Low (preferQualityFirst=false), sustained heavy load (>32 ms) still reaches the 640x360 crisis floor.
+  assert.deepEqual(run(1920, 1080, 40, 260, false), [640, 360])
+  // Locked 60 Hz climbs smoothly back to native 1080p.
+  const recovered = run(1920, 1080, 16, 8000, false)
   assert.equal(recovered[0], 1920)
   assert.equal(recovered[1], 1080)
 })

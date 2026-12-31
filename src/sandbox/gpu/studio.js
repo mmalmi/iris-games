@@ -207,9 +207,11 @@ export class Studio {
     }
     const mobile = matchMedia('(pointer: coarse)').matches
     this.mobile = mobile
+    this.tierBootLow = Boolean((mobile || this.integratedGpu) && shaders.tierVariants)
     this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
     this.geometryBudget = (mobile ? 256 : 512) * 1024 * 1024
-    const shadowSize = mobile ? 1024 : 2048
+    const compactShadows = mobile || this.integratedGpu
+    const shadowSize = compactShadows ? 1024 : 2048
     this.scale = RenderScale.forDisplay(mobile, this.integratedGpu)
     this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
     this.shadowView = this.shadow.createView()
@@ -218,7 +220,7 @@ export class Studio {
     this.lampShadowView = this.lampShadow.createView()
     // Each lamp that casts shadows has a quarter of one map, or all of it if there is only one.
     this.lamps = shaders.lampShadow ? (shaders.lamps ?? 1) : 0
-    const spotLampSize = this.lamps > 1 ? (mobile ? 1024 : 2048) : this.lamps ? 512 : 1
+    const spotLampSize = this.lamps > 1 ? (compactShadows ? 1024 : 2048) : this.lamps ? 512 : 1
     this.spotLamp = this.texture(spotLampSize, spotLampSize, depthFormat)
     this.spotLampView = this.spotLamp.createView()
     this.shadowPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.shadowView, 'store') }
@@ -503,7 +505,7 @@ export class Studio {
   }
 
   tierPipe(name, tier, fallback, used = true, allowCompile = true) {
-    if (!fallback || tier >= 3 || !this.shaders.tierVariants || this.disposed) return fallback
+    if (!fallback || (tier >= 3 && !this.tierBootLow) || !this.shaders.tierVariants || this.disposed) return fallback
     const key = `${name}:${tier}`
     const cached = this.tierPipes.get(key)
     if (cached) {
@@ -526,9 +528,11 @@ export class Studio {
 
   drainTierQueue() {
     if (this.disposed) return
+    const maxConc = this.activeTier === 0 ? 2 : 1
+    if (this.tierCompilingTier !== this.activeTier) this.tierCompilingCount = 0
     // Never block the current tier (especially Low) behind a stale compile from an abandoned tier.
-    if (this.tierCompiling && this.tierCompilingTier === this.activeTier) return
-    while (this.tierQueue.length) {
+    if ((this.tierCompilingCount || 0) >= maxConc && this.tierCompilingTier === this.activeTier) return
+    while (this.tierQueue.length && (this.tierCompilingCount || 0) < maxConc) {
       const next = this.tierQueue.shift()
       next.entry.queued = false
       // Skip stale tier compilations if the active tier moved on (e.g. Auto dropping High -> Low).
@@ -537,14 +541,18 @@ export class Studio {
       if (!base) continue
       this.tierCompiling = true
       this.tierCompilingTier = next.tier
+      this.tierCompilingCount = (this.tierCompilingCount || 0) + 1
       next.entry.pending = true
-      const desc = {
-        ...base,
-        fragment: {
-          ...base.fragment,
-          constants: { ...(base.fragment.constants || {}), MAX_TIER: next.tier },
-        },
-      }
+      const desc =
+        next.tier >= 3
+          ? base
+          : {
+              ...base,
+              fragment: {
+                ...base.fragment,
+                constants: { ...(base.fragment.constants || {}), MAX_TIER: next.tier },
+              },
+            }
       const t0 = performance.now()
       this.createPipe(desc).then(
         (pipeline) => {
@@ -559,14 +567,16 @@ export class Studio {
       ).finally(() => {
         next.entry.pending = false
         if (this.tierCompilingTier === next.tier) {
-          this.tierCompiling = false
-          this.tierCompilingTier = -1
+          this.tierCompilingCount = Math.max(0, (this.tierCompilingCount || 1) - 1)
+          if (this.tierCompilingCount === 0) {
+            this.tierCompiling = false
+            this.tierCompilingTier = -1
+          }
         }
         if (!this.disposed && this.tierQueue.length) {
           setTimeout(() => this.drainTierQueue(), 16)
         }
       })
-      return
     }
   }
 
@@ -873,7 +883,22 @@ export class Studio {
     }
     const regTier = (name, desc) => {
       if (this.shaders.tierVariants) this.tierDescs.set(name, desc)
+      if (this.tierBootLow && desc?.fragment) {
+        return {
+          ...desc,
+          fragment: {
+            ...desc.fragment,
+            constants: { ...(desc.fragment.constants || {}), MAX_TIER: 0 },
+          },
+        }
+      }
       return desc
+    }
+    const assignTier = (name, assign) => (p) => {
+      assign(p)
+      if (this.tierBootLow && this.tierDescs.has(name)) {
+        this.tierPipes.set(`${name}:0`, { pipe: p, queued: false, pending: false, failed: false })
+      }
     }
     queuePipe(
       regTier('solid', {
@@ -883,9 +908,9 @@ export class Studio {
         depthStencil: solidDepthStencil,
       }),
       6 + 4.5 * worldScale,
-      (p) => {
+      assignTier('solid', (p) => {
         this.solid = p
-      },
+      }),
     )
     if (this.shaders.splitSolid) {
       queuePipe(
@@ -896,9 +921,9 @@ export class Studio {
           depthStencil: solidDepthStencil,
         }),
         4 + 3 * worldScale,
-        (p) => {
+        assignTier('altSolid', (p) => {
           this.altSolid = p
-        },
+        }),
       )
     }
     if (this.shaders.leanVariants) {
@@ -909,9 +934,9 @@ export class Studio {
           fragment: { module, entryPoint: 'mistFragment', constants: { LEAN: 1 }, targets: mistTargets },
           depthStencil: { ...depthStencil, depthWriteEnabled: false },
         }),
-        (p) => {
+        assignTier('mistLean', (p) => {
           this.mistLean = p
-        },
+        }),
         true,
       )
       queueBg(
@@ -934,9 +959,9 @@ export class Studio {
             fragment: { module, entryPoint: 'altSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
             depthStencil: solidDepthStencil,
           }),
-          (p) => {
+          assignTier('altSolidLean', (p) => {
             this.altSolidLean = p
-          },
+          }),
           true,
         )
       }
@@ -948,9 +973,9 @@ export class Studio {
             fragment: { module, entryPoint: 'cutoutSolidFragment', constants: { LEAN: 1 }, targets: solidTargets },
             depthStencil: cutoutDepthStencil,
           }),
-          (p) => {
+          assignTier('solidCutoutLean', (p) => {
             this.solidCutoutLean = p
-          },
+          }),
           true,
         )
       }
@@ -961,9 +986,9 @@ export class Studio {
           fragment: { module, entryPoint: solidEntry, constants: { LEAN: 1 }, targets: solidTargets },
           depthStencil: solidDepthStencil,
         }),
-        (p) => {
+        assignTier('solidLean', (p) => {
           this.solidLean = p
-        },
+        }),
         true,
       )
     }
@@ -988,9 +1013,9 @@ export class Studio {
           fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
           depthStencil: cutoutDepthStencil,
         }),
-        (p) => {
+        assignTier('solidCutout', (p) => {
           this.solidCutout = p
-        },
+        }),
       )
     }
     if (this.shaders.field) {
@@ -1054,9 +1079,9 @@ export class Studio {
         fragment: { module, entryPoint: 'mistFragment', targets: mistTargets },
       }),
       2 + 2.5 * worldScale,
-      (p) => {
+      assignTier('mist', (p) => {
         this.mist = p
-      },
+      }),
     )
     if (skinning) {
       this.skinShadowSceneLayout = groupLayout(skinSceneEntries)
@@ -1132,9 +1157,9 @@ export class Studio {
           fragment: { module, entryPoint: solidEntry, targets: solidTargets },
           depthStencil: solidDepthStencil,
         }),
-        (p) => {
+        assignTier('skinSolid', (p) => {
           this.skinSolid = p
-        },
+        }),
       )
       if (this.shaders.splitSolid) {
         queueLazy(
@@ -1171,9 +1196,9 @@ export class Studio {
             fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
             depthStencil: cutoutDepthStencil,
           }),
-          (p) => {
+          assignTier('skinSolidCutout', (p) => {
             this.skinSolidCutout = p
-          },
+          }),
         )
       }
       if (this.shaders.reflection) {
@@ -1233,19 +1258,18 @@ export class Studio {
         },
         depthStencil: matDepth,
       }
-      if (spec.tierVariants) this.tierDescs.set(`mat:${idx}`, baseDesc)
-      if (spec.lean) {
-        queueBg(
-          baseDesc,
-          (p) => {
+      const matBootDesc = spec.tierVariants ? regTier(`mat:${idx}`, baseDesc) : baseDesc
+      const matAssign = spec.tierVariants
+        ? assignTier(`mat:${idx}`, (p) => {
             this.matPipes[idx].base = p
-          },
-          true,
-        )
+          })
+        : (p) => {
+            this.matPipes[idx].base = p
+          }
+      if (spec.lean) {
+        queueBg(matBootDesc, matAssign, true)
       } else {
-        queuePipe(baseDesc, matWeight, (p) => {
-          this.matPipes[idx].base = p
-        })
+        queuePipe(matBootDesc, matWeight, matAssign)
       }
       if (skinning && spec.skinVertex) {
         const skinDesc = {
@@ -1263,10 +1287,15 @@ export class Studio {
           },
           depthStencil: matDepth,
         }
-        if (spec.tierVariants) this.tierDescs.set(`matSkin:${idx}`, skinDesc)
-        queueBg(skinDesc, (p) => {
-          this.matPipes[idx].skin = p
-        })
+        const skinBootDesc = spec.tierVariants ? regTier(`matSkin:${idx}`, skinDesc) : skinDesc
+        const skinAssign = spec.tierVariants
+          ? assignTier(`matSkin:${idx}`, (p) => {
+              this.matPipes[idx].skin = p
+            })
+          : (p) => {
+              this.matPipes[idx].skin = p
+            }
+        queueBg(skinBootDesc, skinAssign)
       }
     }
     const queueFullscreen = (entryPoint, fmt, weight, assign) =>
@@ -1392,7 +1421,10 @@ export class Studio {
     // Warm up secondary surface/skinned pipelines with bounded concurrency right after the core
     // frame-1 pipelines resolve so orbit / startup renders immediately without overwhelming
     // macOS MTLCompilerService XPC workers with 20+ simultaneous compilations.
+    // Compile required pipelines (solidCutout, cutoutPrepass, skinSolid, shadow pipes)
+    // ahead of optional lean variants so foliage and skinned characters never wait behind lean shaders.
     if (bgSpecs.length && !this.disposed) {
+      bgSpecs.sort((a, b) => Number(a.optional) - Number(b.optional))
       let nextBg = 0
       const runBgWorker = async () => {
         while (!this.disposed && nextBg < bgSpecs.length) {
@@ -2347,8 +2379,17 @@ export class Studio {
     const maxDim = Math.max(1, this.device.limits?.maxTextureDimension2D || 8192)
     const capW = Math.min(maxDim, Math.max(1, w))
     const capH = Math.min(maxDim, Math.max(1, h))
+    const tierCode = ((scene.flags || 0) >>> SCENE_GPU_TIER_SHIFT) & 3
+    const tier = tierCode === 1 ? 0 : tierCode === 2 ? 1 : tierCode === 3 ? 2 : 3
+    const nowTier = performance.now()
+    if (tier !== this.activeTier || count < 20) {
+      this.activeTier = tier
+      this.activeTierSince = nowTier
+    }
+    const tierDwellMs = nowTier - this.activeTierSince
     const resMode = ((scene.flags || 0) >>> SCENE_RES_SHIFT) & 3
-    this.scale.updateSize(performance.now(), capW, capH, resMode)
+    const preferQualityFirst = tier > 0 && count >= 20 && tierDwellMs < 5500
+    this.scale.updateSize(nowTier, capW, capH, resMode, preferQualityFirst)
     // Present at crisp display resolution (native when Native mode is selected, up to 4K desktop /
     // 1440p mobile otherwise) so lens CAS upscales in one pass without browser bilinear stretch.
     const dispPixels = this.mobile ? 2560 * 1440 : 3840 * 2160
@@ -2427,7 +2468,8 @@ export class Studio {
     this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
     if (indActive.length) {
-      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, 240, this.drawBuffer, indActive)
+      const shadowRange = indSpot.length > 0 ? 240 : 48
+      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, shadowRange, this.drawBuffer, indActive)
     }
     const fallbackGroup = this.assets.get(0).group
     if (shadows.length || cutouts.length || indShadow.length || indShadowCutout.length || !this.shadowClear) {
@@ -2561,21 +2603,14 @@ export class Studio {
     if (this.cloudPipe && this.cloudPassDesc && this.cloudGroup && sky.length > 0) {
       this.screenPass(encoder, this.cloudPipe, this.passDescWithTs(this.cloudPassDesc, 5), this.cloudGroup)
     }
-    const tierCode = ((scene.flags || 0) >>> SCENE_GPU_TIER_SHIFT) & 3
-    const tier = tierCode === 1 ? 0 : tierCode === 2 ? 1 : tierCode === 3 ? 2 : 3
-    const nowTier = performance.now()
-    if (tier !== this.activeTier || count < 20) {
-      this.activeTier = tier
-      this.activeTierSince = nowTier
-    }
     // Compile Low (tier 0) variants immediately so weak/integrated GPUs recover fast.
     // For Med/High (tier 1/2), skip trivial Orbit scenes (<20 draws) and wait 2.2 s of surface dwell
     // so Auto dropping High -> Low never burns seconds compiling transient High pipelines first.
-    const tierDwellMs = nowTier - this.activeTierSince
     const allowTierCompile = tier === 0 || (count >= 20 && tierDwellMs >= 2200)
     // Solid/skinned uber-shaders only gain materially on Low/Med; on High they match Ultra closely
     // while costing tens of seconds of cold Vulkan compiler register allocation.
-    const allowSolidTier = allowTierCompile && tier <= 1
+    // On `tierBootLow` devices (integrated/mobile), allow upgrading to High/Ultra if actually held.
+    const allowSolidTier = allowTierCompile && (tier <= 1 || this.tierBootLow)
     let hasWorldStd = false, hasWorldLean = false, hasWorldSkin = false
     let usedMatMask = 0
     for (let i = 0; i < world.length; i++) {
@@ -2613,17 +2648,8 @@ export class Studio {
       const ms = indActive[i].matSlot
       if (ms) usedMatMask |= 1 << (ms - 1)
     }
-    // Queue heaviest world shaders first (terrain -> water/mist -> foliage -> solid -> lean/skin).
-    const altSolidLeanPipe = this.tierPipe('altSolidLean', tier, this.altSolidLean, hasAltLean, allowTierCompile)
-    const altSolidPipe = this.tierPipe('altSolid', tier, this.altSolid, hasAltStd, allowTierCompile)
-    const mistLeanPipe = this.tierPipe('mistLean', tier, this.mistLean, hasMistLean, allowTierCompile)
-    const mistPipe = this.tierPipe('mist', tier, this.mist, hasMistStd, allowTierCompile)
-    const solidCutoutPipe = this.tierPipe('solidCutout', tier, this.solidCutout, hasCutStd, allowTierCompile)
-    const solidCutoutLeanPipe = this.tierPipe('solidCutoutLean', tier, this.solidCutoutLean, hasCutLean, allowTierCompile)
-    const solidPipe = this.tierPipe('solid', tier, this.solid, hasWorldStd, allowSolidTier)
-    const solidLeanPipe = this.tierPipe('solidLean', tier, this.solidLean, hasWorldLean, allowSolidTier)
-    const skinSolidPipe = this.tierPipe('skinSolid', tier, this.skinSolid, hasWorldSkin, allowSolidTier)
-    const skinSolidCutoutPipe = this.tierPipe('skinSolidCutout', tier, this.skinSolidCutout, hasCutSkin, allowSolidTier)
+    // Queue active per-surface material shaders FIRST (terrain -> ocean -> foliage -> solidLean)
+    // ahead of slot-0 fallback uber-shaders so Low/Med tier switching lands immediately.
     const matResolved = this.matPipes.length
       ? this.matPipes.map((mp, idx) => {
           const inUse = (usedMatMask & (1 << idx)) !== 0
@@ -2643,6 +2669,16 @@ export class Studio {
           }
         })
       : null
+    const altSolidLeanPipe = this.tierPipe('altSolidLean', tier, this.altSolidLean, hasAltLean, allowTierCompile)
+    const altSolidPipe = this.tierPipe('altSolid', tier, this.altSolid, hasAltStd, allowTierCompile)
+    const mistLeanPipe = this.tierPipe('mistLean', tier, this.mistLean, hasMistLean, allowTierCompile)
+    const mistPipe = this.tierPipe('mist', tier, this.mist, hasMistStd, allowTierCompile)
+    const solidCutoutPipe = this.tierPipe('solidCutout', tier, this.solidCutout, hasCutStd, allowTierCompile)
+    const solidCutoutLeanPipe = this.tierPipe('solidCutoutLean', tier, this.solidCutoutLean, hasCutLean, allowTierCompile)
+    const solidPipe = this.tierPipe('solid', tier, this.solid, hasWorldStd, allowSolidTier)
+    const solidLeanPipe = this.tierPipe('solidLean', tier, this.solidLean, hasWorldLean, allowSolidTier)
+    const skinSolidPipe = this.tierPipe('skinSolid', tier, this.skinSolid, hasWorldSkin, allowSolidTier)
+    const skinSolidCutoutPipe = this.tierPipe('skinSolidCutout', tier, this.skinSolidCutout, hasCutSkin, allowSolidTier)
     const pass = encoder.beginRenderPass(this.passDescWithTs(this.worldPassDesc, 6))
     // Reserve [0, 0.02] depth for the first-person overlay so it stays in the same
     // render pass without flushing and reloading full-resolution HDR color.

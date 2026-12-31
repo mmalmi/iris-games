@@ -73,10 +73,10 @@ export class RenderScale {
   static forDisplay(coarsePointer: boolean, integratedGpu = false) {
     if (coarsePointer) return new RenderScale(900000, 900000, 360000)
     if (integratedGpu) {
-      // Mirror native `RenderScale::for_adapter(IntegratedGpu)` for non-Apple integrated GPUs
-      // (Intel Iris Xe / UHD, laptop AMD iGPUs): responsive default with smooth climb to 1440p
-      // on light scenes and deep crisis headroom under heavy shaders while HUD stays native.
-      return new RenderScale(1024 * 576, 2560 * 1440, 640 * 360, 800 * 450)
+      // Preserve crisp native resolution up to 1080p on integrated GPUs (Intel Iris Xe / UHD,
+      // laptop AMD iGPUs), shedding shader quality tiers before downscaling pixels, while keeping
+      // an 854x480 soft floor and 640x360 crisis floor when native pixels alone cannot hold FPS.
+      return new RenderScale(1920 * 1080, 2560 * 1440, 640 * 360, 854 * 480)
     }
     return new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720, 1600 * 900)
   }
@@ -89,7 +89,7 @@ export class RenderScale {
     this.last = this.elapsed = this.frames = this.slow = this.fast = 0
   }
 
-  updateSize(now: number, w: number, h: number, mode = RES_MODE_AUTO) {
+  updateSize(now: number, w: number, h: number, mode = RES_MODE_AUTO, preferQualityFirst = false) {
     const resMode = mode & 3
     const fixed = fixedScaleForMode(resMode)
     if (fixed !== null) {
@@ -144,7 +144,10 @@ export class RenderScale {
         // Release 4K headroom above 17.6 ms (matching game extras limit) so Retina/4K screens never sit at 56 fps.
         const slowLimit = aboveBase ? 17.6 : 20.0
         const severe = mean > SEVERE_MS
-        this.slow = mean > slowLimit ? this.slow + (severe ? 2 : 1) : 0
+        // When the game can still shed shader quality tiers, hold native resolution on moderate
+        // load (20-32 ms) so quality trims first; still allow gentle crisis relief if >32 ms.
+        const slowHit = mean > slowLimit && (!preferQualityFirst || severe)
+        this.slow = slowHit ? this.slow + (severe && !preferQualityFirst ? 2 : 1) : 0
         // 60 Hz vsync reads ~16.67 ms regardless of GPU headroom, so allow locked 60 Hz (<17.1 ms)
         // to trial-climb toward native 4K while backing off steeply if an above-base step stalls.
         const fastLimit = recovering ? 17.4 : 17.1
@@ -172,7 +175,7 @@ export class RenderScale {
             this.recoverWindows = Math.min(24, this.recoverWindows * 2)
           }
           // Under <16 fps slideshow crisis, drop multiple steps at once instead of crawling 8% per second.
-          const stepCount = mean > 120.0 ? 9 : mean > 60.0 ? 3 : 1
+          const stepCount = preferQualityFirst ? 1 : mean > 120.0 ? 9 : mean > 60.0 ? 3 : 1
           const steps = Math.log(floor / Math.max(this.base, 1e-6)) / Math.log(STEP)
           const maxLevel = Math.max(0, severe ? Math.ceil(steps - 1e-6) : Math.floor(steps + 1e-6))
           this.level = Math.min(maxLevel, this.level + stepCount)
