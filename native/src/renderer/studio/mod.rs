@@ -896,12 +896,8 @@ impl Studio {
         let temporal_buffer = shaders
             .temporal
             .then(|| make_buf(208, gpu::BufferUsages::UNIFORM));
-        let low_power_gpu = cfg!(target_os = "android")
-            || (!cfg!(target_os = "macos")
-                && matches!(
-                    adapter_info.device_type,
-                    gpu::DeviceType::IntegratedGpu | gpu::DeviceType::Cpu
-                ));
+        let low_power_gpu =
+            cfg!(target_os = "android") || matches!(adapter_info.device_type, gpu::DeviceType::Cpu);
         let shadow_size = if low_power_gpu { 1024 } else { 2048 };
         let shadow = tex2d(device, shadow_size, shadow_size, DEPTH, 1);
         let shadow_view = shadow.create_view(&Default::default());
@@ -2940,6 +2936,13 @@ fn studio_skip_path(
     if let Some(cp) = &shaders.cutout_prepass_wgsl {
         h.update((cp.len() as u64).to_le_bytes());
         h.update(cp.as_bytes());
+    }
+    for m in &shaders.materials {
+        h.update(m.name.as_bytes());
+        if let Some(src) = &m.wgsl {
+            h.update((src.len() as u64).to_le_bytes());
+            h.update(src.as_bytes());
+        }
     }
     let key = hex::encode(&h.finalize()[..16]);
     Some(dir.join(format!("studio-skip-{key}.flag")))

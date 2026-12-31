@@ -2054,7 +2054,7 @@ test('tierVariants boots universally on MAX_TIER=0, upgrades drawn tiers asynchr
         },
       }
     }
-    // Sparse Orbit-like frames (1 draw < 20) do not compile higher tiers.
+    // Transient single frames (<600 ms dwell) do not kick off higher-tier compiles prematurely.
     renderer.render(makeFrame(SCENE_GPU_TIER_FULL, true, DRAW_ALT_SOLID), 640, 360, 1)
     renderer.render(makeFrame(SCENE_GPU_TIER_HIGH, false, DRAW_ALT_SOLID), 640, 360, 1)
     renderer.render(makeFrame(SCENE_GPU_TIER_MED, false, DRAW_ALT_SOLID), 640, 360, 1)
@@ -2066,13 +2066,23 @@ test('tierVariants boots universally on MAX_TIER=0, upgrades drawn tiers asynchr
     // Switching back to High restores 2048 shadows.
     renderer.render(makeFrame(SCENE_GPU_TIER_HIGH, false, DRAW_ALT_SOLID), 640, 360, 1)
     assert.equal((renderer.studio as unknown as { shadow: { width: number } }).shadow.width, 2048)
+    // Sparse Orbit-like frames (1 draw < 20) held past dwell on tierBootLow DO upgrade out of MAX_TIER=0.
+    const studioInternals = renderer.studio as unknown as { activeTierSince: number; tierCompiling: boolean }
+    studioInternals.activeTierSince = performance.now() - 1000
+    renderer.render(makeFrame(SCENE_GPU_TIER_HIGH, false, DRAW_ALT_SOLID), 640, 360, 1)
+    assert.equal(compiled.length, 1, 'held sparse/Orbit frame on tierBootLow must upgrade')
+    assert.equal(compiled[0].entry, 'altSolidFragment')
+    assert.equal(compiled[0].constants?.MAX_TIER, 2)
+    assert.equal(studioInternals.tierCompiling, true)
+    asyncQueue.shift()!.resolve(null)
+    await Promise.resolve()
     // Upgrading a drawn pipeline to Med/Ultra compiles asynchronously and swaps cleanly.
     const fallback = { tag: 'fallback' }
     renderer.studio.activeTier = 1
     assert.equal(renderer.studio.tierPipe('altSolid', 1, fallback, true, true), fallback)
-    assert.equal(compiled.length, 1)
-    assert.equal(compiled[0].entry, 'altSolidFragment')
-    assert.equal(compiled[0].constants?.MAX_TIER, 1)
+    assert.equal(compiled.length, 2)
+    assert.equal(compiled[1].entry, 'altSolidFragment')
+    assert.equal(compiled[1].constants?.MAX_TIER, 1)
     asyncQueue.shift()!.resolve(null)
     await Promise.resolve()
     const resolved = renderer.studio.tierPipe('altSolid', 1, fallback, true, true) as { tag: string }
@@ -2080,20 +2090,28 @@ test('tierVariants boots universally on MAX_TIER=0, upgrades drawn tiers asynchr
     // Ultra (tier 3) upgrades from MAX_TIER=0 boot to unspecialized Ultra when held.
     renderer.studio.activeTier = 3
     assert.equal(renderer.studio.tierPipe('altSolid', 3, fallback, true, true), fallback)
-    assert.equal(compiled.length, 2)
-    assert.equal(compiled[1].constants?.MAX_TIER, undefined)
+    assert.equal(compiled.length, 3)
+    assert.equal(compiled[2].constants?.MAX_TIER, undefined)
     asyncQueue.shift()!.resolve(null)
     await Promise.resolve()
     assert.equal((renderer.studio.tierPipe('altSolid', 3, fallback, true, true) as { tag: string }).tag, 'tier:altSolidFragment:3')
-    // Failed compiles are recorded once and never retried in a loop.
-    renderer.studio.activeTier = 2
-    assert.equal(renderer.studio.tierPipe('mist', 2, fallback, true, true), fallback)
-    assert.equal(compiled.length, 3)
-    asyncQueue.shift()!.reject(new Error('driver rejected'))
-    await Promise.resolve()
-    await Promise.resolve()
-    assert.equal(renderer.studio.tierPipe('mist', 2, fallback, true, true), fallback)
-    assert.equal(compiled.length, 3, 'failed tier compile must not retry')
+    // Failed compiles warn once, are recorded once, and never retried in a loop.
+    const savedWarn = console.warn
+    const warnings: unknown[][] = []
+    console.warn = (...args: unknown[]) => warnings.push(args)
+    try {
+      renderer.studio.activeTier = 2
+      assert.equal(renderer.studio.tierPipe('mist', 2, fallback, true, true), fallback)
+      assert.equal(compiled.length, 4)
+      asyncQueue.shift()!.reject(new Error('driver rejected'))
+      await Promise.resolve()
+      await Promise.resolve()
+      assert.equal(renderer.studio.tierPipe('mist', 2, fallback, true, true), fallback)
+      assert.equal(compiled.length, 4, 'failed tier compile must not retry')
+      assert.equal(warnings.length, 1, 'failed tier compile must log a warning instead of failing silently')
+    } finally {
+      console.warn = savedWarn
+    }
     renderer.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext

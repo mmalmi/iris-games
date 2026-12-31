@@ -82,24 +82,16 @@ impl RenderScale {
                 (480 * 270) as f64,
                 (480 * 270) as f64,
             )
-        } else if !cfg!(target_os = "macos")
-            && matches!(device_type, wgpu::DeviceType::IntegratedGpu)
-        {
-            // Non-Apple integrated GPUs (e.g. Intel Iris Xe / UHD, laptop AMD iGPUs)
-            // start at a responsive internal budget while still allowing smooth scale-up
-            // to 1440p on light scenes and scaling down to 360p under heavy shaders.
-            Self::with_floors(
-                (1024 * 576) as f64,
-                (2560 * 1440) as f64,
-                (640 * 360) as f64,
-                (800 * 450) as f64,
-            )
         } else {
+            // Universal desktop scaling (mirrors `src/sandbox/gpu/scale.ts`): start crisp up to
+            // 1440p (boost to 4K with headroom), hold native on capable desktop & integrated GPUs
+            // (including AMD Ryzen iGPUs / Steam Deck), and keep 854x480 soft / 640x360 crisis
+            // floors when pixel-bound.
             Self::with_floors(
                 (2560 * 1440) as f64,
                 (3840 * 2160) as f64,
-                (1280 * 720) as f64,
-                (1600 * 900) as f64,
+                (640 * 360) as f64,
+                (854 * 480) as f64,
             )
         }
     }
@@ -473,6 +465,11 @@ mod tests {
             cur = s.update_dt(Some(10.0), 1536, 1020);
         }
         assert_eq!(cur, (1536, 1020));
+
+        // Universal desktop adapter starts crisp native on 1080p/1440p for both Discrete and Integrated GPUs.
+        let mut igpu = RenderScale::for_adapter(wgpu::DeviceType::IntegratedGpu);
+        assert_eq!(igpu.update_dt(None, 1920, 1080), (1920, 1080));
+        assert_eq!(igpu.update_dt(None, 2560, 1440), (2560, 1440));
     }
 
     #[test]

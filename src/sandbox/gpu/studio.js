@@ -479,6 +479,9 @@ export class Studio {
       indirectSupported: this.hasIndirect,
       indirectGroups: this.indirect?.groups.size ?? 0,
       timestampsSupported: Boolean(this.tsQuerySet),
+      tierBootLow: this.tierBootLow,
+      activeTier: this.activeTier,
+      tierCompiling: Boolean(this.tierCompiling),
     }
   }
 
@@ -519,7 +522,7 @@ export class Studio {
 
   drainTierQueue() {
     if (this.disposed) return
-    const maxConc = this.activeTier === 0 ? 2 : 1
+    const maxConc = 2
     if (this.tierCompilingTier !== this.activeTier) this.tierCompilingCount = 0
     // Never block the current tier (especially Low) behind a stale compile from an abandoned tier.
     if ((this.tierCompilingCount || 0) >= maxConc && this.tierCompilingTier === this.activeTier) return
@@ -545,17 +548,30 @@ export class Studio {
               },
             }
       const t0 = performance.now()
-      this.createPipe(desc).then(
-        (pipeline) => {
-          this.recordCompile(`${next.name}:T${next.tier}`, performance.now() - t0)
-          if (!this.disposed) next.entry.pipe = pipeline
-        },
-        () => {
-          // Optional MAX_TIER variant failed to compile: keep using the base pipeline without
-          // tearing down WebGPU or retrying this variant.
-          next.entry.failed = true
-        },
-      ).finally(() => {
+      const compile = (attempt) =>
+        this.createPipe(desc).then(
+          (pipeline) => {
+            this.recordCompile(`${next.name}:T${next.tier}`, performance.now() - t0)
+            if (!this.disposed) next.entry.pipe = pipeline
+          },
+          (err) => {
+            if (
+              !this.disposed &&
+              attempt === 0 &&
+              /XPC_ERROR_CONNECTION_INTERRUPTED|interrupted connection/i.test(String(err))
+            ) {
+              return new Promise((r) => setTimeout(r, 150)).then(() => compile(1))
+            }
+            // Optional MAX_TIER variant failed to compile: warn once and keep using the base
+            // pipeline without tearing down WebGPU or retrying this variant in a loop.
+            console.warn(
+              `Tier pipeline ${next.name}:T${next.tier} compile failed, keeping fallback:`,
+              err?.message || err,
+            )
+            next.entry.failed = true
+          },
+        )
+      compile(0).finally(() => {
         next.entry.pending = false
         if (this.tierCompilingTier === next.tier) {
           this.tierCompilingCount = Math.max(0, (this.tierCompilingCount || 1) - 1)
@@ -565,7 +581,7 @@ export class Studio {
           }
         }
         if (!this.disposed && this.tierQueue.length) {
-          setTimeout(() => this.drainTierQueue(), 16)
+          setTimeout(() => this.drainTierQueue(), 0)
         }
       })
     }
@@ -2398,7 +2414,7 @@ export class Studio {
     const tierCode = ((scene.flags || 0) >>> SCENE_GPU_TIER_SHIFT) & 3
     const tier = tierCode === 1 ? 0 : tierCode === 2 ? 1 : tierCode === 3 ? 2 : 3
     const nowTier = performance.now()
-    if (tier !== this.activeTier || count < 20) {
+    if (tier !== this.activeTier || (!this.tierBootLow && count < 20)) {
       this.activeTier = tier
       this.activeTierSince = nowTier
     }
@@ -2406,6 +2422,9 @@ export class Studio {
     this.ensureShadowTargets(tier === 0)
     const resMode = ((scene.flags || 0) >>> SCENE_RES_SHIFT) & 3
     const preferQualityFirst = tier > 0 && count >= 20 && tierDwellMs < 5500
+    // Pause adaptive downscaling while higher-tier shaders compile so driver compile hitches
+    // on DX12/Vulkan never blur the 3D render target down to soft/crisis floors.
+    if (this.tierCompiling) this.scale.pause()
     this.scale.updateSize(nowTier, capW, capH, resMode, preferQualityFirst)
     // Present at crisp display resolution (native when Native mode is selected, up to 4K desktop /
     // 1440p mobile otherwise) so lens CAS upscales in one pass without browser bilinear stretch.
@@ -2621,9 +2640,12 @@ export class Studio {
       this.screenPass(encoder, this.cloudPipe, this.passDescWithTs(this.cloudPassDesc, 5), this.cloudGroup)
     }
     // Compile Low (tier 0) variants immediately so weak/integrated GPUs recover fast.
-    // For Med/High (tier 1/2), skip trivial Orbit scenes (<20 draws) and wait 2.2 s of surface dwell
-    // so Auto dropping High -> Low never burns seconds compiling transient High pipelines first.
-    const allowTierCompile = tier === 0 || (count >= 20 && tierDwellMs >= 2200)
+    // On `tierBootLow` fast boot, upgrade drawn pipelines (including Orbit/sparse scenes) after a
+    // short dwell so brief transient frames never burn compiles while capable GPUs reach full
+    // quality quickly instead of sitting on MAX_TIER=0.
+    const upgradeDwellMs = this.tierBootLow ? 600 : 2200
+    const allowTierCompile =
+      tier === 0 || (tierDwellMs >= upgradeDwellMs && (this.tierBootLow || count >= 20))
     // Solid/skinned uber-shaders only gain materially on Low/Med; on High they match Ultra closely
     // while costing tens of seconds of cold Vulkan compiler register allocation.
     // On `tierBootLow` devices (integrated/mobile), allow upgrading to High/Ultra if actually held.
