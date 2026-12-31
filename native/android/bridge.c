@@ -42,17 +42,66 @@ static void check(JNIEnv *env, char *error) {
     ig_free(error);
 }
 
-// Incoming values are app-private paths, ASCII routes or invite fragments.
-// Reject a truncated string or an invalid private API call.
+// Convert JNI UTF-16 directly to standard UTF-8 (handling non-BMP surrogate pairs
+// such as emoji, and rejecting embedded NUL or unpaired surrogates).
 static int copy(JNIEnv *env, jstring input, char *out, size_t capacity) {
-    if (!input || (*env)->GetStringUTFLength(env, input) >= (jint)capacity) {
+    if (!input || capacity == 0) {
         fail(env, "Invalid input");
         return 0;
     }
-    const char *s = (*env)->GetStringUTFChars(env, input, NULL);
-    if (!s) return 0;
-    strcpy(out, s);
-    (*env)->ReleaseStringUTFChars(env, input, s);
+    jsize len = (*env)->GetStringLength(env, input);
+    const jchar *chars = (*env)->GetStringChars(env, input, NULL);
+    if (!chars) return 0;
+    size_t pos = 0;
+    int ok = 1;
+    for (jsize i = 0; i < len; i++) {
+        uint32_t cp = chars[i];
+        if (cp == 0) {
+            ok = 0;
+            break;
+        }
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (i + 1 >= len) {
+                ok = 0;
+                break;
+            }
+            uint32_t lo = chars[++i];
+            if (lo < 0xDC00 || lo > 0xDFFF) {
+                ok = 0;
+                break;
+            }
+            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            ok = 0;
+            break;
+        }
+        size_t need = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+        if (pos + need >= capacity) {
+            ok = 0;
+            break;
+        }
+        if (need == 1) {
+            out[pos++] = (char)cp;
+        } else if (need == 2) {
+            out[pos++] = (char)(0xC0 | (cp >> 6));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        } else if (need == 3) {
+            out[pos++] = (char)(0xE0 | (cp >> 12));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[pos++] = (char)(0xF0 | (cp >> 18));
+            out[pos++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[pos++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[pos++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    (*env)->ReleaseStringChars(env, input, chars);
+    if (!ok) {
+        fail(env, "Invalid input");
+        return 0;
+    }
+    out[pos] = '\0';
     return 1;
 }
 
@@ -101,11 +150,20 @@ jlong API(open)(JNIEnv *env, jclass cls, jobject surface, jstring root, jstring 
 void API(host)(JNIEnv *env, jclass cls, jlong handle, jstring action, jint limit) {
     Player *p = (Player *)(intptr_t)handle;
     char name[16];
-    if (!p || limit < 2 || limit > 64) {
+    if (!p) {
         fail(env, "Invalid hosting settings");
         return;
     }
-    if (copy(env, action, name, sizeof name)) check(env, ig_host(p->game, name, (uint16_t)limit));
+    if (!copy(env, action, name, sizeof name)) return;
+    int needs_limit = strcmp(name, "deactivate") != 0
+        && strcmp(name, "stop") != 0
+        && strcmp(name, "solo") != 0;
+    if (needs_limit && (limit < 2 || limit > 64)) {
+        fail(env, "Invalid hosting settings");
+        return;
+    }
+    uint16_t clamped = limit < 0 ? 0 : (limit > 64 ? 64 : (uint16_t)limit);
+    check(env, ig_host(p->game, name, clamped));
 }
 
 jint API(frame)(JNIEnv *env, jclass cls, jlong handle, jobject input, jfloat dt, jint w, jint h, jfloat scale) {

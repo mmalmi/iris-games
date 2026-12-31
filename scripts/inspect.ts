@@ -3,7 +3,6 @@ import { join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import {
   INPUT_HUD_CLIP,
-  INPUT_SKIP_RENDER,
   INPUT_TEX_INDEXED,
   INPUT_UNIX_SECONDS,
   readHeader,
@@ -150,7 +149,7 @@ export async function inspectWasmProject(opts: InspectOptions): Promise<WasmInsp
     width: vw,
     height: vh,
     dpr: 1,
-    flags: 4 | INPUT_TEX_INDEXED | INPUT_SKIP_RENDER | INPUT_UNIX_SECONDS | INPUT_HUD_CLIP,
+    flags: 4 | INPUT_TEX_INDEXED | INPUT_UNIX_SECONDS | INPUT_HUD_CLIP,
     keysLo: 0,
     keysHi: 0,
     keysPressedLo: 0,

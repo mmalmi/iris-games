@@ -699,6 +699,10 @@ export class WorldTreeSession {
     this.remoteStore = remoteStore
   }
 
+  getRemoteStore(): Store | undefined {
+    return this.remoteStore
+  }
+
   reset(): Promise<void> {
     return this.enqueue(async () => {
       this.deltaStore.clear()
@@ -1071,6 +1075,7 @@ export class WorldTreeSession {
 
       let root: CID = (await dstTree.putDirectory([])).cid
       let totalBytes = 0
+      let exportedFiles = 0
       for (const item of matched) {
         if (!isValidWorldFilePath(item.relPath)) continue
         const data = await srcTree.readFile(item.entry.cid, { maxBytes: this.maxFileBytes })
@@ -1087,11 +1092,12 @@ export class WorldTreeSession {
           { whole_file_hash: toHex(hash) },
         )
         totalBytes += size
+        exportedFiles++
       }
       return {
         cid: root,
         nhash: nhashEncode(root),
-        fileCount: matched.length,
+        fileCount: exportedFiles,
         totalBytes,
       }
     })
@@ -1101,9 +1107,18 @@ export class WorldTreeSession {
    * Drop immutable blocks already persisted to `localStore` from the in-memory
    * delta buffer, clearing `dirty` only if no newer writes occurred in flight.
    */
-  acknowledgeCommitted(committedHashes: Iterable<string>, generation: number): Promise<void> {
+  acknowledgeCommitted(
+    committedHashes: Iterable<string>,
+    generation: number,
+    persistedHashes?: Iterable<string>,
+  ): Promise<void> {
     return this.enqueue(async () => {
-      for (const hex of committedHashes) {
+      // If newer writes raced while IDB was committing, only delete blocks that were
+      // actually written to localStore; deleting unreachable deltaHashes could erase a
+      // block recreated by the concurrent write!
+      const toDelete =
+        this.generation === generation || !persistedHashes ? committedHashes : persistedHashes
+      for (const hex of toDelete) {
         await this.deltaStore.delete(fromHex(hex))
       }
       if (this.generation === generation) {

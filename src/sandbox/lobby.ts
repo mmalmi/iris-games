@@ -600,12 +600,17 @@ export class SessionPublisher {
     await this.publish(true).catch(() => {})
   }
 
+  private lastCreatedAt = 0
+
   private async publish(ended: boolean): Promise<void> {
+    const nowSec = Math.max(Math.floor(Date.now() / 1000), this.lastCreatedAt + 1)
+    this.lastCreatedAt = nowSec
     const draft = buildSessionEvent({
       ...this.input,
       players: this.players,
       ended,
       anonymous: this.anonymous,
+      nowSec,
     })
     const signed = await this.signer.signEvent(draft)
     if (!verifyEvent(signed)) throw Error('Could not sign session announcement.')

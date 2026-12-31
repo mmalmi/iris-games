@@ -441,3 +441,33 @@ test('Open game folder resolves missing assetSources externally while allowing l
   )
   assert.deepEqual(await overridden.sandbox.lazyAssets!.get('assets/extra.pak')!.read(), remoteLazy)
 })
+
+test('hapsPayloadReader does not permanently cache transient fetchBlock failures', async () => {
+  const store = new MemoryStore()
+  const tree = new HashTree({ store })
+  const blob = json({ hello: 'world' })
+  const hash = await tree.putBlob(blob)
+  const hex = toHex(hash)
+  const d2 = await tree.putDirectory([{ name: hex.slice(4), cid: { hash }, size: blob.length, type: LinkType.Blob }])
+  const d1 = await tree.putDirectory([{ name: hex.slice(2, 4), cid: d2.cid, size: blob.length, type: LinkType.Dir }])
+  const d0 = await tree.putDirectory([{ name: hex.slice(0, 2), cid: d1.cid, size: blob.length, type: LinkType.Dir }])
+  const blobsDir = await tree.putDirectory([{ name: 'blobs', cid: d0.cid, size: blob.length, type: LinkType.Dir }])
+  const payload = 'htree://' + nhashEncode(blobsDir.cid)
+
+  let attempts = 0
+  const read = hapsPayloadReader(
+    payload,
+    async (h) => {
+      attempts++
+      if (attempts === 1) throw Error('transient network blip')
+      const bytes = await store.get(h)
+      assert.ok(bytes)
+      return bytes
+    },
+    signal,
+  )
+
+  await assert.rejects(read(hash, 1024, signal), /transient network blip/)
+  const recovered = await read(hash, 1024, signal)
+  assert.deepEqual(recovered, blob)
+})

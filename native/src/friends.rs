@@ -1182,6 +1182,7 @@ impl Friends {
                 .collect();
             let before_lan = self.lan_peers.clone();
             self.reconcile(at);
+            self.flush_pending_grants();
             let after_online: HashSet<String> = self
                 .threads
                 .iter()
@@ -1190,7 +1191,7 @@ impl Friends {
                 .collect();
             changed = before_online != after_online || before_lan != self.lan_peers;
         }
-        for _ in 0..32 {
+        for _ in 0..128 {
             let result = self.link.as_mut().unwrap().events.try_recv();
             let update = match result {
                 Ok(v) => v,

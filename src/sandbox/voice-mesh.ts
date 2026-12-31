@@ -149,6 +149,9 @@ interface AdmittedVoicePeer {
   senderTag: number
   joinedAt: number
   heardDirect: boolean
+  everDirect: boolean
+  advertisedDirect: boolean
+  directDialedAt: number
   capReceived: boolean
   lastHeardAt: number
   lastHelperPingAt: number
@@ -163,6 +166,8 @@ interface AdmittedVoicePeer {
   lastKeyReqServedAt: number
   commitWindowStart: number
   commitWindowCount: number
+  keyRelayWindowStart: number
+  keyRelayWindowCount: number
   lastMediaVia?: string
   remoteCap: {
     direct: boolean
@@ -234,6 +239,7 @@ export class SessionVoiceMesh {
   private readonly lastFwdSubTags = new Map<string, Set<number>>()
   private readonly pendingDecrypt = new Map<string, PendingDecryptFrame[]>() // "senderTag:epoch" -> frames
   private readonly pendingBundles = new Map<string, Uint8Array[]>() // dstPeer -> queued IC04 frames
+  private readonly seenKeyRelays = new Map<string, number>() // "epoch:wrappedHex" -> lastMs
   private bundleFlushScheduled = false
   private helperEgressWindowStart = 0
   private helperEgressWindowCount = 0
@@ -688,6 +694,9 @@ export class SessionVoiceMesh {
       senderTag: tag,
       joinedAt: now,
       heardDirect: false,
+      everDirect: Boolean(this.getDirectPeers?.().has(peer)),
+      advertisedDirect: true,
+      directDialedAt: 0,
       capReceived: false,
       lastHeardAt: now,
       lastHelperPingAt: 0,
@@ -701,8 +710,10 @@ export class SessionVoiceMesh {
       lastKeyReqServedAt: -Infinity,
       commitWindowStart: 0,
       commitWindowCount: 0,
+      keyRelayWindowStart: 0,
+      keyRelayWindowCount: 0,
       remoteCap: {
-        direct: !this.getDirectPeers || this.getDirectPeers().has(peer),
+        direct: true,
         mobile: false,
         background: false,
         bundle: false,
@@ -793,8 +804,16 @@ export class SessionVoiceMesh {
     if (this.closed) return
     const directSet = this.getDirectPeers?.()
     for (const entry of this.admitted.values()) {
-      // Never let stale remoteCap.direct keep a helper elected after local WebRTC disconnects!
-      const isDirect = directSet ? directSet.has(entry.peer) : entry.remoteCap.direct
+      let isDirect = entry.advertisedDirect
+      if (directSet) {
+        if (directSet.has(entry.peer)) {
+          entry.everDirect = true
+          entry.directDialedAt = 0
+        } else if (entry.everDirect) {
+          // Never let stale remoteCap.direct keep a helper elected after local WebRTC disconnects!
+          isDirect = false
+        }
+      }
       this.topology.updateCapability({
         peer: entry.peer,
         direct: isDirect,
@@ -1203,7 +1222,9 @@ export class SessionVoiceMesh {
     }
     const isSelfHelper = sharding.pool.includes(this.localPeer)
     for (const helper of targets) {
-      if (directSet?.has(helper) || !this.admitted.has(helper)) continue
+      const entry = this.admitted.get(helper)
+      if (!entry || directSet?.has(helper)) continue
+      if (!entry.directDialedAt) entry.directDialedAt = now
       if (!isSelfHelper || this.localPeer < helper) {
         this.tryDirect(helper)
       }
@@ -1370,10 +1391,20 @@ export class SessionVoiceMesh {
       case CTRL_CAP: {
         const wasFirstCap = !entry.capReceived
         entry.capReceived = true
+        if (msg.peerId > 0 && entry.peerId >= 0x8000) {
+          entry.peerId = msg.peerId
+        }
         const directSet = this.getDirectPeers?.()
+        entry.advertisedDirect = msg.direct
+        if (directSet?.has(fromPeer)) {
+          entry.everDirect = true
+          entry.directDialedAt = 0
+        }
+        const directDropped = Boolean(directSet && entry.everDirect && !directSet.has(fromPeer))
         entry.remoteCap = {
-          // When getDirectPeers is provided, local WebRTC connectivity is authoritative (no stale direct!).
-          direct: directSet ? directSet.has(fromPeer) : msg.direct,
+          // Accept advertised direct capability so peers can be elected and dialed as helpers,
+          // while immediately disqualifying peers whose observed local WebRTC link dropped.
+          direct: msg.direct && !directDropped,
           mobile: msg.mobile,
           background: msg.background,
           bundle: Boolean(msg.bundle),
@@ -1512,19 +1543,41 @@ export class SessionVoiceMesh {
         const otherPeer = canonicalVoicePeer(bytesToHex(msg.peerXOnly))
         const otherEntry = this.admitted.get(otherPeer)
         if (!otherEntry || otherPeer === this.localPeer) return
+        const wrappedHex = bytesToHex(msg.wrapped)
         const secret = unwrapSenderKey(
           this.identity.secretKey,
           otherPeer,
           this.roomTag,
           msg.epoch,
-          bytesToHex(msg.wrapped),
+          wrappedHex,
         )
         if (secret) {
           this.keyRing.installRemoteKey(otherEntry.senderTag, msg.epoch, secret, now)
           this.drainPendingDecrypt(otherEntry, msg.epoch, now)
+          this.sendControl(otherPeer, { type: CTRL_KEY_ACK, epoch: msg.epoch })
           return
         }
         if (this.forwarder && !this.background && !this.mobile && otherPeer !== fromPeer) {
+          // Deduplicate and rate-limit relays so a malformed wrap can never ping-pong across 3 peers.
+          const relayKey = `${msg.epoch}:${wrappedHex}`
+          const prevSeen = this.seenKeyRelays.get(relayKey)
+          if (prevSeen !== undefined && now - prevSeen < 10_000) return
+          if (now - entry.keyRelayWindowStart >= 10_000) {
+            entry.keyRelayWindowStart = now
+            entry.keyRelayWindowCount = 0
+          }
+          if (entry.keyRelayWindowCount >= 16) return
+          entry.keyRelayWindowCount++
+          if (this.seenKeyRelays.size >= 256) {
+            for (const [k, ts] of this.seenKeyRelays) {
+              if (now - ts >= 10_000) this.seenKeyRelays.delete(k)
+            }
+            if (this.seenKeyRelays.size >= 256) {
+              const oldest = this.seenKeyRelays.keys().next().value
+              if (oldest !== undefined) this.seenKeyRelays.delete(oldest)
+            }
+          }
+          this.seenKeyRelays.set(relayKey, now)
           this.sendControl(otherPeer, {
             type: CTRL_KEY_RELAY,
             peerXOnly: fromHex(fromPeer.slice(2)),
@@ -1560,15 +1613,23 @@ export class SessionVoiceMesh {
     for (const helper of watched) {
       const entry = this.admitted.get(helper)
       if (!entry) continue
-      // 1. Immediate local WebRTC disconnect failover (never wait for stale remoteCap.direct).
-      if (directSet && !directSet.has(helper)) {
-        entry.remoteCap.direct = false
-        this.topology.updateCapability({ peer: helper, ...entry.remoteCap })
-        this.topology.markHelperUnhealthy(helper, now)
-        this.forwarderDemand.delete(helper)
-        this.helperFailovers++
-        failedOver = true
-        continue
+      // 1. Immediate failover on observed local WebRTC disconnect (or after a 5s dial grace window).
+      if (directSet) {
+        if (directSet.has(helper)) {
+          entry.everDirect = true
+          entry.directDialedAt = 0
+        } else if (entry.everDirect || (entry.directDialedAt > 0 && now - entry.directDialedAt >= 5000)) {
+          entry.remoteCap.direct = false
+          this.topology.updateCapability({ peer: helper, ...entry.remoteCap })
+          this.topology.markHelperUnhealthy(helper, now)
+          this.forwarderDemand.delete(helper)
+          this.helperFailovers++
+          failedOver = true
+          continue
+        } else {
+          if (!entry.directDialedAt) entry.directDialedAt = now
+          this.tryDirect?.(helper)
+        }
       }
       // 2. Fast ~3.5s silent-helper timeout (e.g. frozen tab / blackholed NAT / crashed peer).
       if (

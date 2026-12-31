@@ -431,14 +431,24 @@ export function hapsPayloadReader(payload: string, fetchBlock: Read, signal: Abo
     if (!pending) {
       if (remaining < limit) throw Error('Haps payload too large.')
       remaining -= limit
-      pending = fetchBlock(hash, limit, abort).then((bytes) => {
-        remaining += limit - bytes.length
-        return checked(hash, bytes, limit)
-      })
+      // Tie the shared fetch to the reader's session `signal`, not an individual
+      // caller's abort, and evict + refund budget if the fetch fails.
+      const fetchPromise = fetchBlock(hash, limit, signal)
+        .then((bytes) => {
+          remaining += limit - bytes.length
+          return checked(hash, bytes, limit)
+        })
+        .catch((err) => {
+          remaining += limit
+          if (cache.get(key) === fetchPromise) cache.delete(key)
+          throw err
+        })
+      pending = fetchPromise
       cache.set(key, pending)
     }
     // Retain small directory nodes, never a second copy of the game.
     const data = await pending
+    abort.throwIfAborted()
     if (data.length > 64 * 1024 && cache.get(key) === pending) cache.delete(key)
     if (data.length > limit) throw Error('Oversized Haps block.')
     return data

@@ -26,6 +26,7 @@ import {
   TEX_BC3,
   TEX_BC7,
   TEX_COMPRESSED_MASK,
+  TEX_INDEXED,
   TEX_MIPMAP,
   VERTEX_BYTES,
   vertexStride,
@@ -311,6 +312,7 @@ export class Studio {
     this.onBgError = null
     this.matSpecs = Array.isArray(shaders.materials) ? shaders.materials : []
     this.matPipes = this.matSpecs.map(() => ({ base: null, skin: null }))
+    this.hasTierVariants = Boolean(shaders.tierVariants || this.matSpecs.some((m) => m.tierVariants))
     this.hasBc = device.features.has('texture-compression-bc')
     this.hasAstc = device.features.has('texture-compression-astc')
     this.hasIndirect = device.features.has('indirect-first-instance')
@@ -320,6 +322,7 @@ export class Studio {
     this.indirectWorld = []
     this.indirectAltWorld = []
     this.indirectCutout = []
+    this.indirectMist = []
     this.indirectShadow = []
     this.indirectShadowCutout = []
     this.indirectSpot = []
@@ -499,7 +502,7 @@ export class Studio {
   }
 
   tierPipe(name, tier, fallback, used = true, allowCompile = true) {
-    if (!fallback || (tier >= 3 && !this.tierBootLow) || !this.shaders.tierVariants || this.disposed) return fallback
+    if (!fallback || (tier >= 3 && !this.tierBootLow) || !this.hasTierVariants || this.disposed) return fallback
     const key = `${name}:${tier}`
     const cached = this.tierPipes.get(key)
     if (cached) {
@@ -888,9 +891,9 @@ export class Studio {
         },
       )
     }
-    const regTier = (name, desc) => {
-      if (this.shaders.tierVariants) this.tierDescs.set(name, desc)
-      if (this.tierBootLow && desc?.fragment) {
+    const regTier = (name, desc, enabled = Boolean(this.shaders.tierVariants)) => {
+      if (enabled) this.tierDescs.set(name, desc)
+      if (enabled && this.tierBootLow && desc?.fragment) {
         return {
           ...desc,
           fragment: {
@@ -1265,7 +1268,7 @@ export class Studio {
         },
         depthStencil: matDepth,
       }
-      const matBootDesc = spec.tierVariants ? regTier(`mat:${idx}`, baseDesc) : baseDesc
+      const matBootDesc = spec.tierVariants ? regTier(`mat:${idx}`, baseDesc, true) : baseDesc
       const matAssign = spec.tierVariants
         ? assignTier(`mat:${idx}`, (p) => {
             this.matPipes[idx].base = p
@@ -1294,7 +1297,7 @@ export class Studio {
           },
           depthStencil: matDepth,
         }
-        const skinBootDesc = spec.tierVariants ? regTier(`matSkin:${idx}`, skinDesc) : skinDesc
+        const skinBootDesc = spec.tierVariants ? regTier(`matSkin:${idx}`, skinDesc, true) : skinDesc
         const skinAssign = spec.tierVariants
           ? assignTier(`matSkin:${idx}`, (p) => {
               this.matPipes[idx].skin = p
@@ -1682,7 +1685,22 @@ export class Studio {
       asset = this.material(slot, tex, mips, mipBytes)
     }
     if (source.rgba) {
-      this.device.queue.writeTexture({ texture: asset.texture }, source.rgba, { bytesPerRow: 4 * w }, [w, h])
+      let uploadBytes = source.rgba
+      if ((source.flags & TEX_INDEXED) !== 0) {
+        const src = source.rgba instanceof Uint8Array ? source.rgba : new Uint8Array(source.rgba)
+        const count = w * h
+        const expanded = new Uint8Array(count * 4)
+        for (let i = 0; i < count; i++) {
+          const palOff = src[1024 + i] << 2
+          const dstOff = i << 2
+          expanded[dstOff] = src[palOff]
+          expanded[dstOff + 1] = src[palOff + 1]
+          expanded[dstOff + 2] = src[palOff + 2]
+          expanded[dstOff + 3] = src[palOff + 3]
+        }
+        uploadBytes = expanded
+      }
+      this.device.queue.writeTexture({ texture: asset.texture }, uploadBytes, { bytesPerRow: 4 * w }, [w, h])
     } else {
       this.device.queue.copyExternalImageToTexture({ source }, { texture: asset.texture }, [w, h])
     }
@@ -1741,6 +1759,7 @@ export class Studio {
         return
       }
       const oldBytes = old.v.size + (old.i?.size ?? 0)
+      const indBytes = this.indirect?.totalBytes ?? 0
       let nextV = vFit ? old.v.size : vLen > old.v.size ? Math.min(Math.max(vLen, old.v.size * 2), vLen * 2) : vLen
       let nextI = iFit
         ? (old.i?.size ?? 0)
@@ -1749,12 +1768,12 @@ export class Studio {
           : old.i && iLen > old.i.size
             ? Math.min(Math.max(iLen, old.i.size * 2), iLen * 2)
             : iLen
-      if (this.meshBytes - oldBytes + nextV + nextI > this.geometryBudget) {
+      if (this.meshBytes + indBytes - oldBytes + nextV + nextI > this.geometryBudget) {
         nextV = vFit ? old.v.size : vLen
         nextI = iFit ? (old.i?.size ?? 0) : iLen
       }
       const totalBytes = this.meshBytes - oldBytes + nextV + nextI
-      if (totalBytes > this.geometryBudget) throw Error('Geometry budget exceeded')
+      if (totalBytes + indBytes > this.geometryBudget) throw Error('Geometry budget exceeded')
       if (!vFit) {
         old.v.destroy()
         old.v = this.buffer(nextV, GPUBufferUsage.VERTEX, m.vertices, vLen)
@@ -1773,7 +1792,8 @@ export class Studio {
       old.flags = m.flags
       return
     }
-    if (this.meshBytes + vLen + iLen > this.geometryBudget) throw Error('Geometry budget exceeded')
+    const indBytes = this.indirect?.totalBytes ?? 0
+    if (this.meshBytes + indBytes + vLen + iLen > this.geometryBudget) throw Error('Geometry budget exceeded')
     this.meshBytes += vLen + iLen
     const v = this.buffer(vLen, GPUBufferUsage.VERTEX, m.vertices, vLen)
     const i = iLen ? this.buffer(iLen, GPUBufferUsage.INDEX, m.indices, iLen) : null
@@ -1978,17 +1998,20 @@ export class Studio {
     let lastMesh = null
     for (let i = 0; i < n; ) {
       const first = items[i]
-      const { mesh, material, aux, k, skinned, lean, matSlot } = first
+      const { mesh, material, aux, k, skinned, lean, tangent, matSlot } = first
       const named = matSlot > 0 && matResolved ? matResolved[matSlot - 1] : null
-      const pipe = named
+      const namedMatches = Boolean(named && named.tangent === tangent)
+      const pipe = namedMatches
         ? skinned
-          ? named.skin || skinPipeline
-          : named.base || pipeline
-        : skinned
-          ? skinPipeline
-          : lean && leanPipeline
-            ? leanPipeline
-            : pipeline
+          ? named.skin || (!tangent ? skinPipeline : null)
+          : named.base || (!tangent ? pipeline : null)
+        : tangent
+          ? null
+          : skinned
+            ? skinPipeline
+            : lean && leanPipeline
+              ? leanPipeline
+              : pipeline
       const grp = skinned ? skinGroup : group
       const matKey = ((material & 0x3ff) << 10) | (aux & 0x3ff)
       let end = i + 1
@@ -1999,6 +2022,10 @@ export class Studio {
           items[end].k === k + (end - i)
         ) {
           end++
+        }
+        if (!pipe) {
+          i = end
+          continue
         }
         if (pipe !== activePipe) {
           pass.setPipeline(pipe)
@@ -2021,6 +2048,7 @@ export class Studio {
         end < n &&
         items[end].mesh === mesh &&
         items[end].skinned === skinned &&
+        items[end].tangent === tangent &&
         items[end].matSlot === matSlot &&
         (!leanPipeline || matSlot > 0 || items[end].lean === lean) &&
         (!textured || (((items[end].material & 0x3ff) << 10) | (items[end].aux & 0x3ff)) === matKey) &&
@@ -2069,7 +2097,15 @@ export class Studio {
       const slot = isShadow ? a.shadowIndirectSlot : a.worldIndirectSlot
       if (slot < 0) continue
       const named = a.matSlot > 0 && matResolved ? matResolved[a.matSlot - 1] : null
-      const pipe = named ? named.base || pipeline : a.lean && leanPipeline ? leanPipeline : pipeline
+      const tangent = (a.mesh.flags & MESH_TANGENT) !== 0
+      const namedMatches = Boolean(named && named.tangent === tangent)
+      const pipe = namedMatches
+        ? named.base || (!tangent ? pipeline : null)
+        : tangent
+          ? null
+          : a.lean && leanPipeline
+            ? leanPipeline
+            : pipeline
       if (!pipe) continue
       if (pipe !== activePipe) {
         pass.setPipeline(pipe)
@@ -2170,6 +2206,7 @@ export class Studio {
     const indWorld = this.indirectWorld
     const indAltWorld = this.indirectAltWorld
     const indCutout = this.indirectCutout
+    const indMist = this.indirectMist
     const indShadow = this.indirectShadow
     const indShadowCutout = this.indirectShadowCutout
     const indSpot = this.indirectSpot
@@ -2178,6 +2215,7 @@ export class Studio {
       indWorld.length =
       indAltWorld.length =
       indCutout.length =
+      indMist.length =
       indShadow.length =
       indShadowCutout.length =
       indSpot.length =
@@ -2229,7 +2267,7 @@ export class Studio {
           needsShadow,
           lean: (gFlags & DRAW_LEAN) !== 0,
           matSlot,
-          mirrored: gFlags & 512,
+          mirrored: gFlags & 512 ? 1 : 0,
           pass: ((mesh.flags >>> MESH_SHADER_TAG_SHIFT) << 16) >>> 0,
           offsetX: f[index + 16],
           offsetY: f[index + 17],
@@ -2247,7 +2285,10 @@ export class Studio {
         if (count + indirectDrawSlots + needSlots > MAX_GPU_DRAWS) continue
         indActive.push(entry)
         indirectDrawSlots += needSlots
-        if (this.solidCutout && (drawCutout || meshCutout)) indCutout.push(entry)
+        const matStage = matSlot > 0 ? this.matSpecs[matSlot - 1]?.stage : undefined
+        if (matStage === 'mist') indMist.push(entry)
+        else if (matStage === 'cutout' || (this.shaders.cutoutSolid && (drawCutout || meshCutout))) indCutout.push(entry)
+        else if (matStage === 'solid') indWorld.push(entry)
         else if (this.altSolid && (gFlags & DRAW_ALT_SOLID)) indAltWorld.push(entry)
         else indWorld.push(entry)
         if (shadowKind === 1) indShadow.push(entry)
@@ -2504,8 +2545,7 @@ export class Studio {
     this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
     if (indActive.length) {
-      const shadowRange = indSpot.length > 0 ? 240 : 48
-      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, shadowRange, this.drawBuffer, indActive)
+      this.indirect.dispatch(encoder, scene.viewProj, scene.cameraPos, 240, this.drawBuffer, indActive)
     }
     const fallbackGroup = this.assets.get(0).group
     if (shadows.length || cutouts.length || indShadow.length || indShadowCutout.length || !this.shadowClear) {
@@ -2543,6 +2583,10 @@ export class Studio {
       }
       pass.end()
       this.spotClear = spotShadows.length === 0 && indSpot.length === 0
+    } else if (this.shaders.localShadow && !this.spotClear && this.spotPassDesc) {
+      // Clear uninitialized 0.0 depth to 1.0 while bgSpecs compiles `this.spot`.
+      encoder.beginRenderPass(this.passDescWithTs(this.spotPassDesc, 1)).end()
+      this.spotClear = true
     }
     if (this.lampDepth[0]) {
       const lampItems = this.shaders.lampCull ? lampShadows : shadows
@@ -2583,6 +2627,10 @@ export class Studio {
         pass.end()
         this.lampClear = !hasLampWork
       }
+    } else if (this.lamps > 0 && !this.lampClear && this.lampPassDesc) {
+      // Clear uninitialized 0.0 depth to 1.0 while bgSpecs compiles `this.lampDepth`.
+      encoder.beginRenderPass(this.passDescWithTs(this.lampPassDesc, 2)).end()
+      this.lampClear = true
     }
     if (this.mirrorSolid) {
       const hasMirror = mirror.length > 0 || mirrorSky.length > 0
@@ -2660,7 +2708,10 @@ export class Studio {
       else hasWorldStd = true
     }
     for (let i = 0; i < overlays.length; i++) {
-      if (overlays[i].skinned) hasWorldSkin = true
+      const it = overlays[i]
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.skinned) hasWorldSkin = true
+      else if (it.lean) hasWorldLean = true
       else hasWorldStd = true
     }
     let hasAltStd = false, hasAltLean = false
@@ -2683,9 +2734,29 @@ export class Studio {
       else if (!it.skinned && it.lean) hasMistLean = true
       else hasMistStd = true
     }
-    for (let i = 0; i < indActive.length; i++) {
-      const ms = indActive[i].matSlot
-      if (ms) usedMatMask |= 1 << (ms - 1)
+    for (let i = 0; i < indWorld.length; i++) {
+      const it = indWorld[i]
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.lean) hasWorldLean = true
+      else hasWorldStd = true
+    }
+    for (let i = 0; i < indAltWorld.length; i++) {
+      const it = indAltWorld[i]
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.lean) hasAltLean = true
+      else hasAltStd = true
+    }
+    for (let i = 0; i < indCutout.length; i++) {
+      const it = indCutout[i]
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.lean) hasCutLean = true
+      else hasCutStd = true
+    }
+    for (let i = 0; i < indMist.length; i++) {
+      const it = indMist[i]
+      if (it.matSlot) usedMatMask |= 1 << (it.matSlot - 1)
+      else if (it.lean) hasMistLean = true
+      else hasMistStd = true
     }
     // Queue active per-surface material shaders FIRST (terrain -> ocean -> foliage -> solidLean)
     // ahead of slot-0 fallback uber-shaders so Low/Med tier switching lands immediately.
@@ -2696,7 +2767,14 @@ export class Studio {
           if (!base && this.matSpecs[idx]?.lean) {
             const spec = this.matSpecs[idx]
             const fbIdx = this.matSpecs.findIndex(
-              (s, j) => j !== idx && !s.lean && s.fragment === spec.fragment && s.stage === spec.stage,
+              (s, j) =>
+                j !== idx &&
+                !s.lean &&
+                s.fragment === spec.fragment &&
+                s.stage === spec.stage &&
+                s.tangent === spec.tangent &&
+                s.wgsl === spec.wgsl &&
+                s.vertex === spec.vertex,
             )
             if (fbIdx >= 0 && this.matPipes[fbIdx]?.base) {
               base = this.tierPipe(`mat:${fbIdx}`, tier, this.matPipes[fbIdx].base, inUse, allowTierCompile)
@@ -2705,6 +2783,7 @@ export class Studio {
           return {
             base,
             skin: mp.skin ? this.tierPipe(`matSkin:${idx}`, tier, mp.skin, inUse, allowTierCompile) : null,
+            tangent: Boolean(this.matSpecs[idx]?.tangent),
           }
         })
       : null
@@ -2760,7 +2839,7 @@ export class Studio {
     if ((altWorld.length || indAltWorld.length) && this.altSolid) {
       this.batch(pass, altSolidPipe, this.world, altWorld, true, fallbackGroup, this.skinAltSolid, this.world, 'skinAltSolid', altSolidLeanPipe)
       if (indAltWorld.length) {
-        this.drawIndirectList(pass, altSolidPipe, this.world, indAltWorld, true, fallbackGroup, altSolidLeanPipe)
+        this.drawIndirectList(pass, altSolidPipe, this.world, indAltWorld, true, fallbackGroup, altSolidLeanPipe, matResolved)
       }
     }
     if (!this.prepass && (worldCutout.length || indCutout.length)) {
@@ -2796,9 +2875,24 @@ export class Studio {
       mistLeanPipe,
       matResolved,
     )
+    if (indMist.length) {
+      this.drawIndirectList(pass, mistPipe, this.world, indMist, true, fallbackGroup, mistLeanPipe, matResolved)
+    }
     if (overlays.length) {
       pass.setViewport(0, 0, this.w, this.h, 0, 0.02)
-      this.batch(pass, solidPipe, this.world, overlays, true, fallbackGroup, skinSolidPipe, this.world)
+      this.batch(
+        pass,
+        solidPipe,
+        this.world,
+        overlays,
+        true,
+        fallbackGroup,
+        skinSolidPipe,
+        this.world,
+        'skinSolid',
+        solidLeanPipe,
+        matResolved,
+      )
     }
     pass.end()
     if (this.radMip0PassDesc) {

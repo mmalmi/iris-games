@@ -56,7 +56,7 @@ struct Vertex {
     @location(8) d: vec4f,
 ) -> Vertex {
     let model = mat4x4f(a, b, c, d);
-    let at = model * vec4f(pos, 1.0);
+    let at = vec4f((model * vec4f(pos, 1.0)).xyz, 1.0);
     var clip = scene.view_proj * at;
     // Game projection matrices use OpenGL's [-w, w] clip depth.
     clip.z = 0.5 * (clip.z + clip.w);

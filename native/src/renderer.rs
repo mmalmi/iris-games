@@ -50,7 +50,10 @@ const TRANSLUCENT: u32 = 1;
 
 /// Compiled on a startup worker, then transferred to the owning renderer.
 #[derive(Default)]
-pub struct PreparedShaders(Option<Box<Studio>>);
+pub struct PreparedShaders {
+    studio: Option<Box<Studio>>,
+    device_gen: u64,
+}
 
 /// One counter pair per launch. Workers finish in arbitrary order.
 #[derive(Default)]
@@ -97,6 +100,8 @@ pub struct Renderer {
     depth: Option<gpu::TextureView>,
     gpu: Graphics,
     shader_lock: Arc<std::sync::Mutex<()>>,
+    device_gen: u64,
+    host_texture_data: [Option<(u32, u32, Vec<u8>)>; 2],
 }
 
 impl Renderer {
@@ -146,6 +151,8 @@ impl Renderer {
             depth: None,
             gpu: Graphics::new(&adapter, config.format, font)?,
             shader_lock: Default::default(),
+            device_gen: 0,
+            host_texture_data: [None, None],
             adapter,
             font: font.to_vec(),
             config,
@@ -178,7 +185,7 @@ impl Renderer {
 
     pub fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
         let _guard = self.shader_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.gpu.set_shaders(shaders);
+        self.gpu.set_shaders_with_lock(shaders, self.shader_lock.clone());
         drop(_guard);
         self.recover_device();
     }
@@ -199,14 +206,16 @@ impl Renderer {
         let format = gpu.format;
         let lock = self.shader_lock.clone();
         let cached_pipes = gpu.cached_pipes.clone();
+        let device_gen = self.device_gen;
         move |shaders, progress| {
-            PreparedShaders(shaders.and_then(|s| {
+            let studio = shaders.and_then(|s| {
                 // Error scopes and the pipeline cache belong to this device.
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                Studio::new_with_cache(
+                Studio::new_with_lock(
                     &device,
                     &queue,
-                    &lost,
+                    lost.clone(),
+                    lock.clone(),
                     &adapter,
                     cache.as_deref(),
                     hdr,
@@ -216,13 +225,18 @@ impl Renderer {
                     Some(&cached_pipes),
                 )
                 .map(Box::new)
-            }))
+            });
+            PreparedShaders { studio, device_gen }
         }
     }
 
     pub fn install_shaders(&mut self, shaders: PreparedShaders) {
-        self.gpu.studio = shaders.0.map(|studio| *studio);
-        self.gpu.studio_enabled = true;
+        if shaders.device_gen == self.device_gen {
+            self.gpu.studio = shaders.studio.map(|studio| *studio);
+            self.gpu.studio_enabled = true;
+        } else {
+            self.gpu.studio = None;
+        }
         self.recover_device();
     }
 
@@ -236,8 +250,15 @@ impl Renderer {
                 fresh.cache_dir = cache_dir;
                 fresh.studio_enabled = false;
                 self.gpu = fresh;
+                self.device_gen = self.device_gen.wrapping_add(1);
                 self.configured = false;
                 self.depth = None;
+                for slot_idx in 0..self.host_texture_data.len() {
+                    if let Some((w, h, rgba)) = self.host_texture_data[slot_idx].clone() {
+                        let id = HOST_BRAND_TEXTURE - slot_idx as u32;
+                        self.upload_host_texture(id, w, h, &rgba);
+                    }
+                }
             }
         }
     }
@@ -255,7 +276,10 @@ impl Renderer {
         if f.contains(gpu::Features::TEXTURE_COMPRESSION_ASTC) {
             flags |= INPUT_TEX_ASTC;
         }
-        if f.contains(gpu::Features::INDIRECT_FIRST_INSTANCE) {
+        if self.gpu.studio_enabled
+            && self.gpu.studio.is_some()
+            && f.contains(gpu::Features::INDIRECT_FIRST_INSTANCE)
+        {
             flags |= INPUT_GPU_INDIRECT;
         }
         flags
@@ -332,6 +356,12 @@ impl Renderer {
         if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
             return;
         }
+        self.host_texture_data[(HOST_BRAND_TEXTURE - id) as usize] =
+            Some((width, height, rgba.to_vec()));
+        self.upload_host_texture(id, width, height, rgba);
+    }
+
+    fn upload_host_texture(&mut self, id: u32, width: u32, height: u32, rgba: &[u8]) {
         let gpu = &mut self.gpu;
         let white_view = &gpu.textures[0].as_ref().unwrap().view;
         let mut image = Image::new(
@@ -410,6 +440,7 @@ impl Renderer {
 
     pub fn render(&mut self, frame: &Frame, width: u32, height: u32, dpr: f32) -> Result<()> {
         self.surface_timed_out = false;
+        self.recover_device();
         self.gpu.upload(frame)?;
         if frame.flags & 1 == 0 || width == 0 || height == 0 {
             if !frame.textures.is_empty() || !frame.meshes.is_empty() {
@@ -761,12 +792,22 @@ impl Graphics {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn set_shaders(&mut self, shaders: Option<&GameShaders>) {
+        self.set_shaders_with_lock(shaders, Arc::new(std::sync::Mutex::new(())));
+    }
+
+    fn set_shaders_with_lock(
+        &mut self,
+        shaders: Option<&GameShaders>,
+        shader_lock: Arc<std::sync::Mutex<()>>,
+    ) {
         self.studio = shaders.and_then(|s| {
-            Studio::new_with_cache(
+            Studio::new_with_lock(
                 &self.device,
                 &self.queue,
-                &self.device_lost,
+                self.device_lost.clone(),
+                shader_lock,
                 &self.adapter_info,
                 self.cache_dir.as_deref(),
                 self.hdr_rgb,
@@ -873,8 +914,8 @@ impl Graphics {
                     }
                     continue;
                 }
-                self.resident -= old.bytes();
             }
+            let old_bytes = self.textures[slot].as_ref().map_or(0, Image::bytes);
             let est_bytes = if indexed {
                 (t.width as u64) * (t.height as u64) + 1024
             } else if compressed {
@@ -884,8 +925,9 @@ impl Graphics {
             } else {
                 (t.rgba.len() * 2) as u64
             };
+            let base_resident = self.resident.saturating_sub(old_bytes);
             ensure!(
-                self.resident + est_bytes <= MAX_RESIDENT,
+                base_resident.saturating_add(est_bytes) <= MAX_RESIDENT,
                 "Texture budget exceeded"
             );
             let white_view = &self.textures[0].as_ref().unwrap().view;
@@ -927,7 +969,7 @@ impl Graphics {
             } else {
                 image.write_with_scratch(&self.queue, &t.rgba, &t.mips, &mut self.mip_scratch);
             }
-            self.resident += image.bytes();
+            self.resident = base_resident.saturating_add(image.bytes());
             self.textures[slot] = Some(image);
             if let Some(studio) = &mut self.studio {
                 studio.invalidate_materials();
@@ -1041,9 +1083,8 @@ impl Graphics {
                 (0, 0)
             };
 
-            if let Some(old) = self.meshes[slot].take() {
-                self.resident -= old.bytes();
-            }
+            let old_bytes = self.meshes[slot].as_ref().map_or(0, Geometry::bytes);
+            let base_resident = self.resident.saturating_sub(old_bytes);
             let mut next_v = if old_v_cap > 0 && vlen > old_v_cap {
                 vlen.max(old_v_cap * 2).min(vlen * 2)
             } else {
@@ -1056,12 +1097,14 @@ impl Graphics {
             } else {
                 ilen
             };
-            if self.resident + next_v + next_i > MAX_RESIDENT {
+            if base_resident.saturating_add(next_v).saturating_add(next_i) > MAX_RESIDENT {
                 next_v = vlen;
                 next_i = ilen;
             }
-            self.resident += next_v + next_i;
-            ensure!(self.resident <= MAX_RESIDENT, "Mesh budget exceeded");
+            let next_resident = base_resident.saturating_add(next_v).saturating_add(next_i);
+            ensure!(next_resident <= MAX_RESIDENT, "Mesh budget exceeded");
+            let _ = self.meshes[slot].take();
+            self.resident = next_resident;
             let alloc_buf = |cap: u64, contents: &[u8], usage: gpu::BufferUsages| {
                 if cap == contents.len() as u64 {
                     self.device
@@ -1101,12 +1144,12 @@ impl Graphics {
         let mut needs_sort = false;
         let mut last_bucket = 0u32;
         for mut draw in frame.draws.iter().copied() {
-            if draw[1] & (1 << 30) != 0 {
-                continue;
-            }
             let Some(mesh) = self.meshes.get(draw[0] as usize).and_then(Option::as_ref) else {
                 continue;
             };
+            if mesh.flags & 32 == 0 && draw[1] & (1 << 30) != 0 {
+                continue;
+            }
             total += mesh.count as u64;
             ensure!(total <= MAX_ELEMENTS, "Frame geometry budget exceeded");
             // Mesh flags (cutout, translucent, unlit, double-sided, lines) to DrawCall flags.

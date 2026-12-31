@@ -968,11 +968,24 @@ impl Core {
             let mut taken = 0usize;
             for res in &self.pending_compute_done {
                 let plen = res.payload.len();
-                if plen > MAX_IO_PAYLOAD {
-                    if taken == 0 {
-                        taken = 1;
+                let oversized = plen > MAX_IO_PAYLOAD || (12 + plen).next_multiple_of(4) > io_in_cap;
+                if oversized {
+                    if io_in_cap < 12 {
+                        // Buffer too tiny for even an error header: drop so queue cannot deadlock.
+                        taken += 1;
+                        continue;
                     }
-                    break;
+                    if off + 12 > io_in_cap {
+                        break;
+                    }
+                    let dst = start + off;
+                    mem[dst..dst + 4].copy_from_slice(&res.req_id.to_le_bytes());
+                    mem[dst + 4..dst + 6].copy_from_slice(&IO_STATUS_QUOTA.to_le_bytes());
+                    mem[dst + 6..dst + 8].copy_from_slice(&IO_OP_COMPUTE.to_le_bytes());
+                    mem[dst + 8..dst + 12].copy_from_slice(&0u32.to_le_bytes());
+                    off += 12;
+                    taken += 1;
+                    continue;
                 }
                 let total = (12 + plen).next_multiple_of(4);
                 if off + total > io_in_cap {

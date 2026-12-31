@@ -318,8 +318,9 @@ impl Chat {
                 }
                 if (30.0..248.).contains(x) && *y >= 100. {
                     let i = ((*y - 100.) / 49.) as usize;
+                    let start = self.offset.min(rows.saturating_sub(visible));
                     if i < visible {
-                        self.select(lib, i + self.offset);
+                        self.select(lib, i + start);
                     }
                     return;
                 }

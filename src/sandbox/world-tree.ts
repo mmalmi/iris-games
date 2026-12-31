@@ -280,6 +280,11 @@ export async function collectTreeDiffBlocks(
   store: Store,
   rootCid: CID,
   knownHashes: ReadonlySet<string>,
+  options: {
+    remoteHas?: (hash: Hash) => Promise<boolean>
+    fallbackStore?: Store
+    onRemotePresent?: (hex: string) => void
+  } = {},
 ): Promise<TreeDiffResult> {
   const visited = new Set<string>()
   const blocks: TreeDiffBlock[] = []
@@ -293,7 +298,19 @@ export async function collectTreeDiffBlocks(
       skippedSubtrees++
       return
     }
-    const raw = await store.get(hash)
+    let raw = await store.get(hash)
+    if (!raw) {
+      // Untouched lazily-pulled World Tree subtrees may remain remote without ever
+      // being fetched into local IDB; skip if already present on the destination remote.
+      if (options.remoteHas && (await options.remoteHas(hash).catch(() => false))) {
+        options.onRemotePresent?.(hex)
+        skippedSubtrees++
+        return
+      }
+      if (options.fallbackStore) {
+        raw = await options.fallbackStore.get(hash)
+      }
+    }
     if (!raw) throw Error(`Missing block during tree diff: ${hex}`)
     const isCompressedLeaf = key !== undefined && key.length === 33 && (key[0] === 3 || key[0] === 4)
     if (!isCompressedLeaf) {
@@ -329,9 +346,14 @@ export async function pushTreeDiff(
   remote: Store,
   knownHashes?: Set<string>,
   concurrency = 4,
+  fallbackStore?: Store,
 ): Promise<{ uploaded: number; skippedSubtrees: number; uploadedBytes: number }> {
   const known = knownHashes ?? new Set<string>()
-  const { blocks, skippedSubtrees } = await collectTreeDiffBlocks(source, rootCid, known)
+  const { blocks, skippedSubtrees } = await collectTreeDiffBlocks(source, rootCid, known, {
+    remoteHas: (hash) => remote.has(hash),
+    fallbackStore,
+    onRemotePresent: knownHashes ? (hex) => rememberBoundedHash(knownHashes, hex) : undefined,
+  })
   if (blocks.length === 0) {
     return { uploaded: 0, skippedSubtrees, uploadedBytes: 0 }
   }

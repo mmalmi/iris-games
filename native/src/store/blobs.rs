@@ -703,9 +703,19 @@ pub async fn put_encrypted_file(
                         accepted.push(server);
                     }
                     confirmed = true;
-                    // Continue replicating to remaining secondary servers in the background.
+                    // Give remaining in-flight secondary mirrors a short window to finish before
+                    // returning (callers like profile save may drop their short-lived runtime).
                     if !in_flight.is_empty() {
-                        tokio::spawn(async move { while in_flight.next().await.is_some() {} });
+                        let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                            while let Some(res) = in_flight.next().await {
+                                if let Ok(extra) = res
+                                    && accepted_set.insert(extra.clone())
+                                {
+                                    accepted.push(extra);
+                                }
+                            }
+                        })
+                        .await;
                     }
                     break;
                 }
@@ -761,26 +771,47 @@ impl Store for HtreePictureReadStore {
         let hex_hash = hex::encode(hash);
         for server in &self.servers {
             let url = format!("{}/{hex_hash}", server.trim_end_matches('/'));
-            let Ok(resp) = client.get(&url).send().await else {
+            let Ok(mut resp) = client.get(&url).send().await else {
                 continue;
             };
             if !resp.status().is_success() {
                 continue;
             }
-            let Ok(bytes) = resp.bytes().await else {
-                continue;
-            };
-            if bytes.is_empty() || bytes.len() > BLOCK_CACHE_MAX_ITEM {
+            if resp
+                .content_length()
+                .is_some_and(|len| len > BLOCK_CACHE_MAX_ITEM as u64)
+            {
                 continue;
             }
-            let digest: Hash = Sha256::digest(&bytes).into();
+            let mut data = Vec::new();
+            let mut oversized = false;
+            let mut read_failed = false;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if data.len().saturating_add(chunk.len()) > BLOCK_CACHE_MAX_ITEM {
+                            oversized = true;
+                            break;
+                        }
+                        data.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        read_failed = true;
+                        break;
+                    }
+                }
+            }
+            if read_failed || oversized || data.is_empty() {
+                continue;
+            }
+            let digest: Hash = Sha256::digest(&data).into();
             if digest != *hash {
                 continue;
             }
-            if self.consume_budget(bytes.len()).is_err() {
+            if self.consume_budget(data.len()).is_err() {
                 return Err(StoreError::Other("Avatar exceeds size budget".into()));
             }
-            let data = bytes.to_vec();
             if let Some(dir) = &self.blocks_dir {
                 write_cached_block_to(dir, *hash, &data);
             }
@@ -845,7 +876,7 @@ pub async fn read_htree_picture_bytes(
         None
     } else {
         reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(2))
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .build()
             .ok()
@@ -871,7 +902,7 @@ pub async fn read_htree_picture_bytes(
             return None;
         }
         let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(2))
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(12))
             .build()
             .ok()?;

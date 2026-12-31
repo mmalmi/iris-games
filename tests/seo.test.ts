@@ -107,3 +107,11 @@ test('applyPageMeta updates canonical, description, robots, and social tags in p
   assert.equal(head.querySelectorAll('meta[property="og:title"]')[0].getAttribute('content'), STORE_META.ogTitle)
   assert.equal(head.querySelectorAll('meta[name="twitter:title"]')[0].getAttribute('content'), STORE_META.ogTitle)
 })
+
+test('Pages fallback CSP frame-src matches public/_headers and allows wallet.iris.to', async () => {
+  const { readFileSync } = await import('node:fs')
+  const headersText = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8')
+  const fnText = readFileSync(new URL('../functions/[[path]].ts', import.meta.url), 'utf8')
+  assert.match(headersText, /frame-src[^;\n]*https:\/\/wallet\.iris\.to/)
+  assert.match(fnText, /frame-src[^;\n']*https:\/\/wallet\.iris\.to/)
+})

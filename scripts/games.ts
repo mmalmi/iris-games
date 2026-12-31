@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { constants, copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
 import { PINNED_BUILD_GUIDANCE } from '../src/game-source.ts'
@@ -138,8 +139,12 @@ async function main() {
     return
   }
 
+  const stageDir =
+    !existsSync(join(dir, 'game.json')) && existsSync(join(dir, 'stage', 'game.json'))
+      ? join(dir, 'stage')
+      : dir
   if (command === 'dev') {
-    process.env.IRIS_GAME_DIR = dir
+    process.env.IRIS_GAME_DIR = stageDir
     const { createServer } = await import('vite')
     const port = process.env.PORT ? Number(process.env.PORT) : undefined
     const server = await createServer({ server: { host: '127.0.0.1', port } })
@@ -148,12 +153,18 @@ async function main() {
     return
   }
   const resolved = bundle
-    ? await bundleSandboxProject(dir)
-    : sandboxProject(dir, { preferExternal: command === 'pack' })
+    ? await bundleSandboxProject(stageDir)
+    : sandboxProject(stageDir, { preferExternal: command === 'pack' })
   if (!resolved) throw Error('Expected a valid wasm-v1 game project.')
   if (command === 'pack') {
+    const manifestDir = existsSync(join(dir, 'haps.toml'))
+      ? dir
+      : existsSync(join(dirname(dir), 'haps.toml'))
+        ? dirname(dir)
+        : null
+    if (!manifestDir) throw Error('Expected a small haps.toml file.')
     await fresh(output)
-    const link = await packHaps(dir, resolved.files, output)
+    const link = await packHaps(manifestDir, resolved.files, output)
     console.log('Packed locally. After publishing, open ' + link + ' in a fresh browser profile.')
     console.log('Check the version, press Play and verify a control works before sharing that page. If blocked, report the error and withhold the release link.')
     console.log(PINNED_BUILD_GUIDANCE)

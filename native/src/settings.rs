@@ -168,6 +168,8 @@ impl Default for Preferences {
     }
 }
 
+const MAX_SETTINGS_JSON_BYTES: u64 = 128 * 1024;
+
 impl Preferences {
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("settings.json");
@@ -176,8 +178,11 @@ impl Preferences {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.into()),
         };
-        ensure!(file.metadata()?.len() <= 8192, "Invalid settings file");
-        let mut prefs: Self = serde_json::from_reader(file.take(8193))?;
+        ensure!(
+            file.metadata()?.len() <= MAX_SETTINGS_JSON_BYTES,
+            "Invalid settings file"
+        );
+        let mut prefs: Self = serde_json::from_reader(file.take(MAX_SETTINGS_JSON_BYTES + 1))?;
         ensure!(prefs.profiles.len() <= MAX_PROFILES, "Invalid profile list");
         for profile in &mut prefs.profiles {
             let key = PublicKey::from_bech32(&profile.npub)?;
@@ -816,8 +821,13 @@ impl Settings {
             crate::startup::sync(next.launch_on_startup, next.start_minimized)?;
         }
         std::fs::create_dir_all(&self.root)?;
-        let file = tempfile::NamedTempFile::new_in(&self.root)?;
-        serde_json::to_writer(&file, &next)?;
+        let encoded = serde_json::to_vec(&next)?;
+        ensure!(
+            encoded.len() as u64 <= MAX_SETTINGS_JSON_BYTES,
+            "Settings file exceeds size limit"
+        );
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        std::io::Write::write_all(&mut file, &encoded)?;
         file.persist(self.root.join("settings.json"))?;
         self.prefs = next;
         if switch {
@@ -1014,6 +1024,28 @@ mod tests {
             reloaded.prefs.account().unwrap().picture,
             "https://cdn.iris.to/alice.png"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_json_supports_multiple_profiles_beyond_8kib() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut prefs = Preferences::default();
+        let long_pic = format!("https://cdn.iris.to/{}.png", "a".repeat(900));
+        for i in 0..12 {
+            let keys = Keys::generate();
+            prefs.profiles.push(Profile {
+                npub: keys.public_key().to_bech32()?,
+                name: format!("Player {i}"),
+                picture: long_pic.clone(),
+            });
+        }
+        prefs.selected = Some(prefs.profiles[0].npub.clone());
+        let encoded = serde_json::to_vec(&prefs)?;
+        assert!(encoded.len() > 8192, "test payload should exceed old 8 KiB cap");
+        std::fs::write(dir.path().join("settings.json"), &encoded)?;
+        let loaded = Preferences::load(dir.path())?;
+        assert_eq!(loaded.profiles.len(), 12);
         Ok(())
     }
 }

@@ -1392,6 +1392,8 @@ impl Library {
             && self.root.is_dir()
             && let Ok(entries) = std::fs::read_dir(&self.root)
         {
+            let norm_base = iris_games::address::library_game_link(base);
+            let mut best: Option<(Package, String, String)> = None;
             for entry in entries.flatten().take(512) {
                 let name = entry.file_name();
                 let id = name.to_string_lossy();
@@ -1400,20 +1402,37 @@ impl Library {
                     && entry.file_type().is_ok_and(|t| t.is_dir())
                 {
                     let stored = self.link(&id);
-                    if stored == base
+                    let link_matches = stored == base
+                        || norm_base.is_some()
+                            && iris_games::address::library_game_link(&stored) == norm_base;
+                    if link_matches
                         && let Ok(parsed) = iris_games::address::parse_invite(url, Some(&stored))
                         && parsed.same_game
                         && let Ok(package) = Package::open_installed(&entry.path())
                         && package.id == id
                         && package.manifest.multiplayer
                     {
-                        return self.prepare(Launch {
-                            package,
-                            mode: parsed.token,
-                            link: stored,
-                        });
+                        let replace = match &best {
+                            None => true,
+                            Some((cur, _, _)) => iris_games::game_watch::prefer_install(
+                                &self.root,
+                                norm_base.as_deref().unwrap_or(&stored),
+                                &package.id,
+                                &cur.id,
+                            ),
+                        };
+                        if replace {
+                            best = Some((package, parsed.token, stored));
+                        }
                     }
                 }
+            }
+            if let Some((package, token, stored)) = best {
+                return self.prepare(Launch {
+                    package,
+                    mode: token,
+                    link: stored,
+                });
             }
         }
         self.resolve_labeled(
@@ -2030,10 +2049,20 @@ impl Library {
                 }
                 // Keep the shortcut usable immediately, even if the next
                 // launch is offline and the Library hasn't been rebuilt.
+                let norm_link = iris_games::address::library_game_link(&link);
                 if let Some(row) = self.games.iter_mut().find(|row| {
-                    !row.remote && row.path != package.id && row.web_link.as_ref() == Some(&link)
+                    !row.remote
+                        && row.path != package.id
+                        && (row.web_link.as_ref() == Some(&link)
+                            || norm_link.is_some()
+                                && row
+                                    .web_link
+                                    .as_deref()
+                                    .and_then(iris_games::address::library_game_link)
+                                    == norm_link)
                 }) {
                     row.path.clone_from(&package.id);
+                    row.web_link = Some(link.clone());
                     row.title.clone_from(&package.manifest.title);
                     row.objective.clone_from(&package.manifest.objective);
                     row.detail.clone_from(&package.manifest.objective);

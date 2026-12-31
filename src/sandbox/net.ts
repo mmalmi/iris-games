@@ -479,9 +479,11 @@ export class ReliableCodec {
 
     let state = this.incoming.get(seenKey)
     if (!state) {
-      if (this.incoming.size > 128) return { ack }
+      if (this.incoming.size >= 128) return undefined
       state = { channel, total, received: 0, parts: new Array(total), createdAt: now }
       this.incoming.set(seenKey, state)
+    } else if (state.total !== total || state.channel !== channel || idx >= state.total) {
+      return undefined
     }
     if (!state.parts[idx]) {
       state.parts[idx] = body.slice(9)
@@ -1524,6 +1526,10 @@ export class SandboxNet implements NetSession {
           maxConn,
           suppliedSecretKey,
         )
+    if (this.closed || this.abort.signal.aborted) {
+      fips.close()
+      throw new DOMException('Connection canceled.', 'AbortError')
+    }
     this.link = fips
     this.hostRoomSecret = secret
     this.hostFipsSecretKey = fips.identity
@@ -1536,6 +1542,9 @@ export class SandboxNet implements NetSession {
     this.files = attachSessionFiles(this.link, { members: () => this.addrToPeer.keys() })
     if (this.hostSigner) {
       this.hostProof = (await this.signIdentityProof(this.hostSigner, 'host')) ?? undefined
+      if (this.closed || this.abort.signal.aborted) {
+        throw new DOMException('Connection canceled.', 'AbortError')
+      }
     }
     const target: JoinTarget = { kind: 'fips', peer: fips.peerFull, secret }
     this.joinTarget = target
@@ -1561,7 +1570,7 @@ export class SandboxNet implements NetSession {
     this.hostDirect = undefined
     this.voicePeerIdToAddr.clear()
     this.voicePeerAddrs.clear()
-    this.link = options?.createLink
+    const fips = options?.createLink
       ? options.createLink((from, data) => this.onPacket(from, data))
       : await createFipsLink(
           true,
@@ -1571,6 +1580,11 @@ export class SandboxNet implements NetSession {
           this.abort.signal,
           isMobileVoiceViewport() ? 8 : MAX_PEERS,
         )
+    if (this.closed || this.abort.signal.aborted) {
+      fips.close()
+      throw new DOMException('Connection canceled.', 'AbortError')
+    }
+    this.link = fips
     this.link.setDirectListener?.((addr, direct) => this.onDirectChange(addr, direct))
     this.initVoiceMesh(false, 0)
     this.files = attachSessionFiles(this.link, {

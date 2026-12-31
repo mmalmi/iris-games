@@ -566,6 +566,8 @@ pub struct VoiceMesh {
     helper_ping_seq: u32,
     receiver_suppressed_tags: HashSet<u32>,
     pending_decrypt: HashMap<(u32, u16), VecDeque<PendingDecrypt>>,
+    seen_key_relays: HashMap<(u16, [u8; 48]), u64>,
+    key_relay_rate: HashMap<[u8; 32], (u64, u32)>,
     fwd_limiter: VoiceRateLimiter,
     rx_limiter: VoiceRateLimiter,
     tick_count: u64,
@@ -637,6 +639,8 @@ impl VoiceMesh {
             helper_ping_seq: 0,
             receiver_suppressed_tags: HashSet::new(),
             pending_decrypt: HashMap::new(),
+            seen_key_relays: HashMap::new(),
+            key_relay_rate: HashMap::new(),
             fwd_limiter: VoiceRateLimiter::default(),
             rx_limiter: VoiceRateLimiter::default(),
             tick_count: 0,
@@ -2631,13 +2635,17 @@ impl VoiceMesh {
                         &wrapped,
                     )
                 {
-                    let sender_tag = {
+                    let (sender_tag, other_key) = {
                         let Some(p) = self.peers.get_mut(&other_xonly) else {
                             return;
                         };
                         p.install_remote_key(epoch, secret, &self.room_tag, now_ms);
-                        p.sender_tag
+                        (p.sender_tag, p.key)
                     };
+                    actions.push(VoiceAction::SendDatagram {
+                        to: other_key,
+                        payload: self.encode_epoch_ctrl(CTRL_KEY_ACK, epoch),
+                    });
                     if let Some(buffered) = self.pending_decrypt.remove(&(sender_tag, epoch)) {
                         let media_key = derive_media_key(&secret, &self.room_tag);
                         let media_cipher = FrameCipher::new(&media_key);
@@ -2662,6 +2670,32 @@ impl VoiceMesh {
                     && other_xonly != from_xonly
                     && let Some(target) = self.peers.get(&other_xonly)
                 {
+                    const KEY_RELAY_DEDUP_MS: u64 = 10_000;
+                    const KEY_RELAY_MAX_PER_WINDOW: u32 = 16;
+                    let relay_key = (epoch, wrapped);
+                    if self
+                        .seen_key_relays
+                        .get(&relay_key)
+                        .is_some_and(|&at| now_ms.saturating_sub(at) < KEY_RELAY_DEDUP_MS)
+                    {
+                        return;
+                    }
+                    let rate = self.key_relay_rate.entry(from_xonly).or_insert((now_ms, 0));
+                    if now_ms.saturating_sub(rate.0) >= KEY_RELAY_DEDUP_MS {
+                        *rate = (now_ms, 0);
+                    }
+                    if rate.1 >= KEY_RELAY_MAX_PER_WINDOW {
+                        return;
+                    }
+                    rate.1 += 1;
+                    if self.seen_key_relays.len() >= 256 {
+                        self.seen_key_relays
+                            .retain(|_, &mut at| now_ms.saturating_sub(at) < KEY_RELAY_DEDUP_MS);
+                        if self.seen_key_relays.len() >= 256 {
+                            self.seen_key_relays.clear();
+                        }
+                    }
+                    self.seen_key_relays.insert(relay_key, now_ms);
                     actions.push(VoiceAction::SendDatagram {
                         to: target.key,
                         payload: self.encode_key_relay(&from_xonly, epoch, &wrapped),
@@ -3030,5 +3064,40 @@ mod tests {
                 .close_packets(3100)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn key_relay_dedup_prevents_three_peer_loop() {
+        let room = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
+        let (mut m0, x0) = make_mesh(room, true, false);
+        let (mut m1, x1) = make_mesh(room, false, false);
+        let (mut m2, x2) = make_mesh(room, false, false);
+        let _ = m0.admit_peer(1, x1, 1000);
+        let _ = m0.admit_peer(2, x2, 1000);
+        let _ = m1.admit_peer(0, x0, 1000);
+        let _ = m1.admit_peer(2, x2, 1000);
+        let _ = m2.admit_peer(0, x0, 1000);
+        let _ = m2.admit_peer(1, x1, 1000);
+
+        let bogus_wrap = [0x5au8; 48];
+        let pkt = m0.encode_key_relay(&x2, 1, &bogus_wrap);
+        let mut queue = VecDeque::from([(x0, x1, pkt)]);
+        let mut meshes = HashMap::from([(x0, m0), (x1, m1), (x2, m2)]);
+        let mut relays = 0usize;
+        let mut total_msgs = 0usize;
+        while let Some((from, to, payload)) = queue.pop_front() {
+            total_msgs += 1;
+            assert!(total_msgs <= 32, "CTRL_KEY_RELAY looped indefinitely");
+            if payload.get(12) == Some(&CTRL_KEY_RELAY) {
+                relays += 1;
+            }
+            let acts = meshes.get_mut(&to).unwrap().on_datagram(from, &payload, 1050);
+            for act in acts {
+                if let VoiceAction::SendDatagram { to: dst, payload } = act {
+                    queue.push_back((to, dst.pubkey_bytes(), payload));
+                }
+            }
+        }
+        assert!(relays <= 4, "expected bounded relay hops, got {relays}");
     }
 }

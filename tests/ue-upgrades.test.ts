@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  MAX_STEP_UPLOAD_BYTES,
   MESH_MATERIAL_MASK,
   MESH_MATERIAL_SHIFT,
   MESH_OP_UPLOAD,
@@ -135,6 +136,26 @@ test('ABI decodes MESH_TANGENT (52 B / 60 B) and compressed BC7/BC3/ASTC texture
   view.setUint16(516, 6, true)
   view.setUint32(520, TEX_ASTC_4X4, true)
   assert.throws(() => readTexOps(view, mem, 512, 16, []))
+
+  // Shared per-step upload byte budget blocks aliased ptr=0 OOM across mesh and texture ops.
+  const hugeTexMem = new Uint8Array(64 * 1024)
+  const hugeView = new DataView(hugeTexMem.buffer)
+  const count = 40
+  for (let i = 0; i < count; i++) {
+    const off = i * 16
+    hugeView.setUint16(off, TEX_OP_UPLOAD, true)
+    hugeView.setUint16(off + 2, 1, true)
+    hugeView.setUint16(off + 4, 128, true)
+    hugeView.setUint16(off + 6, 128, true)
+    hugeView.setUint32(off + 8, 0, true)
+    hugeView.setUint32(off + 12, 0, true) // 64 KiB aliased slice each
+  }
+  const smallBudget = { remaining: 512 * 1024 }
+  assert.throws(
+    () => readTexOps(hugeView, hugeTexMem, 0, count * 16, [], undefined, smallBudget),
+    /Frame upload budget exceeded/,
+  )
+  assert.ok(MAX_STEP_UPLOAD_BYTES >= 64 * 1024 * 1024)
 })
 
 function buildSyntheticRichGlb(): Uint8Array {

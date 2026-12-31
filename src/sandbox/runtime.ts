@@ -33,7 +33,7 @@ function computePoolSize(): number {
 
 export class SandboxRuntime {
   private worker?: Worker
-  private computeWorkers: Worker[] = []
+  private computeWorkers: Array<Worker | undefined> = []
   private _computeWorkerCount = 0
   private cancelInit?: (error: Error) => void
   private initSince = 0
@@ -185,28 +185,54 @@ export class SandboxRuntime {
     this.stopComputePool()
     if (typeof Worker === 'undefined' || typeof MessageChannel === 'undefined') return
     const count = computePoolSize()
-    const workers: Worker[] = []
+    const workers: Array<Worker | undefined> = []
     const simPorts: MessagePort[] = []
+    const respawns = new Array<number>(count).fill(0)
+    const spawnSlot = (idx: number): { worker: Worker; simPort: MessagePort } => {
+      const cw = new Worker(new URL('./compute-worker.ts', import.meta.url), { type: 'module' })
+      const ch = new MessageChannel()
+      const transfer: Transferable[] = [ch.port1]
+      if (compiledModule) {
+        cw.postMessage({ type: 'init', module: compiledModule, port: ch.port1 }, transfer)
+      } else {
+        const copy = new Uint8Array(wasm)
+        transfer.push(copy.buffer)
+        cw.postMessage({ type: 'init', wasm: copy, port: ch.port1 }, transfer)
+      }
+      const onCrash = (e?: Event) => {
+        e?.preventDefault?.()
+        if (this.disposed || this.worker !== simWorker || this.computeWorkers[idx] !== cw) return
+        cw.terminate()
+        this.computeWorkers[idx] = undefined
+        if (respawns[idx]! < 3) {
+          respawns[idx]!++
+          try {
+            const replacement = spawnSlot(idx)
+            this.computeWorkers[idx] = replacement.worker
+            simWorker.postMessage({ type: 'computeFailed', index: idx, port: replacement.simPort }, [replacement.simPort])
+            return
+          } catch {
+            /* Fall through to retire slot. */
+          }
+        }
+        this._computeWorkerCount = this.computeWorkers.filter(Boolean).length
+        simWorker.postMessage({ type: 'computeFailed', index: idx })
+      }
+      cw.onerror = onCrash
+      cw.onmessageerror = onCrash
+      return { worker: cw, simPort: ch.port2 }
+    }
     try {
       for (let i = 0; i < count; i++) {
-        const cw = new Worker(new URL('./compute-worker.ts', import.meta.url), { type: 'module' })
-        const ch = new MessageChannel()
-        const transfer: Transferable[] = [ch.port1]
-        if (compiledModule) {
-          cw.postMessage({ type: 'init', module: compiledModule, port: ch.port1 }, transfer)
-        } else {
-          const copy = new Uint8Array(wasm)
-          transfer.push(copy.buffer)
-          cw.postMessage({ type: 'init', wasm: copy, port: ch.port1 }, transfer)
-        }
-        workers.push(cw)
-        simPorts.push(ch.port2)
+        const { worker, simPort } = spawnSlot(i)
+        workers.push(worker)
+        simPorts.push(simPort)
       }
       simWorker.postMessage({ type: 'attachCompute', ports: simPorts }, simPorts)
       this.computeWorkers = workers
       this._computeWorkerCount = workers.length
     } catch {
-      for (const cw of workers) cw.terminate()
+      for (const cw of workers) cw?.terminate()
       for (const p of simPorts) p.close()
       this.computeWorkers = []
       this._computeWorkerCount = 0
@@ -215,7 +241,7 @@ export class SandboxRuntime {
 
   private stopComputePool() {
     for (let i = 0; i < this.computeWorkers.length; i++) {
-      this.computeWorkers[i].terminate()
+      this.computeWorkers[i]?.terminate()
     }
     this.computeWorkers = []
     this._computeWorkerCount = 0

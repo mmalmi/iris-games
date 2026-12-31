@@ -154,7 +154,9 @@ pub(super) struct Room<'a> {
     last_max_players: u16,
     keys: Option<Keys>,
     host_proof: Option<Event>,
+    host_proof_at: Option<Instant>,
     own_peer_proof: Option<(Vec<u8>, Instant, u8)>,
+    own_peer_proof_at: Option<Instant>,
     allowed: Option<AllowedPeers>,
     pending_auth: HashMap<[u8; 32], (String, Instant)>,
     rejoin_sent: HashMap<[u8; 32], Instant>,
@@ -231,8 +233,10 @@ impl<'a> Room<'a> {
             max_players: options.max_players,
             last_max_players,
             keys: options.keys,
+            host_proof_at: host_proof.as_ref().map(|_| Instant::now()),
             host_proof,
             own_peer_proof: None,
+            own_peer_proof_at: None,
             allowed,
             pending_auth: HashMap::new(),
             rejoin_sent: HashMap::new(),
@@ -906,7 +910,9 @@ impl<'a> Room<'a> {
                             && let Ok(pkt) = encode_peer_proof(assigned, &ev)
                         {
                             self.control(host, PEER_PROOF, &pkt).await;
-                            self.own_peer_proof = Some((pkt, Instant::now(), 3));
+                            let now = Instant::now();
+                            self.own_peer_proof = Some((pkt, now, 3));
+                            self.own_peer_proof_at = Some(now);
                         }
                         // Offer a direct path only to an authenticated host, after admission.
                         self.try_direct().await;
@@ -1300,13 +1306,15 @@ impl<'a> Room<'a> {
             }
             codec::ACK => self.peers[index].codec.ack(body),
             codec::FRAGMENT => {
+                // Apply backpressure when the game inbox is saturated: do not accept or ACK the
+                // fragment so the peer retransmits once the game drains, instead of crashing the room.
+                if !self.inbox.lock().unwrap().has_room(MAX_MESSAGE) {
+                    return Ok(());
+                }
                 let peer_id = self.peers[index].id;
                 if let Some((ack, messages)) = self.peers[index].codec.accept(body) {
                     for (channel, payload) in messages {
-                        self.inbox
-                            .lock()
-                            .unwrap()
-                            .push(peer_id, 0, channel, &payload)?;
+                        let _ = self.inbox.lock().unwrap().push(peer_id, 0, channel, &payload);
                     }
                     self.control(key, codec::ACK, &ack).await;
                 }
@@ -1317,7 +1325,9 @@ impl<'a> Room<'a> {
     }
 
     fn add(&mut self, key: PeerIdentity, id: u16, pubkey: Option<String>) -> Result<()> {
-        self.inbox.lock().unwrap().push(id, 1, 0, &[])?;
+        if self.inbox.lock().unwrap().push(id, 1, 0, &[]).is_err() {
+            return Ok(());
+        }
         let now = Instant::now();
         self.peers.push(Peer {
             key,
@@ -1350,7 +1360,7 @@ impl<'a> Room<'a> {
         if self.speaking_peers.remove(&peer.id).is_some() {
             self.sync_speaking();
         }
-        self.inbox.lock().unwrap().push(peer.id, 2, 0, &[])?;
+        let _ = self.inbox.lock().unwrap().push(peer.id, 2, 0, &[]);
         self.sync_roster();
         self.try_direct().await;
         let elected_host = self.host.is_none() && self.world.as_ref().is_some_and(|w| w.elected);
@@ -1547,18 +1557,36 @@ impl<'a> Room<'a> {
         }
         let hosting = winner.is_none();
         world.transition(hosting)?;
+        let now_ms = self.now_ms();
+        let mut stale_voice_acts = Vec::new();
         for peer in self.peers.drain(..) {
+            let addr = xonly_addr(peer.key);
+            self.chat_queue.drop_peer(&addr);
+            stale_voice_acts.extend(self.voice_mesh.remove_peer(&peer.key.pubkey_bytes(), now_ms));
             let _ = self
                 .endpoint
                 .send_datagram(peer.key, PORT, PORT, packet(&self.tag, LEAVE, &[]))
                 .await;
-            self.inbox.lock().unwrap().push(peer.id, 2, 0, &[])?;
+            let _ = self.inbox.lock().unwrap().push(peer.id, 2, 0, &[]);
+        }
+        self.voice_peer_ids.clear();
+        self.voice_direct_targets.clear();
+        if !self.speaking_peers.is_empty() {
+            self.speaking_peers.clear();
+            self.sync_speaking();
+        }
+        if !stale_voice_acts.is_empty() {
+            self.execute_voice_actions(stale_voice_acts).await;
+        }
+        if let Some(h) = winner {
+            let _ = self.endpoint.register_peer_identity(h).await;
         }
         self.try_direct().await;
         self.next_id = 1;
         self.host = winner;
         self.client_roster.clear();
         self.own_peer_proof = None;
+        self.own_peer_proof_at = None;
         self.host_proof = if hosting {
             self.keys.as_ref().and_then(|k| {
                 sign_identity_proof(k, &self.tag_hex, "host", &self.local_addr, None).ok()
@@ -1566,10 +1594,11 @@ impl<'a> Room<'a> {
         } else {
             None
         };
-        let now_ms = self.now_ms();
+        self.host_proof_at = self.host_proof.as_ref().map(|_| Instant::now());
         let mut acts = self.voice_mesh.set_local_role(hosting, 0, now_ms);
         if let Some(h) = winner {
             acts.extend(self.voice_mesh.admit_peer(0, h.pubkey_bytes(), now_ms));
+            self.voice_peer_ids.insert(0, h.pubkey_bytes());
         }
         self.execute_voice_actions(acts).await;
         self.last_hello = None;
@@ -1670,6 +1699,29 @@ impl<'a> Room<'a> {
                         }
                     }
                 }
+                if self
+                    .own_peer_proof_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(1800))
+                {
+                    let assigned = u16::try_from(self.status.borrow().peer_id).ok();
+                    let host_addr = xonly_addr(host);
+                    if let Some(assigned) = assigned
+                        && let Some(keys) = &self.keys
+                        && let Ok(ev) = sign_identity_proof(
+                            keys,
+                            &self.tag_hex,
+                            "peer",
+                            &self.local_addr,
+                            Some(&host_addr),
+                        )
+                        && let Ok(pkt) = encode_peer_proof(assigned, &ev)
+                    {
+                        self.control(host, PEER_PROOF, &pkt).await;
+                        let now = Instant::now();
+                        self.own_peer_proof = Some((pkt, now, 3));
+                        self.own_peer_proof_at = Some(now);
+                    }
+                }
                 if self.peers[0]
                     .last_ping
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
@@ -1687,6 +1739,21 @@ impl<'a> Room<'a> {
                 }
             }
         } else if self.world.as_ref().is_none_or(|w| w.elected) {
+            if self
+                .host_proof_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_secs(1800))
+                && let Some(keys) = &self.keys
+                && let Ok(ev) =
+                    sign_identity_proof(keys, &self.tag_hex, "host", &self.local_addr, None)
+            {
+                self.host_proof = Some(ev.clone());
+                self.host_proof_at = Some(Instant::now());
+                if let Ok(hpkt) = encode_peer_proof(0, &ev) {
+                    for peer in &self.peers {
+                        self.control(peer.key, PEER_PROOF, &hpkt).await;
+                    }
+                }
+            }
             for i in 0..self.peers.len() {
                 if self.peers[i]
                     .last_ping
@@ -1732,10 +1799,7 @@ impl<'a> Room<'a> {
                     .await;
             }
             for (channel, payload) in delivered {
-                self.inbox
-                    .lock()
-                    .unwrap()
-                    .push(peer_id, 0, channel, &payload)?;
+                let _ = self.inbox.lock().unwrap().push(peer_id, 0, channel, &payload);
             }
         }
         if !self.peers.is_empty()

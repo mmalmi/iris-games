@@ -198,7 +198,7 @@ export async function startSession(options: Options) {
     if (useHashtree) {
       if (watch) {
         if (!video) throw Error('Video element unavailable for playback.')
-        htreeWatch = await startHashtreeWatch({
+        const startedWatch = await startHashtreeWatch({
           room,
           video,
           relays,
@@ -208,8 +208,13 @@ export async function startSession(options: Options) {
           notice: options.notice,
           onModeChange: options.onModeChange,
         })
+        if (controller.signal.aborted) {
+          startedWatch.close()
+          signal.throwIfAborted()
+        }
+        htreeWatch = startedWatch
       } else {
-        htreeBroadcast = await startHashtreeBroadcast({
+        const startedBroadcast = await startHashtreeBroadcast({
           room,
           game: game!,
           gameUrl: options.gameUrl,
@@ -225,6 +230,11 @@ export async function startSession(options: Options) {
           notice: options.notice,
           ended: options.ended,
         })
+        if (controller.signal.aborted) {
+          void startedBroadcast.stop()
+          signal.throwIfAborted()
+        }
+        htreeBroadcast = startedBroadcast
       }
       signal.throwIfAborted()
       subscriptions = [

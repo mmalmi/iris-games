@@ -847,19 +847,31 @@ pub async fn load_store_filter(
             let bg_dir = cache_dir.to_path_buf();
             let bg_graph = filter.graph.clone();
             let bg_meta = meta;
-            tokio::spawn(async move {
-                let _guard = SyncRunningGuard;
-                run_background_graph_maintenance(
-                    bg_dir,
-                    viewer,
-                    bg_graph,
-                    live_events,
-                    bg_meta,
-                    snapshot_due,
-                    negentropy_due,
-                )
-                .await;
-            });
+            // Spawn on a detached OS thread with its own Tokio runtime because callers like
+            // `app::resolve_request` run on a short-lived current-thread runtime that drops on return.
+            if std::thread::Builder::new()
+                .name("iris-social-sync".into())
+                .spawn(move || {
+                    let _guard = SyncRunningGuard;
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(run_background_graph_maintenance(
+                            bg_dir,
+                            viewer,
+                            bg_graph,
+                            live_events,
+                            bg_meta,
+                            snapshot_due,
+                            negentropy_due,
+                        ));
+                    }
+                })
+                .is_err()
+            {
+                BACKGROUND_SYNC_RUNNING.store(false, Ordering::Release);
+            }
         }
         return filter;
     } else {

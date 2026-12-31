@@ -5,6 +5,7 @@ import {
   DRAW_ALPHA_CUTOUT,
   DRAW_BYTES,
   DRAW_DOUBLE_SIDED,
+  DRAW_INDIRECT_GROUP,
   DRAW_LINES,
   DRAW_SKY,
   DRAW_OVERLAY,
@@ -378,6 +379,9 @@ export class SandboxRenderer {
   private boundPalTex: WebGLTexture | null = null
   private lastViewportW = 0
   private lastViewportH = 0
+  private contextLost = false
+  private readonly handleContextLost: (e: Event) => void
+  private readonly handleContextRestored: () => void
   private opaquePass: number[] = []
   private opaqueMeshes: GpuMesh[] = []
   private translucentPass: number[] = []
@@ -403,7 +407,29 @@ export class SandboxRenderer {
     }
     this.glCanvas = glCanvas
     this.hudLayer = new HudLayer(hudCanvas)
+    this.handleContextLost = (e: Event) => {
+      e.preventDefault()
+      this.contextLost = true
+    }
+    this.handleContextRestored = () => {
+      this.contextLost = false
+      this.meshes.clear()
+      this.textures.clear()
+      this.bones = undefined
+      this.boneRows = 0
+      this.gl = null
+      this.boundTex = null
+      this.boundPalTex = null
+      this.glStateMode = 'none'
+      this.lastViewportW = 0
+      this.lastViewportH = 0
+      this.onContextRestored()
+    }
+    this.glCanvas.addEventListener?.('webglcontextlost', this.handleContextLost)
+    this.glCanvas.addEventListener?.('webglcontextrestored', this.handleContextRestored)
   }
+
+  protected onContextRestored(): void {}
 
   private lastDraws = 0
 
@@ -538,7 +564,12 @@ export class SandboxRenderer {
   }
 
   uploadAssetBitmap(slot: number, bitmap: ImageBitmap) {
+    if (this.contextLost) return
     const gl = this.ensureGl(true)
+    if (gl.isContextLost()) {
+      this.contextLost = true
+      return
+    }
     const existing = this.textures.get(slot)
     if (existing) {
       if (this.boundTex === existing.glTex) this.boundTex = null
@@ -577,7 +608,10 @@ export class SandboxRenderer {
     rgba: Uint8Array,
     neededByHudSprite: boolean,
   ): boolean {
-    if ((flags & TEX_COMPRESSED_MASK) !== 0) return true
+    if ((flags & TEX_COMPRESSED_MASK) !== 0) {
+      this.hudLayer.delete(slot)
+      return true
+    }
     const gl = this.gl!
     const existing = this.textures.get(slot)
     const indexed = (flags & TEX_INDEXED) !== 0
@@ -849,7 +883,7 @@ export class SandboxRenderer {
     if (!mesh?.screenQuad || !(mesh.flags & MESH_UNLIT) || mesh.flags & MESH_LINES) return
     const dFlags = draw.getUint32(4, true)
     if (dFlags & DRAW_LINES) return
-    const tex = this.textures.get(draw.getUint32(12, true) || mesh.texId)
+    const tex = this.textures.get((draw.getUint32(12, true) & 0xffff) || mesh.texId)
     if (!tex || !isScreenTexFlags(tex.flags)) return
     if (!isIdentity(frame.scene.viewProj) || !isIdentity(new Float32Array(frame.draws, 16, 16))) return
     const tint = draw.getUint32(8, true)
@@ -904,7 +938,36 @@ export class SandboxRenderer {
 
   render(frame: FramePacket, width: number, height: number, dpr: number, names?: ReadonlyMap<number, string>): ArrayBuffer[] {
     const recyclable: ArrayBuffer[] = []
+    if (this.contextLost || this.gl?.isContextLost()) {
+      this.contextLost = true
+      for (const op of frame.texOps) {
+        if (op.rgba instanceof ArrayBuffer) recyclable.push(op.rgba)
+      }
+      for (const op of frame.meshOps) {
+        if (op.op === MESH_OP_UPLOAD) {
+          recyclable.push(op.vertices)
+          if (op.indices) recyclable.push(op.indices)
+        } else if (op.op === MESH_OP_INSTANCES) {
+          recyclable.push(op.instances)
+        }
+      }
+      if (frame.draws) recyclable.push(frame.draws)
+      const uBuf = frame.scene?.uniforms?.buffer
+      if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)
+      if (frame.scene) {
+        const hudUnchanged = Boolean((frame as FramePacket & { hudUnchanged?: boolean }).hudUnchanged)
+        this.hudLayer.render(frame.hudOps, width, height, dpr, names, null, hudUnchanged)
+      }
+      return recyclable
+    }
     const gl = this.gl ?? this.ensureGl(!this.isInitialScreenQuad(frame))
+    if (gl.isContextLost()) {
+      this.contextLost = true
+      if (frame.draws) recyclable.push(frame.draws)
+      const uBuf = frame.scene?.uniforms?.buffer
+      if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) recyclable.push(uBuf)
+      return recyclable
+    }
     const hudUnchanged = Boolean((frame as FramePacket & { hudUnchanged?: boolean }).hudUnchanged)
     const effectiveHudOps = hudUnchanged ? this.hudLayer.currentOps : frame.hudOps
     const hudSpriteIds =
@@ -1175,9 +1238,10 @@ export class SandboxRenderer {
 
     for (let i = 0; i < drawsCount; i++) {
       const base = i * 20
+      const dFlags = u32[base + 1]
       const mesh = this.meshes.get(u32[base])
       if (!mesh || mesh.vertexCount === 0) continue
-      const dFlags = u32[base + 1]
+      if (!(mesh.flags & MESH_SKINNED) && (dFlags & DRAW_INDIRECT_GROUP)) continue
       if (dFlags & DRAW_OVERLAY) {
         overlay.push(i)
         overlayMeshes.push(mesh)
@@ -1203,6 +1267,8 @@ export class SandboxRenderer {
   }
 
   dispose() {
+    this.glCanvas.removeEventListener?.('webglcontextlost', this.handleContextLost)
+    this.glCanvas.removeEventListener?.('webglcontextrestored', this.handleContextRestored)
     this.hudLayer.dispose()
     const gl = this.gl
     if (!gl) return

@@ -2,12 +2,19 @@ import type { SandboxBinaryAsset } from './runtime.ts'
 import { checkModule } from '../wasm-policy.ts'
 import {
   DRAW_BYTES,
+  HUD_CLIP,
+  HUD_RECT,
+  HUD_SPRITE,
+  HUD_TEXT,
   INPUT_COMPUTE,
   INPUT_WORLD_ONLY_LOAD,
   IO_OP_COMPUTE,
+  IO_STATUS_ERROR,
   IO_STATUS_QUOTA,
   MAX_COMPUTE_IN_FLIGHT,
   MAX_DRAWS,
+  MAX_HUD_TEXT_BYTES,
+  MAX_STEP_UPLOAD_BYTES,
   STEP_OPEN_MULTIPLAYER,
   STEP_QUIT,
   STEP_RENDER,
@@ -66,7 +73,15 @@ type SaveRequest = { type: 'save' }
 type LoadSaveRequest = { type: 'loadSave'; data: Uint8Array }
 type DeliverAssetRequest = { type: 'deliverAsset'; reqId: number; slot: number; bytes: Blob }
 type AttachComputeRequest = { type: 'attachCompute'; ports: MessagePort[] }
-type Request = InitRequest | StepRequest | SaveRequest | LoadSaveRequest | DeliverAssetRequest | AttachComputeRequest
+type ComputeFailedRequest = { type: 'computeFailed'; index: number; port?: MessagePort }
+type Request =
+  | InitRequest
+  | StepRequest
+  | SaveRequest
+  | LoadSaveRequest
+  | DeliverAssetRequest
+  | AttachComputeRequest
+  | ComputeFailedRequest
 
 type ComputeReplyMessage = {
   reqId: number
@@ -88,76 +103,182 @@ const bufferPool: ArrayBuffer[] = []
 const EMPTY_HUD: FramePacket['hudOps'] = []
 let lastHudLen = -1
 let lastHudBytes = new Uint8Array(0)
-let computePorts: MessagePort[] = []
-let computeInFlight: number[] = []
+let lastHudTextLen = 0
+let lastHudTextBytes = new Uint8Array(0)
+let computePorts: Array<MessagePort | undefined> = []
+let computePendingIds: Set<number>[] = []
 let totalComputeInFlight = 0
 let computeCursor = 0
 const completedCompute: IoResponse[] = []
 
 function closeComputePorts() {
   for (let i = 0; i < computePorts.length; i++) {
-    computePorts[i].onmessage = null
-    computePorts[i].close()
+    const port = computePorts[i]
+    if (!port) continue
+    port.onmessage = null
+    port.close()
   }
   computePorts = []
-  computeInFlight = []
+  computePendingIds = []
   totalComputeInFlight = 0
   computeCursor = 0
   completedCompute.length = 0
 }
 
+function bindComputePort(idx: number, port: MessagePort) {
+  computePorts[idx] = port
+  port.onmessage = ({ data }: MessageEvent<ComputeReplyMessage>) => {
+    if (computePorts[idx] !== port) return
+    const reqId = data.reqId >>> 0
+    if (computePendingIds[idx]?.delete(reqId) && totalComputeInFlight > 0) {
+      totalComputeInFlight--
+    }
+    completedCompute.push({
+      reqId,
+      op: IO_OP_COMPUTE,
+      status: data.status & 0xffff,
+      payload: data.payload ? new Uint8Array(data.payload) : undefined,
+    })
+  }
+}
+
 function handleAttachCompute(req: AttachComputeRequest) {
   closeComputePorts()
-  computePorts = req.ports
-  computeInFlight = new Array(computePorts.length).fill(0)
-  for (let i = 0; i < computePorts.length; i++) {
-    const idx = i
-    const port = computePorts[i]
-    port.onmessage = ({ data }: MessageEvent<ComputeReplyMessage>) => {
-      if (computePorts[idx] !== port) return
-      if (computeInFlight[idx] > 0) computeInFlight[idx]--
+  computePorts = new Array(req.ports.length)
+  computePendingIds = Array.from({ length: req.ports.length }, () => new Set<number>())
+  for (let i = 0; i < req.ports.length; i++) {
+    bindComputePort(i, req.ports[i])
+  }
+}
+
+function handleComputeFailed(req: ComputeFailedRequest) {
+  const idx = req.index
+  if (idx < 0 || idx >= computePorts.length) {
+    req.port?.close()
+    return
+  }
+  const old = computePorts[idx]
+  if (old) {
+    old.onmessage = null
+    old.close()
+    computePorts[idx] = undefined
+  }
+  const pending = computePendingIds[idx]
+  if (pending) {
+    for (const reqId of pending) {
       if (totalComputeInFlight > 0) totalComputeInFlight--
-      completedCompute.push({
-        reqId: data.reqId >>> 0,
-        op: IO_OP_COMPUTE,
-        status: data.status & 0xffff,
-        payload: data.payload ? new Uint8Array(data.payload) : undefined,
-      })
+      completedCompute.push({ reqId, op: IO_OP_COMPUTE, status: IO_STATUS_ERROR })
     }
+    pending.clear()
+  }
+  if (req.port) {
+    bindComputePort(idx, req.port)
   }
 }
 
 function pickComputePort(): number {
   const n = computePorts.length
-  let best = computeCursor % n
-  let bestLoad = computeInFlight[best]
-  for (let step = 1; step < n; step++) {
+  let best = -1
+  let bestLoad = Infinity
+  for (let step = 0; step < n; step++) {
     const idx = (computeCursor + step) % n
-    const load = computeInFlight[idx]
+    if (!computePorts[idx]) continue
+    const load = computePendingIds[idx]!.size
     if (load < bestLoad) {
       best = idx
       bestLoad = load
       if (load === 0) break
     }
   }
-  computeCursor = (best + 1) % n
+  if (best >= 0) computeCursor = (best + 1) % n
   return best
 }
 
-function hudBytesEqual(bytes: Uint8Array, ptr: number, len: number): boolean {
+function hudBytesEqual(view: DataView, bytes: Uint8Array, ptr: number, len: number): boolean {
   if (len !== lastHudLen) return false
   for (let i = 0; i < len; i++) {
     if (bytes[ptr + i] !== lastHudBytes[i]) return false
   }
-  return true
+  if (lastHudTextLen === 0) return true
+  let offset = 0
+  let textOff = 0
+  while (offset < len) {
+    if (offset + 4 > len) return false
+    const op = view.getUint16(ptr + offset, true)
+    if (op === HUD_RECT) {
+      offset += 24
+    } else if (op === HUD_SPRITE) {
+      offset += 44
+    } else if (op === HUD_TEXT) {
+      if (offset + 28 > len) return false
+      const strPtr = view.getUint32(ptr + offset + 20, true)
+      const strLen = view.getUint32(ptr + offset + 24, true)
+      if (strLen > MAX_HUD_TEXT_BYTES || strPtr + strLen > bytes.byteLength) return false
+      if (textOff + strLen > lastHudTextLen) return false
+      for (let i = 0; i < strLen; i++) {
+        if (bytes[strPtr + i] !== lastHudTextBytes[textOff + i]) return false
+      }
+      textOff += strLen
+      offset += 28
+    } else if (op === HUD_CLIP) {
+      offset += 20
+    } else {
+      return false
+    }
+  }
+  return textOff === lastHudTextLen
 }
 
-function saveHudBytes(bytes: Uint8Array, ptr: number, len: number) {
+function saveHudBytes(view: DataView, bytes: Uint8Array, ptr: number, len: number) {
   if (len > lastHudBytes.byteLength) {
     lastHudBytes = new Uint8Array(Math.max(len, lastHudBytes.byteLength * 2))
   }
   if (len > 0) lastHudBytes.set(bytes.subarray(ptr, ptr + len), 0)
   lastHudLen = len
+
+  let totalText = 0
+  let offset = 0
+  while (offset < len) {
+    const op = view.getUint16(ptr + offset, true)
+    if (op === HUD_RECT) {
+      offset += 24
+    } else if (op === HUD_SPRITE) {
+      offset += 44
+    } else if (op === HUD_TEXT) {
+      totalText += view.getUint32(ptr + offset + 24, true)
+      offset += 28
+    } else if (op === HUD_CLIP) {
+      offset += 20
+    } else {
+      break
+    }
+  }
+  if (totalText > lastHudTextBytes.byteLength) {
+    lastHudTextBytes = new Uint8Array(Math.max(totalText, lastHudTextBytes.byteLength * 2))
+  }
+  let textOff = 0
+  offset = 0
+  while (offset < len) {
+    const op = view.getUint16(ptr + offset, true)
+    if (op === HUD_RECT) {
+      offset += 24
+    } else if (op === HUD_SPRITE) {
+      offset += 44
+    } else if (op === HUD_TEXT) {
+      const strPtr = view.getUint32(ptr + offset + 20, true)
+      const strLen = view.getUint32(ptr + offset + 24, true)
+      if (strLen > 0) {
+        lastHudTextBytes.set(bytes.subarray(strPtr, strPtr + strLen), textOff)
+        textOff += strLen
+      }
+      offset += 28
+    } else if (op === HUD_CLIP) {
+      offset += 20
+    } else {
+      break
+    }
+  }
+  lastHudTextLen = textOff
 }
 
 async function streamBlobToGuest(blob: Blob, ptr: number, len: number) {
@@ -297,6 +418,13 @@ function handleStep(req: StepRequest) {
     if (completedCompute.length > 0) {
       // Sort completed compute jobs by reqId for deterministic delivery order across cores.
       completedCompute.sort((a, b) => a.reqId - b.reqId)
+      for (const item of completedCompute) {
+        const framed = ((12 + (item.payload?.length ?? 0) + 3) & ~3)
+        if (framed > header.ioInCap) {
+          item.status = IO_STATUS_QUOTA
+          delete item.payload
+        }
+      }
       const merged = mergeIoInSlabs(req.ioIn, completedCompute, header.ioInCap)
       ioSlab = merged.slab
       if (merged.taken > 0) completedCompute.splice(0, merged.taken)
@@ -328,8 +456,9 @@ function handleStep(req: StepRequest) {
   header = readHeader(view, headerBase)
 
   const transfer: Transferable[] = []
-  const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer, bufferPool)
-  const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer, bufferPool)
+  const uploadBudget = { remaining: MAX_STEP_UPLOAD_BYTES }
+  const meshOps = readMeshOps(view, bytes, header.meshOpsPtr, header.meshOpsLen, transfer, bufferPool, uploadBudget)
+  const texOps = readTexOps(view, bytes, header.texOpsPtr, header.texOpsLen, transfer, bufferPool, uploadBudget)
   const netOut =
     header.netOutCap > 0
       ? readNetOutSlab(view, bytes, header.netOutPtr, header.netOutLen, header.netOutCap)
@@ -349,9 +478,13 @@ function handleStep(req: StepRequest) {
         continue
       }
       const idx = pickComputePort()
-      computeInFlight[idx]++
+      if (idx < 0) {
+        completedCompute.push({ reqId: job.reqId, op: IO_OP_COMPUTE, status: IO_STATUS_ERROR })
+        continue
+      }
+      computePendingIds[idx]!.add(job.reqId)
       totalComputeInFlight++
-      computePorts[idx].postMessage(job, [job.payload])
+      computePorts[idx]!.postMessage(job, [job.payload])
     }
     ioOut = split.host
   }
@@ -379,11 +512,11 @@ function handleStep(req: StepRequest) {
     }
     const hudLen = header.hudLen
     if (hudLen > 0) checkSlice(bytes.byteLength, header.hudPtr, hudLen, 4)
-    if (hudBytesEqual(bytes, header.hudPtr, hudLen)) {
+    if (hudBytesEqual(view, bytes, header.hudPtr, hudLen)) {
       hudUnchanged = true
     } else {
       hudOps = readHudOps(view, bytes, header.hudPtr, hudLen)
-      saveHudBytes(bytes, header.hudPtr, hudLen)
+      saveHudBytes(view, bytes, header.hudPtr, hudLen)
     }
     audioCues = readAudioCues(view, header.audioPtr, header.audioCount)
   }
@@ -460,6 +593,7 @@ self.onmessage = async ({ data }: MessageEvent<Request>) => {
     else if (data.type === 'loadSave') handleLoadSave(data)
     else if (data.type === 'deliverAsset') await queueDelivery(data)
     else if (data.type === 'attachCompute') handleAttachCompute(data)
+    else if (data.type === 'computeFailed') handleComputeFailed(data)
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Simulation failed'
     post({ type: 'error', message })

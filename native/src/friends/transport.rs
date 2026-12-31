@@ -196,8 +196,8 @@ struct Route {
 }
 
 pub(super) fn start(keys: Option<Keys>, initial: TransportConfig) -> Result<Link> {
-    let (send, out) = mpsc::channel(64);
-    let (updates, events) = mpsc::channel(64);
+    let (send, out) = mpsc::channel(256);
+    let (updates, events) = mpsc::channel(512);
     let (config_tx, config_rx) = watch::channel(initial);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -958,10 +958,20 @@ async fn run(
     lan_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut publishing: Option<tokio::task::JoinHandle<()>> = None;
     let mut pending = Vec::<Pending>::new();
+    let mut pending_wraps = std::collections::VecDeque::<OpenedFriendWrap>::new();
     let mut batch = Vec::new();
     let mut quota = (now(), 0);
 
     loop {
+        while let Some(front) = pending_wraps.front() {
+            match updates.try_send(Update::Wrap(front.clone())) {
+                Ok(()) => {
+                    pending_wraps.pop_front();
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
+            }
+        }
         let next = pending.iter().map(Pending::deadline).min();
         tokio::select! {
             biased;
@@ -1285,8 +1295,15 @@ async fn run(
                     FRIEND_WRAP_KIND => {
                         if let Some(ref k) = keys
                             && let Some(opened) = open_friend_wrap(k, ev, at)
+                            && pending_wraps.len() < 256
                         {
-                            let _ = updates.try_send(Update::Wrap(opened));
+                            if !pending_wraps.is_empty() {
+                                pending_wraps.push_back(opened);
+                            } else if let Err(mpsc::error::TrySendError::Full(Update::Wrap(w))) =
+                                updates.try_send(Update::Wrap(opened))
+                            {
+                                pending_wraps.push_back(w);
+                            }
                         }
                     }
                     _ => {}
@@ -1313,7 +1330,16 @@ async fn run(
                     let _ = updates.try_send(Update::Presence(presence_results));
                 }
                 for w in wraps {
-                    let _ = updates.try_send(Update::Wrap(w));
+                    if !pending_wraps.is_empty() {
+                        if pending_wraps.len() < 256 {
+                            pending_wraps.push_back(w);
+                        }
+                    } else if let Err(mpsc::error::TrySendError::Full(Update::Wrap(w))) =
+                        updates.try_send(Update::Wrap(w))
+                        && pending_wraps.len() < 256
+                    {
+                        pending_wraps.push_back(w);
+                    }
                 }
             }
             _ = sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {

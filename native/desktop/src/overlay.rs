@@ -446,7 +446,7 @@ impl Overlay {
     }
 
     pub fn hud_hit(&self, x: f32, y: f32) -> Option<Action> {
-        self.hud_hits.iter().find_map(|&(id, [l, t, w, h])| {
+        self.hud_hits.iter().rev().find_map(|&(id, [l, t, w, h])| {
             (x >= l && x < l + w && y >= t && y < t + h).then_some(id)
         })
     }
@@ -2935,6 +2935,7 @@ impl Game {
                     ..iris_games::net::HostOptions::default()
                 })?;
                 self._sleep_guard = Some(crate::power::SleepGuard::acquire());
+                self.last_voice_state = None;
                 self.ui.show(Page::Multiplayer);
             }
             Action::Solo => {
@@ -2945,6 +2946,7 @@ impl Game {
             Action::Leave => {
                 self.player.stop_host()?;
                 self._sleep_guard = None;
+                self.last_voice_state = None;
                 self.ui.pinned = false;
                 self.ui.all_chat_messages.clear();
                 self.ui.chat_messages.clear();

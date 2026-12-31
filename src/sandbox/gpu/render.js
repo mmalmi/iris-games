@@ -85,7 +85,9 @@ class GameRenderer extends Original {
   }
   get gpuInputFlags() {
     // The new device after a loss can do the same, so the game need not notice.
-    if (this.reopening) return this.lastFlags
+    if (this.reopening) {
+      return this.enabled ? (this.lastFlags || super.gpuInputFlags) : INPUT_MESH_TANGENT | INPUT_WEBGL_MANUAL
+    }
     if (this.studio && this.enabled) {
       return (this.lastFlags =
         INPUT_WEBGPU | INPUT_MESH_TANGENT |
@@ -292,7 +294,10 @@ class GameRenderer extends Original {
       const op = frame.texOps[i]
       this.studio?.unstageBitmap(op.texId)
       updatedTexIds?.add(op.texId)
-      if ((op.flags & TEX_COMPRESSED_MASK) !== 0) continue
+      if ((op.flags & TEX_COMPRESSED_MASK) !== 0) {
+        this.hudLayer.delete(op.texId)
+        continue
+      }
       const needed = Boolean(hudSpriteIds?.has(op.texId))
       this.hudLayer.setRaw(op.texId, op.width, op.height, op.flags, new Uint8Array(op.rgba), needed)
     }
@@ -306,7 +311,12 @@ class GameRenderer extends Original {
         this.fail(e)
       }
       if (!show || document.hidden) this.studio?.scale.pause()
-      if (show) this.setPreview(true, 'on')
+      if (show) {
+        this.setPreview(true, 'on')
+      } else if (this.studio && this.enabled) {
+        this.setPreview(false, 'off')
+        return this.plain(frame, width, height, dpr, names, spare)
+      }
     }
     if (!this.enabled) return this.plain(frame, width, height, dpr, names, spare)
     if (frame.draws) spare.push(frame.draws)
@@ -334,8 +344,13 @@ class GameRenderer extends Original {
       this.untold = false
     }
     const read = super.render(frame, width, height, dpr, names)
-    // What is kept must not go back to the worker.
-    if (this.studio || this.reopening) return spare
+    // What is kept must not go back to the worker, but per-frame draws and uniforms can be recycled.
+    if (this.studio || this.reopening) {
+      if (frame.draws) spare.push(frame.draws)
+      const uBuf = frame.scene?.uniforms?.buffer
+      if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) spare.push(uBuf)
+      return spare
+    }
     this.kept = null
     return spare.concat(read)
   }
@@ -351,6 +366,9 @@ class GameRenderer extends Original {
     if (!show || document.hidden) this.studio?.scale.pause()
     this.setPreview(show, this.studio ? (show ? 'on' : 'off') : undefined)
     if (!show) super.drawScene(scene, buf, count)
+  }
+  onContextRestored() {
+    if (this.kept) this.untold = true
   }
   dispose() {
     window.removeEventListener('keydown', this.toggle)

@@ -53,7 +53,7 @@ function emptyBucket(): Bucket {
   return { sizes: new Map(), roots: new Map(), usedBytes: 0 }
 }
 
-function openExtraStorageDb(): Promise<IDBDatabase> {
+function openExtraStorageDb(onClose?: () => void): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 2)
     req.onupgradeneeded = () => {
@@ -83,7 +83,11 @@ function openExtraStorageDb(): Promise<IDBDatabase> {
     }
     req.onsuccess = () => {
       const db = req.result
-      db.onversionchange = () => db.close()
+      db.onversionchange = () => {
+        onClose?.()
+        db.close()
+      }
+      db.onclose = () => onClose?.()
       resolve(db)
     }
     req.onblocked = () => reject(Error('Close older Iris Games tabs and try again.'))
@@ -233,10 +237,16 @@ export class IdbGameExtraStorage extends GameExtraStorage {
   private dbPromise?: Promise<IDBDatabase>
 
   private db() {
-    return this.dbPromise ??= openExtraStorageDb().catch(err => {
-      this.dbPromise = undefined
-      throw err
-    })
+    if (!this.dbPromise) {
+      const promise = openExtraStorageDb(() => {
+        if (this.dbPromise === promise) this.dbPromise = undefined
+      }).catch(err => {
+        if (this.dbPromise === promise) this.dbPromise = undefined
+        throw err
+      })
+      this.dbPromise = promise
+    }
+    return this.dbPromise
   }
 
   protected async edit<T>(gameId: string, update: Edit<T>) {

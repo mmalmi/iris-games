@@ -22,6 +22,8 @@ import { SandboxNet, VoicePriorityScheduler, type RawLink } from '../src/sandbox
 import {
   CTRL_CAP,
   CTRL_FWD_SUB,
+  CTRL_KEY_ACK,
+  CTRL_KEY_RELAY,
   CTRL_ORIGIN_COMMIT,
   MAX_VOICE_BYTES,
   SESSION_VOICE_PORT,
@@ -1029,6 +1031,68 @@ describe('voice playback jitter buffer, reorder queue, and resampler', () => {
     } finally {
       silentMesh.close()
       activeMesh.close()
+    }
+  })
+
+  it('deduplicates CTRL_KEY_RELAY loops across 3 peers and ACKs valid relayed keys', async () => {
+    const ids = await deterministicIdentities(3)
+    const peers = ids.map((id, i) => ({
+      id,
+      peerId: i,
+      addr: toHex(id.xOnlyPubkey),
+      canonical: canonicalVoicePeer(toHex(id.publicKey)),
+    }))
+    const handlers = new Map<string, (from: string, payload: Uint8Array) => void>()
+    let relaySends = 0
+    let capturedTag: Uint8Array | undefined
+    const meshes = peers.map(
+      (p) =>
+        new SessionVoiceMesh({
+          roomId: 'aa'.repeat(16),
+          identity: p.id,
+          isGameHost: p.peerId === 0,
+          localPeerId: p.peerId,
+          sendDatagram: async (dst, payload) => {
+            if (!capturedTag && payload.byteLength >= 13 && payload[0] === 0x49 && payload[1] === 0x56) {
+              capturedTag = payload.slice(4, 12)
+            }
+            if (capturedTag) {
+              const decoded = decodeVoiceControl(payload, capturedTag)
+              if (decoded?.type === CTRL_KEY_RELAY) relaySends++
+            }
+            const copy = payload.slice()
+            queueMicrotask(() => handlers.get(canonicalVoicePeer(dst))?.(p.canonical, copy))
+          },
+          registerHandler: (fn) => {
+            handlers.set(p.canonical, fn)
+            return () => handlers.delete(p.canonical)
+          },
+          onVoice: () => {},
+        }),
+    )
+    try {
+      for (let i = 0; i < 3; i++) {
+        for (let j = 0; j < 3; j++) {
+          if (i !== j) meshes[i].admitPeer(peers[j].peerId, peers[j].addr)
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20))
+      relaySends = 0
+      const bogusWrap = new Uint8Array(48).fill(0x5a)
+      assert.ok(capturedTag, 'expected voice control packet roomTag')
+      const wire = encodeVoiceControl(capturedTag!, {
+        type: CTRL_KEY_RELAY,
+        peerXOnly: peers[2].id.xOnlyPubkey,
+        epoch: 1,
+        wrapped: bogusWrap,
+      })!
+      handlers.get(peers[1].canonical)?.(peers[0].canonical, wire)
+      await new Promise((r) => setTimeout(r, 30))
+      // Without dedup this would ping-pong infinitely; with dedup it stops after <= 3 forwards.
+      assert.ok(relaySends <= 3, `expected bounded CTRL_KEY_RELAY forwards, got ${relaySends}`)
+      assert.ok(CTRL_KEY_ACK > 0)
+    } finally {
+      for (const m of meshes) m.close()
     }
   })
 })

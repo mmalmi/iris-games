@@ -233,7 +233,7 @@ struct PeerDecoder {
     next_seq: Option<u32>,
     pending: BTreeMap<u32, (Vec<u8>, Instant)>,
     last_at: Instant,
-    jitter: PeerJitterBuffer,
+    last_frame_samples: usize,
 }
 
 impl PeerDecoder {
@@ -283,7 +283,7 @@ impl PeerDecoder {
         bytes: Vec<u8>,
         now: Instant,
         out: &mut Vec<(Option<Vec<u8>>, usize)>,
-    ) {
+    ) -> bool {
         let idle_reset = self.next_seq.is_some_and(|next_seq| {
             let diff = seq.wrapping_sub(next_seq) as i32;
             now.saturating_duration_since(self.last_at) > Duration::from_millis(1200)
@@ -293,24 +293,23 @@ impl PeerDecoder {
             self.pending.clear();
             if idle_reset {
                 let _ = self.decoder.reset_state();
-                self.jitter.reset();
             }
             self.next_seq = Some(seq.wrapping_add(1));
             self.last_at = now;
             out.push((Some(bytes), 0));
-            return;
+            return idle_reset;
         }
         let next_seq = self.next_seq.unwrap();
         let diff = seq.wrapping_sub(next_seq) as i32;
         if diff < 0 {
-            return;
+            return false;
         }
         self.last_at = now;
         if diff == 0 {
             out.push((Some(bytes), 0));
             self.next_seq = Some(next_seq.wrapping_add(1));
             self.drain_contiguous(out);
-            return;
+            return false;
         }
         if diff > REORDER_MAX_PENDING as i32 {
             let mut ordered: Vec<(u32, Vec<u8>)> =
@@ -322,7 +321,7 @@ impl PeerDecoder {
             }
             out.push((Some(bytes), 0));
             self.next_seq = Some(seq.wrapping_add(1));
-            return;
+            return false;
         }
         self.pending.entry(seq).or_insert((bytes, now));
         if self.pending.len() >= REORDER_MAX_PENDING {
@@ -330,6 +329,7 @@ impl PeerDecoder {
         } else {
             self.flush_expired(now, out);
         }
+        false
     }
 }
 
@@ -352,7 +352,7 @@ struct SharedState {
     out_seq: u32,
     stream_start: Instant,
     outbound: VecDeque<(Vec<u8>, u32, u32)>,
-    peers: HashMap<u16, PeerDecoder>,
+    peers: HashMap<u16, PeerJitterBuffer>,
 }
 
 impl Default for SharedState {
@@ -392,13 +392,28 @@ impl SharedState {
         self.local_talking = false;
     }
 
-    fn process_frame(&mut self, frame: &mut [f32], compressor: &mut VoiceCompressor, now: Instant) -> bool {
+    #[cfg(test)]
+    fn process_frame(
+        &mut self,
+        frame: &mut [f32],
+        compressor: &mut VoiceCompressor,
+        now: Instant,
+    ) -> bool {
         compressor.set_enabled(self.voice_compressor);
         compressor.set_noise_suppression(self.voice_compressor);
         let stats = compressor.process_in_place(frame);
-        let rms = stats.input_rms;
-        let meter_rms = if self.voice_compressor && stats.voice_active {
-            stats.output_rms
+        self.apply_frame_stats(stats.input_rms, stats.output_rms, stats.voice_active, now)
+    }
+
+    fn apply_frame_stats(
+        &mut self,
+        rms: f32,
+        output_rms: f32,
+        voice_active: bool,
+        now: Instant,
+    ) -> bool {
+        let meter_rms = if self.voice_compressor && voice_active {
+            output_rms
         } else {
             rms
         };
@@ -440,12 +455,11 @@ impl SharedState {
             return false;
         }
         let should_send = if self.mic_mode_open {
-            if stats.voice_active || rms >= VAD_THRESHOLD {
-                if stats.voice_active {
-                    self.last_voice_at = Some(now);
-                }
+            let active = voice_active || rms >= VAD_THRESHOLD;
+            if active {
+                self.last_voice_at = Some(now);
             }
-            stats.voice_active
+            active
                 || self
                     .last_voice_at
                     .is_some_and(|t| now.saturating_duration_since(t) <= VAD_HANGOVER)
@@ -486,8 +500,17 @@ impl AudioRecordingCallback<f32> for CaptureSink {
         let now = Instant::now();
         while self.accum.len() >= FRAME_SAMPLES {
             let mut frame: Vec<f32> = self.accum.drain(..FRAME_SAMPLES).collect();
+            let comp_enabled = self
+                .shared
+                .lock()
+                .map_or(true, |st| st.voice_compressor);
+            self.compressor.set_enabled(comp_enabled);
+            self.compressor.set_noise_suppression(comp_enabled);
+            let stats = self.compressor.process_in_place(&mut frame);
             let should_send = match self.shared.lock() {
-                Ok(mut st) => st.process_frame(&mut frame, &mut self.compressor, now),
+                Ok(mut st) => {
+                    st.apply_frame_stats(stats.input_rms, stats.output_rms, stats.voice_active, now)
+                }
                 Err(_) => false,
             };
             if !should_send {
@@ -529,15 +552,19 @@ impl AudioCallback<f32> for PlaybackSink {
             let count = remaining.min(block.len());
             let chunk = &mut block[..count];
             chunk.fill(0.0);
-            if let Ok(mut st) = self.shared.try_lock()
-                && st.listen
-            {
-                for peer in st.peers.values_mut() {
-                    peer.jitter.mix_into(chunk);
+            for _ in 0..8 {
+                if let Ok(mut st) = self.shared.try_lock() {
+                    if st.listen {
+                        for jitter in st.peers.values_mut() {
+                            jitter.mix_into(chunk);
+                        }
+                        for sample in chunk.iter_mut() {
+                            *sample = sample.clamp(-1.0, 1.0);
+                        }
+                    }
+                    break;
                 }
-                for sample in chunk.iter_mut() {
-                    *sample = sample.clamp(-1.0, 1.0);
-                }
+                std::hint::spin_loop();
             }
             if stream.put_data_f32(chunk).is_err() {
                 break;
@@ -585,8 +612,11 @@ impl Drop for ActivePlayback {
 
 pub struct VoiceEngine {
     shared: Arc<Mutex<SharedState>>,
+    decoders: HashMap<u16, PeerDecoder>,
     capture: Option<ActiveCapture>,
     playback: Option<ActivePlayback>,
+    playback_failed: bool,
+    capture_failed_device: Option<String>,
     active_device: String,
     active_test_only: bool,
     mic_activated: bool,
@@ -604,8 +634,11 @@ impl VoiceEngine {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(Mutex::new(SharedState::default())),
+            decoders: HashMap::new(),
             capture: None,
             playback: None,
+            playback_failed: false,
+            capture_failed_device: None,
             active_device: String::new(),
             active_test_only: false,
             mic_activated: false,
@@ -616,6 +649,7 @@ impl VoiceEngine {
 
     pub fn activate_mic(&mut self) {
         self.mic_activated = true;
+        self.capture_failed_device = None;
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -700,18 +734,24 @@ impl VoiceEngine {
         let _ = mode_changed;
 
         if listen {
-            if self.playback.is_none() {
+            if self.playback.is_none() && !self.playback_failed {
                 self.start_playback(sdl);
             }
         } else {
             self.playback = None;
+            self.playback_failed = false;
+            self.decoders.clear();
         }
 
         if capture_wanted {
-            if self.capture.is_none() || self.active_device != device_name {
+            let device_changed = self.active_device != device_name;
+            let failed_same = self.capture_failed_device.as_deref() == Some(device_name);
+            if (self.capture.is_none() && !failed_same) || (self.capture.is_some() && device_changed)
+            {
                 self.start_capture(sdl, device_name, false);
             }
         } else {
+            self.capture_failed_device = None;
             self.stop_capture();
         }
     }
@@ -720,6 +760,7 @@ impl VoiceEngine {
         if smoke {
             return;
         }
+        self.capture_failed_device = None;
         if self.is_testing() {
             self.stop_capture();
             self.active_test_only = false;
@@ -730,6 +771,7 @@ impl VoiceEngine {
 
     pub fn update_test_device(&mut self, sdl: &sdl3::Sdl, device_name: &str) {
         if self.is_testing() && self.active_device != device_name {
+            self.capture_failed_device = None;
             self.start_capture(sdl, device_name, true);
         }
     }
@@ -743,6 +785,7 @@ impl VoiceEngine {
 
     fn start_playback(&mut self, sdl: &sdl3::Sdl) {
         let Ok(audio) = sdl.audio() else {
+            self.playback_failed = true;
             return;
         };
         let spec = AudioSpec {
@@ -758,6 +801,9 @@ impl VoiceEngine {
         ) && stream.resume().is_ok()
         {
             self.playback = Some(ActivePlayback(stream));
+            self.playback_failed = false;
+        } else {
+            self.playback_failed = true;
         }
     }
 
@@ -765,6 +811,7 @@ impl VoiceEngine {
         self.stop_capture();
         self.error = None;
         let Ok(audio) = sdl.audio() else {
+            self.capture_failed_device = Some(device_name.to_owned());
             self.error = Some("Audio unavailable.".into());
             return;
         };
@@ -783,6 +830,7 @@ impl VoiceEngine {
             {
                 Ok(enc) => Some(enc),
                 Err(_) => {
+                    self.capture_failed_device = Some(device_name.to_owned());
                     self.error = Some("Could not initialize voice encoder.".into());
                     return;
                 }
@@ -802,6 +850,7 @@ impl VoiceEngine {
             Err(_) => match AudioDevice::open_recording(&audio, None, &spec) {
                 Ok(dev) => dev,
                 Err(_) => {
+                    self.capture_failed_device = Some(device_name.to_owned());
                     self.error = Some("No working microphone found.".into());
                     return;
                 }
@@ -828,10 +877,12 @@ impl VoiceEngine {
         match device.open_recording_stream_with_callback(&spec, sink) {
             Ok(stream) if stream.resume().is_ok() => {
                 self.capture = Some(ActiveCapture(stream));
+                self.capture_failed_device = None;
                 self.active_device = device_name.to_owned();
                 self.active_test_only = test_only;
             }
             _ => {
+                self.capture_failed_device = Some(device_name.to_owned());
                 self.error = Some("Could not open microphone stream.".into());
             }
         }
@@ -845,6 +896,7 @@ impl VoiceEngine {
     }
 
     pub fn drop_peer(&mut self, peer_id: u16) {
+        self.decoders.remove(&peer_id);
         if let Ok(mut st) = self.shared.lock() {
             st.peers.remove(&peer_id);
         }
@@ -852,19 +904,19 @@ impl VoiceEngine {
 
     pub fn receive_packets(&mut self, packets: Vec<VoicePacket>) {
         let now = Instant::now();
-        let Ok(mut st) = self.shared.lock() else {
-            return;
-        };
-        if !st.listen {
+        let listen = self.shared.lock().is_ok_and(|st| st.listen);
+        if !listen {
             return;
         }
+        // Decode Opus outside the playback mutex so real-time audio callbacks never stall on CPU decode.
         let mut pcm_scratch = [0.0_f32; 5_760];
         let mut ready: Vec<(Option<Vec<u8>>, usize)> = Vec::new();
+        let mut decoded_chunks: Vec<(u16, bool, Vec<f32>)> = Vec::new();
         for pkt in packets {
             if pkt.bytes.is_empty() || pkt.bytes.len() > MAX_VOICE_BYTES {
                 continue;
             }
-            let entry = match st.peers.entry(pkt.peer_id) {
+            let entry = match self.decoders.entry(pkt.peer_id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let Ok(decoder) = Decoder::new(SAMPLE_RATE as u32, Channels::Mono) else {
@@ -875,32 +927,45 @@ impl VoiceEngine {
                         next_seq: None,
                         pending: BTreeMap::new(),
                         last_at: now,
-                        jitter: PeerJitterBuffer::new(),
+                        last_frame_samples: FRAME_SAMPLES,
                     })
                 }
             };
             ready.clear();
-            entry.push_packet(pkt.seq, pkt.bytes, now, &mut ready);
+            let mut needs_reset = entry.push_packet(pkt.seq, pkt.bytes, now, &mut ready);
             for (opt_bytes, plc_frames) in ready.drain(..) {
                 if let Some(bytes) = opt_bytes {
                     if let Ok(samples) = entry.decoder.decode_float(&bytes, &mut pcm_scratch, false)
                     {
-                        entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                        if samples > 0 {
+                            entry.last_frame_samples = samples;
+                        }
+                        decoded_chunks.push((
+                            pkt.peer_id,
+                            std::mem::take(&mut needs_reset),
+                            pcm_scratch[..samples].to_vec(),
+                        ));
                     }
                 } else {
-                    let plc_len = entry.jitter.last_frame_samples.clamp(480, 2_880);
+                    let plc_len = entry.last_frame_samples.clamp(480, 2_880);
                     for _ in 0..plc_frames {
                         if let Ok(samples) =
-                            entry.decoder.decode_float(&[], &mut pcm_scratch[..plc_len], false)
+                            entry
+                                .decoder
+                                .decode_float(&[], &mut pcm_scratch[..plc_len], false)
                         {
-                            entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                            decoded_chunks.push((
+                                pkt.peer_id,
+                                std::mem::take(&mut needs_reset),
+                                pcm_scratch[..samples].to_vec(),
+                            ));
                         }
                     }
                 }
             }
         }
         // Flush any expired out-of-order packets even on ticks with zero new inbound traffic.
-        for entry in st.peers.values_mut() {
+        for (&peer_id, entry) in &mut self.decoders {
             if entry.pending.is_empty() {
                 continue;
             }
@@ -910,24 +975,51 @@ impl VoiceEngine {
                 if let Some(bytes) = opt_bytes {
                     if let Ok(samples) = entry.decoder.decode_float(&bytes, &mut pcm_scratch, false)
                     {
-                        entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                        if samples > 0 {
+                            entry.last_frame_samples = samples;
+                        }
+                        decoded_chunks.push((peer_id, false, pcm_scratch[..samples].to_vec()));
                     }
                 } else {
-                    let plc_len = entry.jitter.last_frame_samples.clamp(480, 2_880);
+                    let plc_len = entry.last_frame_samples.clamp(480, 2_880);
                     for _ in 0..plc_frames {
                         if let Ok(samples) =
-                            entry.decoder.decode_float(&[], &mut pcm_scratch[..plc_len], false)
+                            entry
+                                .decoder
+                                .decode_float(&[], &mut pcm_scratch[..plc_len], false)
                         {
-                            entry.jitter.push_pcm(&pcm_scratch[..samples]);
+                            decoded_chunks.push((peer_id, false, pcm_scratch[..samples].to_vec()));
                         }
                     }
                 }
             }
         }
+        let mut expired_peers = Vec::new();
         if now.saturating_duration_since(self.last_prune) >= Duration::from_secs(2) {
             self.last_prune = now;
-            st.peers
-                .retain(|_, p| now.saturating_duration_since(p.last_at) <= IDLE_PEER_TIMEOUT);
+            self.decoders.retain(|&id, p| {
+                let keep = now.saturating_duration_since(p.last_at) <= IDLE_PEER_TIMEOUT;
+                if !keep {
+                    expired_peers.push(id);
+                }
+                keep
+            });
+        }
+        if (!decoded_chunks.is_empty() || !expired_peers.is_empty())
+            && let Ok(mut st) = self.shared.lock()
+        {
+            if st.listen {
+                for (peer_id, reset, pcm) in decoded_chunks {
+                    let jitter = st.peers.entry(peer_id).or_insert_with(PeerJitterBuffer::new);
+                    if reset {
+                        jitter.reset();
+                    }
+                    jitter.push_pcm(&pcm);
+                }
+            }
+            for id in expired_peers {
+                st.peers.remove(&id);
+            }
         }
     }
 
@@ -948,6 +1040,9 @@ impl VoiceEngine {
     pub fn stop_all(&mut self) {
         self.stop_capture();
         self.playback = None;
+        self.playback_failed = false;
+        self.capture_failed_device = None;
+        self.decoders.clear();
         self.active_test_only = false;
         self.error = None;
         if let Ok(mut st) = self.shared.lock() {
@@ -1000,6 +1095,26 @@ mod tests {
         let mut pcm_buf = pcm.clone();
         assert!(st.process_frame(&mut pcm_buf, &mut comp, t0 + Duration::from_millis(1320)));
         assert!(!st.no_signal);
+    }
+
+    #[test]
+    fn open_mic_vad_triggers_and_holds_hangover_on_rms_threshold() {
+        let mut st = SharedState {
+            speak: true,
+            mic_mode_open: true,
+            voice_compressor: false,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        st.reset_signal_monitor(t0);
+        assert!(!st.apply_frame_stats(0.0, 0.0, false, t0));
+        assert!(st.apply_frame_stats(VAD_THRESHOLD + 0.005, 0.0, false, t0 + Duration::from_millis(20)));
+        assert!(st.local_talking);
+        // Hangover keeps transmitting briefly after audio drops below threshold.
+        assert!(st.apply_frame_stats(0.0, 0.0, false, t0 + Duration::from_millis(120)));
+        // Past hangover window, transmission stops.
+        assert!(!st.apply_frame_stats(0.0, 0.0, false, t0 + Duration::from_millis(500)));
+        assert!(!st.local_talking);
     }
 
     #[test]

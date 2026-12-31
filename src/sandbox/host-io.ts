@@ -149,7 +149,8 @@ export class SandboxHostIo {
   private readonly responses: IoResponse[] = []
   private readonly loadedLazySlots = new Set<number>()
   private readonly uploadedHashes = new Set<string>()
-  private readonly abort = new AbortController()
+  private abort = new AbortController()
+  private epoch = 0
   private inFlight = 0
   private graphEpoch = 0
   private graphRevoked = false
@@ -201,10 +202,25 @@ export class SandboxHostIo {
     this.opts.onStatsChange?.(this.getStats())
   }
 
-  private enqueue(res: IoResponse) {
-    if (this.disposed) return
+  private enqueue(res: IoResponse, epoch = this.epoch) {
+    if (this.disposed || epoch !== this.epoch) return
     if (this.responses.length >= MAX_QUEUED_RESPONSES) this.responses.shift()
     this.responses.push(res)
+  }
+
+  reset(): void {
+    if (this.disposed) return
+    this.epoch++
+    this.graphEpoch++
+    this.graphPending = false
+    this.abort.abort()
+    this.abort = new AbortController()
+    this.responses.length = 0
+    this.loadedLazySlots.clear()
+    this.inFlight = 0
+    this.stats.lazyLoadedBytes = 0
+    this.stats.packageLoadedBytes = this.opts.eagerBytes
+    this.emitStats()
   }
 
   revokeSocialGraph() {
@@ -225,19 +241,17 @@ export class SandboxHostIo {
     if (this.responses.length === 0 || maxBytes < 12) return undefined
     for (const response of this.responses) {
       if (
-        (response.op === IO_OP_PICK_MODEL ||
-          response.op === IO_OP_UPLOAD_FILE ||
-          response.op === IO_OP_WORLD_LIST ||
-          response.op === IO_OP_WORLD_READ ||
-          response.op === IO_OP_PUBLIC_WORLD_READ) &&
-        (response.payload?.length ?? 0) + 12 > maxBytes
+        (response.op === IO_OP_SOCIAL_GRAPH || response.op === IO_OP_NOSTR_PROFILES) &&
+        response.status === IO_STATUS_OK &&
+        !this.opts.getPermissions().socialGraph
       ) {
-        response.status = IO_STATUS_QUOTA
+        response.status = IO_STATUS_DENIED
         delete response.payload
+        continue
       }
-      if ((response.op !== IO_OP_SOCIAL_GRAPH && response.op !== IO_OP_NOSTR_PROFILES) || response.status !== IO_STATUS_OK) continue
-      if (!this.opts.getPermissions().socialGraph || (response.payload?.length ?? 0) + 12 > maxBytes) {
-        response.status = this.opts.getPermissions().socialGraph ? IO_STATUS_QUOTA : IO_STATUS_DENIED
+      const framed = ((12 + (response.payload?.length ?? 0) + 3) & ~3)
+      if (framed > maxBytes) {
+        response.status = IO_STATUS_QUOTA
         delete response.payload
       }
     }
@@ -321,91 +335,96 @@ export class SandboxHostIo {
       return
     }
 
+    const epoch = this.epoch
     this.inFlight++
-    void this.runAsync(req).finally(() => {
-      this.inFlight = Math.max(0, this.inFlight - 1)
+    void this.runAsync(req, epoch).finally(() => {
+      if (epoch === this.epoch) this.inFlight = Math.max(0, this.inFlight - 1)
     })
   }
 
-  private async runAsync(req: IoRequest): Promise<void> {
+  private async runAsync(req: IoRequest, epoch: number): Promise<void> {
+    const stale = () => this.disposed || epoch !== this.epoch
     try {
       if (req.op === IO_OP_PICK_MODEL) {
         const { reqId, op } = req
         const payload = await this.opts.pickModel?.(req.payload[0] === 1)
-        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
-        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+        if (stale()) return
+        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
+        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA }, epoch)
+        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK }, epoch)
       } else if (req.op === IO_OP_UPLOAD_FILE) {
         const { reqId, op } = req
         const parsed = parseUploadFileRequest(req.payload)
-        if (!parsed) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        if (!parsed) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         const payload = await this.opts.uploadFile?.(parsed)
-        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        if (stale()) return
+        if (!payload) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
+        if (payload.length > MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA }, epoch)
         if (payload.length >= 32) this.uploadedHashes.add(hexKey32(payload, 0))
-        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+        this.enqueue({ reqId, op, payload, status: IO_STATUS_OK }, epoch)
       } else if (req.op === IO_OP_NOSTR_PROFILES) {
         const { reqId, op } = req
         const n = req.payload.length / 32
         if (req.flags || !Number.isInteger(n) || n < 1 || n > 16)
-          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         if (!this.opts.getPermissions().socialGraph)
-          return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          return this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
         const keys: string[] = new Array(n)
         for (let i = 0; i < n; i++) keys[i] = hexKey32(req.payload, i * 32)
         const payload = this.opts.nostrProfiles?.(keys)
-        this.enqueue({ reqId, op, payload, status: payload ? IO_STATUS_OK : IO_STATUS_NOT_FOUND })
+        this.enqueue({ reqId, op, payload, status: payload ? IO_STATUS_OK : IO_STATUS_NOT_FOUND }, epoch)
       } else if (req.op === IO_OP_SOCIAL_GRAPH) {
-        const epoch = this.graphEpoch
+        const graphEpoch = this.graphEpoch
         const { reqId, op } = req
         const legacy = !req.payload.length
         if (req.flags || (!legacy && req.payload.length !== 4))
-          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          return this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         const offset = legacy ? 0 : new DataView(req.payload.buffer, req.payload.byteOffset, 4).getUint32(0, true)
-        if (offset % MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
-        if (!this.opts.socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
-        if (this.graphPending) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA })
+        if (offset % MAX_IO_PAYLOAD) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
+        if (!this.opts.socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND }, epoch)
+        if (this.graphPending) return this.enqueue({ reqId, op, status: IO_STATUS_QUOTA }, epoch)
         this.graphPending = true
         try {
-          if (epoch !== this.graphEpoch || this.disposed || !this.opts.getPermissions().socialGraph)
-            return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+          if (graphEpoch !== this.graphEpoch || stale() || !this.opts.getPermissions().socialGraph)
+            return this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
           const snapshot = await this.opts.socialGraph(legacy, offset === 0)
-          if (epoch !== this.graphEpoch || !this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
-          if (!snapshot) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
-          if (offset >= snapshot.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+          if (stale()) return
+          if (graphEpoch !== this.graphEpoch || !this.opts.getPermissions().socialGraph) return this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
+          if (!snapshot) return this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND }, epoch)
+          if (offset >= snapshot.length) return this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
           if (!offset) this.graphRevoked = false
           const payload = snapshot.subarray(offset, offset + MAX_IO_PAYLOAD)
-          this.enqueue({ reqId, op, payload, status: IO_STATUS_OK })
+          this.enqueue({ reqId, op, payload, status: IO_STATUS_OK }, epoch)
         } finally {
-          this.graphPending = false
+          if (epoch === this.epoch) this.graphPending = false
         }
       } else if (req.op === IO_OP_PKG_LOAD) {
-        await this.handlePkgLoad(req)
+        await this.handlePkgLoad(req, epoch)
       } else if (req.op === IO_OP_PKG_READ) {
-        await this.handlePkgRead(req)
+        await this.handlePkgRead(req, epoch)
       } else if (req.op === IO_OP_STORAGE_READ) {
-        await this.handleStorageRead(req)
+        await this.handleStorageRead(req, epoch)
       } else if (req.op === IO_OP_STORAGE_WRITE) {
-        await this.handleStorageWrite(req)
+        await this.handleStorageWrite(req, epoch)
       } else if (req.op === IO_OP_RETAIN || req.op === IO_OP_RELEASE || req.op === IO_OP_RESOLVE) {
-        await this.handleRoot(req)
+        await this.handleRoot(req, epoch)
       } else if (
         req.op === IO_OP_WORLD_LIST ||
         req.op === IO_OP_WORLD_READ ||
         req.op === IO_OP_WORLD_WRITE ||
         req.op === IO_OP_WORLD_DELETE
       ) {
-        await this.handleWorldTree(req)
+        await this.handleWorldTree(req, epoch)
       } else if (
         req.op === IO_OP_PUBLIC_WORLD_PUBLISH ||
         req.op === IO_OP_PUBLIC_WORLD_READ
       ) {
-        await this.handlePublicWorld(req)
+        await this.handlePublicWorld(req, epoch)
       } else {
-        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       }
     } catch (err) {
-      if (this.disposed) return
+      if (stale()) return
       if (err instanceof WorldTreeError) {
         const status =
           err.code === 'invalid'
@@ -417,33 +436,33 @@ export class SandboxHostIo {
                 : err.code === 'quota'
                   ? IO_STATUS_QUOTA
                   : IO_STATUS_ERROR
-        this.enqueue({ reqId: req.reqId, status, op: req.op })
+        this.enqueue({ reqId: req.reqId, status, op: req.op }, epoch)
         return
       }
       if (err instanceof GameStorageQuotaError) {
         this.stats.extraUsedBytes = err.usedBytes
         this.emitStats()
-        this.enqueue({ reqId: req.reqId, status: IO_STATUS_QUOTA, op: req.op })
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_QUOTA, op: req.op }, epoch)
         return
       }
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_ERROR, op: req.op }, epoch)
     }
   }
 
-  private async handlePkgLoad(req: IoRequest): Promise<void> {
+  private async handlePkgLoad(req: IoRequest, epoch: number): Promise<void> {
     if (req.payload.byteLength !== 4) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const slot = new DataView(req.payload.buffer, req.payload.byteOffset, 4).getUint32(0, true)
     const entry = this.resolveLazySlot(slot)
     if (!entry) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op }, epoch)
       return
     }
     const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)])
     const bytes = await entry.source.read(undefined, undefined, sig)
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     if (!this.loadedLazySlots.has(slot)) {
       this.loadedLazySlots.add(slot)
       this.stats.lazyLoadedBytes += bytes.byteLength
@@ -451,18 +470,21 @@ export class SandboxHostIo {
       this.emitStats()
     }
     const ok = await this.opts.deliverAsset(slot, bytes, entry.path)
-    if (this.disposed) return
-    this.enqueue({
-      reqId: req.reqId,
-      status: ok ? IO_STATUS_OK : IO_STATUS_ERROR,
-      op: req.op,
-      payload: ok ? u32Bytes(bytes.byteLength) : undefined,
-    })
+    if (this.disposed || epoch !== this.epoch) return
+    this.enqueue(
+      {
+        reqId: req.reqId,
+        status: ok ? IO_STATUS_OK : IO_STATUS_ERROR,
+        op: req.op,
+        payload: ok ? u32Bytes(bytes.byteLength) : undefined,
+      },
+      epoch,
+    )
   }
 
-  private async handlePkgRead(req: IoRequest): Promise<void> {
+  private async handlePkgRead(req: IoRequest, epoch: number): Promise<void> {
     if (req.payload.byteLength !== 12) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const view = new DataView(req.payload.buffer, req.payload.byteOffset, 12)
@@ -471,22 +493,22 @@ export class SandboxHostIo {
     const len = view.getUint32(8, true)
     const entry = this.resolveLazySlot(slot)
     if (!entry) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op }, epoch)
       return
     }
     if (len > MAX_IO_PAYLOAD || offset > entry.source.size || offset + len > entry.source.size) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const sig = AbortSignal.any([this.abort.signal, AbortSignal.timeout(30_000)])
     const slice = await entry.source.read(offset, len, sig)
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     if (!this.loadedLazySlots.has(slot)) {
       this.stats.lazyLoadedBytes = Math.min(this.stats.lazyTotalBytes, this.stats.lazyLoadedBytes + slice.byteLength)
       this.stats.packageLoadedBytes = this.opts.eagerBytes + this.stats.lazyLoadedBytes
       this.emitStats()
     }
-    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice })
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice }, epoch)
   }
 
   /** Kept for the game itself, apart from its saves. Never shown, sent or synced. */
@@ -508,11 +530,11 @@ export class SandboxHostIo {
     return this.opts.requestPermission(kind)
   }
 
-  private async handleStorageRead(req: IoRequest): Promise<void> {
+  private async handleStorageRead(req: IoRequest, epoch: number): Promise<void> {
     const plen = req.payload.byteLength
     const isU64Offset = plen === 76 || plen === 77
     if (plen !== 72 && plen !== 73 && !isU64Offset) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const keyLen = plen - (isU64Offset ? 44 : 40)
@@ -525,7 +547,7 @@ export class SandboxHostIo {
       const view = new DataView(req.payload.buffer, tailOffset, 12)
       const rawOff = view.getBigUint64(0, true)
       if (rawOff > BigInt(Number.MAX_SAFE_INTEGER)) {
-        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+        this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
         return
       }
       offset = Number(rawOff)
@@ -536,33 +558,34 @@ export class SandboxHostIo {
       len = view.getUint32(4, true)
     }
     if (len === 0 || len > MAX_IO_PAYLOAD) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     if (keyLen === 33 && !allZero(key) && (key[0] < 1 || key[0] > 4)) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const allowed = this.uploadedHashes.has(hexKey32(hash, 0)) || this.opts.getPermissions().storageRead
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     if (!allowed) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op }, epoch)
       return
     }
 
     // Check the game's own local extra storage first (fast, zero network traffic).
     const local = await this.storage.get(this.opts.gameId, hash)
+    if (this.disposed || epoch !== this.epoch) return
     if (local) {
       const end = Math.min(local.byteLength, offset + len)
       const slice = offset < local.byteLength ? local.slice(offset, end) : new Uint8Array(0)
       this.stats.externalReadBytes += slice.byteLength
       this.emitStats()
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: slice }, epoch)
       return
     }
 
     if (!this.opts.externalRead) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op }, epoch)
       return
     }
 
@@ -618,36 +641,36 @@ export class SandboxHostIo {
         : await tree.readFileRange({ hash }, offset, offset + len)
     }
 
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     if (!data) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_NOT_FOUND, op: req.op }, epoch)
       return
     }
     this.stats.externalReadBytes += data.byteLength
     this.emitStats()
-    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: data })
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: data }, epoch)
   }
 
-  private async handleRoot({ reqId, op, payload }: IoRequest) {
+  private async handleRoot({ reqId, op, payload }: IoRequest, epoch: number) {
     const n = payload[0]
     const name = String.fromCharCode(...payload.subarray(1, 1 + n))
     const count = (payload.length - n - 1) / 32
     if (!validRootName(name) || !Number.isInteger(count) ||
         (op === IO_OP_RETAIN ? count < 1 || count > MAX_ROOT_BLOCKS : count !== 0)) {
-      this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+      this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
       return
     }
     const read = op === IO_OP_RESOLVE
     const allowed = read ? this.opts.getPermissions().storageRead : await this.ensurePermission('storageWrite')
+    if (this.disposed || epoch !== this.epoch) return
     if (!allowed) {
-      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
       return
     }
-    if (this.disposed) return
     const game = this.opts.gameId
     if (read) {
       const hash = await this.storage.resolve(game, name)
-      this.enqueue({ reqId, op, status: hash ? IO_STATUS_OK : IO_STATUS_NOT_FOUND, payload: hash ?? undefined })
+      this.enqueue({ reqId, op, status: hash ? IO_STATUS_OK : IO_STATUS_NOT_FOUND, payload: hash ?? undefined }, epoch)
       return
     }
     const ok = op === IO_OP_RELEASE
@@ -655,123 +678,123 @@ export class SandboxHostIo {
       : await this.storage.retain(game, name, Array.from({ length: count }, (_, i) =>
           payload.subarray(1 + n + 32 * i, 1 + n + 32 * (i + 1))))
     if (ok) await this.refreshUsage()
-    this.enqueue({ reqId, op, status: ok ? IO_STATUS_OK : IO_STATUS_NOT_FOUND })
+    this.enqueue({ reqId, op, status: ok ? IO_STATUS_OK : IO_STATUS_NOT_FOUND }, epoch)
   }
 
-  private async handleStorageWrite(req: IoRequest): Promise<void> {
+  private async handleStorageWrite(req: IoRequest, epoch: number): Promise<void> {
     if (req.payload.byteLength === 0 || req.payload.byteLength > MAX_IO_PAYLOAD) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_INVALID, op: req.op }, epoch)
       return
     }
     const allowed = await this.ensurePermission('storageWrite')
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     if (!allowed) {
-      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op })
+      this.enqueue({ reqId: req.reqId, status: IO_STATUS_DENIED, op: req.op }, epoch)
       return
     }
     const res = await this.storage.put(this.opts.gameId, req.payload)
-    if (this.disposed) return
+    if (this.disposed || epoch !== this.epoch) return
     this.stats.extraWrittenBytes += req.payload.byteLength
     this.stats.extraUsedBytes = res.usedBytes
     this.stats.extraQuotaBytes = res.quotaBytes
     this.emitStats()
-    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: res.hash })
+    this.enqueue({ reqId: req.reqId, status: IO_STATUS_OK, op: req.op, payload: res.hash }, epoch)
   }
 
-  private async handleWorldTree(req: IoRequest): Promise<void> {
+  private async handleWorldTree(req: IoRequest, epoch: number): Promise<void> {
     const { reqId, op, flags, payload } = req
     if (flags !== 0) {
-      this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+      this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
       return
     }
     const worldTree = this.opts.worldTree
     if (!worldTree) {
-      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
       return
     }
     if (op === IO_OP_WORLD_LIST) {
       const parsed = parseWorldListRequest(payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const res = await worldTree.list(parsed.prefix, parsed.startIndex, parsed.maxEntries, MAX_IO_PAYLOAD)
-      if (this.disposed) return
-      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldListResponse(res) })
+      if (this.disposed || epoch !== this.epoch) return
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldListResponse(res) }, epoch)
     } else if (op === IO_OP_WORLD_READ) {
       const parsed = parseWorldReadRequest(payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const res = await worldTree.read(parsed.path, parsed.offset, parsed.len)
-      if (this.disposed) return
+      if (this.disposed || epoch !== this.epoch) return
       if (!res) {
-        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND }, epoch)
         return
       }
-      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldReadResponse(res.totalSize, res.data) })
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldReadResponse(res.totalSize, res.data) }, epoch)
     } else if (op === IO_OP_WORLD_WRITE) {
       const parsed = parseWorldWriteRequest(payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const res = await worldTree.writeChunk(parsed.path, parsed.offset, parsed.totalLen, parsed.chunk)
-      if (this.disposed) return
+      if (this.disposed || epoch !== this.epoch) return
       this.enqueue({
         reqId,
         op,
         status: IO_STATUS_OK,
         payload: encodeWorldWriteResponse(res.committed, res.contentHash, res.usedBytes, res.quotaBytes),
-      })
+      }, epoch)
     } else if (op === IO_OP_WORLD_DELETE) {
       const parsed = parseWorldDeleteRequest(payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const res = await worldTree.deleteFile(parsed.path)
-      if (this.disposed) return
+      if (this.disposed || epoch !== this.epoch) return
       if (!res.deleted) {
-        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND })
+        this.enqueue({ reqId, op, status: IO_STATUS_NOT_FOUND }, epoch)
         return
       }
-      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldDeleteResponse(res.usedBytes, res.quotaBytes) })
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: encodeWorldDeleteResponse(res.usedBytes, res.quotaBytes) }, epoch)
     }
   }
 
-  private async handlePublicWorld(req: IoRequest): Promise<void> {
+  private async handlePublicWorld(req: IoRequest, epoch: number): Promise<void> {
     const { reqId, op, flags, payload } = req
     const hub = this.opts.publicWorlds
     if (!hub) {
-      this.enqueue({ reqId, op, status: IO_STATUS_DENIED })
+      this.enqueue({ reqId, op, status: IO_STATUS_DENIED }, epoch)
       return
     }
     if (op === IO_OP_PUBLIC_WORLD_PUBLISH) {
       const parsed = parsePublicWorldPublishRequest(flags, payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const resPayload = await hub.publish(parsed)
-      if (this.disposed) return
-      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: resPayload })
+      if (this.disposed || epoch !== this.epoch) return
+      this.enqueue({ reqId, op, status: IO_STATUS_OK, payload: resPayload }, epoch)
     } else if (op === IO_OP_PUBLIC_WORLD_READ) {
       const parsed = parsePublicWorldReadRequest(flags, payload)
       if (!parsed) {
-        this.enqueue({ reqId, op, status: IO_STATUS_INVALID })
+        this.enqueue({ reqId, op, status: IO_STATUS_INVALID }, epoch)
         return
       }
       const res = await hub.read(parsed, Boolean(this.opts.getPermissions().socialGraph))
-      if (this.disposed) return
+      if (this.disposed || epoch !== this.epoch) return
       const status =
         res.status === 'ok'
           ? IO_STATUS_OK
           : res.status === 'denied'
             ? IO_STATUS_DENIED
             : IO_STATUS_NOT_FOUND
-      this.enqueue({ reqId, op, status, payload: res.payload })
+      this.enqueue({ reqId, op, status, payload: res.payload }, epoch)
     }
   }
 

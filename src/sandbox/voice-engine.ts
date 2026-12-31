@@ -359,7 +359,10 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     setMicConsumerSignal('voice', 0, false)
   }
 
+  let outboundGen = 0
+
   function teardownOutbound(releaseHardware: boolean) {
+    outboundGen++
     outboundStarting = false
     setLocalTalking(false)
     resetSignalMonitor(0)
@@ -538,6 +541,8 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
     if (micCtx && encoder) return true
     if (outboundStarting) return true
     outboundStarting = true
+    const gen = ++outboundGen
+    const stale = () => closed || !speakEnabled || gen !== outboundGen
     try {
       const baseConfig = { ...OPUS_CONFIG, bitrate: lowBandwidthMode ? VOICE_LOW_BITRATE : VOICE_BITRATE }
       const dtxConfig = {
@@ -561,6 +566,7 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         }
         encConfig = baseConfig
       }
+      if (stale()) return false
       const stream = await acquireMic('voice', {
         muted: false,
         talking: false,
@@ -571,13 +577,13 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         },
         onStreamChanged: handleMicStreamChanged,
       })
-      if (closed || !speakEnabled) {
-        releaseMic('voice')
+      if (stale()) {
+        if (!speakEnabled || closed) releaseMic('voice')
         return false
       }
       const { default: workletUrl } = await import('../live/media-pcm.js?worker&url')
-      if (closed || !speakEnabled) {
-        releaseMic('voice')
+      if (stale()) {
+        if (!speakEnabled || closed) releaseMic('voice')
         return false
       }
       let ctx: AudioContext
@@ -589,13 +595,19 @@ export function createSessionVoiceEngine(options: SessionVoiceEngineOptions): Se
         ctx = new AudioContext()
         src = ctx.createMediaStreamSource(stream)
       }
-      micCtx = ctx
-      micSource = src
       await ctx.audioWorklet.addModule(workletUrl)
-      if (closed || !speakEnabled) {
-        teardownOutbound(true)
+      if (stale()) {
+        try {
+          src.disconnect()
+        } catch {
+          /* ignore */
+        }
+        void ctx.close().catch(() => {})
+        if (!speakEnabled || closed) releaseMic('voice')
         return false
       }
+      micCtx = ctx
+      micSource = src
       encoder = new AudioEncoder({
         output(chunk) {
           if (closed || !speakEnabled) return

@@ -147,6 +147,7 @@ struct Item {
     lamp: bool,
     skinned: bool,
     lean: bool,
+    tangent: bool,
     mat_slot: u8,
 }
 
@@ -416,32 +417,41 @@ impl<'a> PassContext<'a> {
                     .and_then(Option::as_ref)
                     .or_else(|| mat_pipes.get(idx))
             });
-            let (mode, chosen_pipe, chosen_group) = if let Some(pair) = named_pair {
-                if first.skinned {
-                    if let Some(sp) = pair.skin.as_ref() {
-                        ((5u8, first.mat_slot), sp, skin_group.unwrap_or(group))
-                    } else if let Some(sp) = skin_pipeline {
-                        ((2u8, 0u8), sp, skin_group.unwrap_or(group))
+            let (mode, chosen_pipe, chosen_group) =
+                if let Some(pair) = named_pair.filter(|p| p.tangent == first.tangent) {
+                    if first.skinned {
+                        if let Some(sp) = pair.skin.as_ref() {
+                            ((5u8, first.mat_slot), sp, skin_group.unwrap_or(group))
+                        } else if !first.tangent
+                            && let Some(sp) = skin_pipeline
+                        {
+                            ((2u8, 0u8), sp, skin_group.unwrap_or(group))
+                        } else {
+                            i = end;
+                            continue;
+                        }
                     } else {
                         ((4u8, first.mat_slot), &pair.base, group)
                     }
+                } else if first.tangent {
+                    i = end;
+                    continue;
+                } else if first.skinned {
+                    if let Some(sp) = skin_pipeline {
+                        ((2u8, 0u8), sp, skin_group.unwrap_or(group))
+                    } else {
+                        i = end;
+                        continue;
+                    }
+                } else if first.lean && lean_pipeline.is_some() {
+                    ((3u8, 0u8), lean_pipeline.unwrap(), group)
                 } else {
-                    ((4u8, first.mat_slot), &pair.base, group)
-                }
-            } else if first.skinned && skin_pipeline.is_some() {
-                (
-                    (2u8, 0u8),
-                    skin_pipeline.unwrap(),
-                    skin_group.unwrap_or(group),
-                )
-            } else if !first.skinned && first.lean && lean_pipeline.is_some() {
-                ((3u8, 0u8), lean_pipeline.unwrap(), group)
-            } else {
-                ((1u8, 0u8), pipeline, group)
-            };
+                    ((1u8, 0u8), pipeline, group)
+                };
             while end < n
                 && items[end].id == first.id
                 && items[end].skinned == first.skinned
+                && items[end].tangent == first.tangent
                 && items[end].mat_slot == first.mat_slot
                 && (lean_pipeline.is_none() || first.mat_slot > 0 || items[end].lean == first.lean)
                 && (!textured
@@ -520,6 +530,10 @@ impl<'a> PassContext<'a> {
             if slot < 0 {
                 continue;
             }
+            let Some(mesh) = self.meshes.get(a.mesh_id as usize).and_then(Option::as_ref) else {
+                continue;
+            };
+            let tangent = mesh.flags & MESH_TANGENT != 0;
             let mat_idx = (a.mat_slot as usize).checked_sub(1);
             let named_pair = mat_idx.and_then(|mi| {
                 tier_mats
@@ -527,13 +541,16 @@ impl<'a> PassContext<'a> {
                     .and_then(Option::as_ref)
                     .or_else(|| mat_pipes.get(mi))
             });
-            let (mode, chosen_pipe) = if let Some(pair) = named_pair {
-                ((4u8, a.mat_slot), &pair.base)
-            } else if a.lean && lean_pipeline.is_some() {
-                ((3u8, 0u8), lean_pipeline.unwrap())
-            } else {
-                ((1u8, 0u8), pipeline)
-            };
+            let (mode, chosen_pipe) =
+                if let Some(pair) = named_pair.filter(|p| p.tangent == tangent) {
+                    ((4u8, a.mat_slot), &pair.base)
+                } else if tangent {
+                    continue;
+                } else if a.lean && lean_pipeline.is_some() {
+                    ((3u8, 0u8), lean_pipeline.unwrap())
+                } else {
+                    ((1u8, 0u8), pipeline)
+                };
             if active_mode != mode {
                 pass.set_pipeline(chosen_pipe);
                 pass.set_bind_group(0, group, &[]);
@@ -555,9 +572,6 @@ impl<'a> PassContext<'a> {
                     last_mat = Some(mat_key);
                 }
             }
-            let Some(mesh) = self.meshes.get(a.mesh_id as usize).and_then(Option::as_ref) else {
-                continue;
-            };
             if a.mesh_id != last_mesh {
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 if let Some(index) = &mesh.indices {
@@ -643,6 +657,7 @@ pub(super) struct Studio {
     indirect_world: Vec<usize>,
     indirect_alt_world: Vec<usize>,
     indirect_cutout: Vec<usize>,
+    indirect_mist: Vec<usize>,
     indirect_shadow: Vec<usize>,
     indirect_shadow_cutout: Vec<usize>,
     indirect_spot: Vec<usize>,
@@ -681,6 +696,35 @@ impl Studio {
         device: &gpu::Device,
         queue: &gpu::Queue,
         device_lost: &AtomicBool,
+        adapter_info: &gpu::AdapterInfo,
+        cache_dir: Option<&Path>,
+        hdr_rgb: gpu::TextureFormat,
+        output: gpu::TextureFormat,
+        shaders: GameShaders,
+        progress: &super::ShaderProgress,
+        cache: Option<&Mutex<Option<CachedPipelines>>>,
+    ) -> Option<Self> {
+        Self::new_with_lock(
+            device,
+            queue,
+            Arc::new(AtomicBool::new(device_lost.load(Ordering::Acquire))),
+            Arc::new(Mutex::new(())),
+            adapter_info,
+            cache_dir,
+            hdr_rgb,
+            output,
+            shaders,
+            progress,
+            cache,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_lock(
+        device: &gpu::Device,
+        queue: &gpu::Queue,
+        device_lost: Arc<AtomicBool>,
+        shader_lock: Arc<Mutex<()>>,
         adapter_info: &gpu::AdapterInfo,
         cache_dir: Option<&Path>,
         hdr_rgb: gpu::TextureFormat,
@@ -734,7 +778,8 @@ impl Studio {
         let built = Self::build(
             device,
             queue,
-            device_lost,
+            device_lost.clone(),
+            shader_lock,
             adapter_info,
             cache_dir,
             hdr_rgb,
@@ -822,7 +867,8 @@ impl Studio {
     fn build(
         device: &gpu::Device,
         queue: &gpu::Queue,
-        device_lost: &AtomicBool,
+        device_lost: Arc<AtomicBool>,
+        shader_lock: Arc<Mutex<()>>,
         adapter_info: &gpu::AdapterInfo,
         cache_dir: Option<&Path>,
         hdr_rgb: gpu::TextureFormat,
@@ -933,6 +979,7 @@ impl Studio {
             let built = StudioPipelines::build(
                 device,
                 device_lost,
+                shader_lock,
                 hdr_rgb,
                 output,
                 &shaders,
@@ -1034,6 +1081,7 @@ impl Studio {
             indirect_world: Vec::new(),
             indirect_alt_world: Vec::new(),
             indirect_cutout: Vec::new(),
+            indirect_mist: Vec::new(),
             indirect_shadow: Vec::new(),
             indirect_shadow_cutout: Vec::new(),
             indirect_spot: Vec::new(),
@@ -1603,6 +1651,7 @@ impl Studio {
         self.indirect_world.clear();
         self.indirect_alt_world.clear();
         self.indirect_cutout.clear();
+        self.indirect_mist.clear();
         self.indirect_shadow.clear();
         self.indirect_shadow_cutout.clear();
         self.indirect_spot.clear();
@@ -1726,12 +1775,23 @@ impl Studio {
                     shadow_indirect_slot: -1,
                 });
                 indirect_draw_slots += need_slots;
-                if self.pipes.solid_cutout.is_some() && (draw_cutout || mesh_cutout) {
-                    self.indirect_cutout.push(idx);
-                } else if self.pipes.alt_solid.is_some() && g_flags & DRAW_ALT_SOLID != 0 {
-                    self.indirect_alt_world.push(idx);
-                } else {
-                    self.indirect_world.push(idx);
+                let mat_stage = mat_slot
+                    .checked_sub(1)
+                    .and_then(|i| self.shaders.materials.get(i as usize))
+                    .map(|m| m.stage);
+                match mat_stage {
+                    Some(MaterialStage::Mist) => self.indirect_mist.push(idx),
+                    Some(MaterialStage::Cutout) => self.indirect_cutout.push(idx),
+                    Some(MaterialStage::Solid) => self.indirect_world.push(idx),
+                    None => {
+                        if self.pipes.solid_cutout.is_some() && (draw_cutout || mesh_cutout) {
+                            self.indirect_cutout.push(idx);
+                        } else if self.pipes.alt_solid.is_some() && g_flags & DRAW_ALT_SOLID != 0 {
+                            self.indirect_alt_world.push(idx);
+                        } else {
+                            self.indirect_world.push(idx);
+                        }
+                    }
                 }
                 if shadow_kind == 1 {
                     self.indirect_shadow.push(idx);
@@ -1838,6 +1898,7 @@ impl Studio {
                 lamp: flags & 32768 != 0,
                 skinned,
                 lean,
+                tangent,
                 mat_slot,
             };
             if overlay {
@@ -2582,7 +2643,9 @@ impl Studio {
             };
             let tier_pipes = self.pipes.tier_pipelines(device, tier_idx);
             let tp = tier_pipes.as_deref();
-            let solid_pipe = tp.map_or(&self.pipes.solid, |t| &t.solid);
+            let solid_pipe = tp
+                .and_then(|t| t.solid.as_ref())
+                .unwrap_or(&self.pipes.solid);
             let solid_lean_pipe = tp
                 .and_then(|t| t.solid_lean.as_ref())
                 .or(self.pipes.solid_lean.as_ref());
@@ -2604,7 +2667,9 @@ impl Studio {
             let skin_solid_cutout_pipe = tp
                 .and_then(|t| t.skin_solid_cutout.as_ref())
                 .or(self.pipes.skin_solid_cutout.as_ref());
-            let mist_pipe = tp.map_or(&self.pipes.mist, |t| &t.mist);
+            let mist_pipe = tp
+                .and_then(|t| t.mist.as_ref())
+                .unwrap_or(&self.pipes.mist);
             let mist_lean_pipe = tp
                 .and_then(|t| t.mist_lean.as_ref())
                 .or(self.pipes.mist_lean.as_ref());
@@ -2625,7 +2690,7 @@ impl Studio {
                     solid_cutout_pipe.unwrap_or(solid_pipe),
                     solid_cutout_lean_pipe,
                     &targets.world,
-                    skin_solid_cutout_pipe,
+                    skin_solid_cutout_pipe.or(skin_solid_pipe),
                     Some(&targets.world),
                     &self.world_cutout_list,
                     true,
@@ -2707,8 +2772,8 @@ impl Studio {
                         &self.indirect_active,
                         &self.indirect_alt_world,
                         true,
-                        &[],
-                        None,
+                        &self.pipes.materials,
+                        tier_mats,
                         false,
                     );
                 }
@@ -2722,7 +2787,7 @@ impl Studio {
                     solid_cutout_pipe.unwrap_or(solid_pipe),
                     solid_cutout_lean_pipe,
                     &targets.world,
-                    skin_solid_cutout_pipe,
+                    skin_solid_cutout_pipe.or(skin_solid_pipe),
                     Some(&targets.world),
                     &self.world_cutout_list,
                     true,
@@ -2784,17 +2849,37 @@ impl Studio {
                 &self.pipes.materials,
                 tier_mats,
             );
+            if let Some(ibuf) = indirect_buf
+                && !self.indirect_mist.is_empty()
+            {
+                ctx.draw_indirect_list(
+                    &mut pass,
+                    mist_pipe,
+                    mist_lean_pipe,
+                    &targets.world,
+                    ibuf,
+                    &self.indirect_active,
+                    &self.indirect_mist,
+                    true,
+                    &self.pipes.materials,
+                    tier_mats,
+                    false,
+                );
+            }
             if !self.overlay_list.is_empty() {
                 pass.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 0.02);
-                ctx.batch(
+                ctx.batch_materials(
                     &mut pass,
                     solid_pipe,
+                    solid_lean_pipe,
                     &targets.world,
                     skin_solid_pipe,
                     Some(&targets.world),
                     &self.overlay_list,
                     true,
                     false,
+                    &self.pipes.materials,
+                    tier_mats,
                 );
             }
         }

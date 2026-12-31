@@ -269,41 +269,45 @@ unsafe extern "C" fn iris_redraw(window: *mut Window, width: u32, height: u32, s
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_status(window: *const Window, players_mode: u8) -> Text {
-    let player = &unsafe { &*window }.player;
-    let game_update = player.game_update();
-    let status = match player.status() {
-        Some(s) => {
-            let player_rows = match players_mode {
-                1 => Some(player.hud_players(3)),
-                2 => Some(player.players()),
-                _ => None,
-            };
-            json!({
-                "connected": s.connected,
-                "peers": s.peer_count,
-                "maxPlayers": s.max_players,
-                "access": s.access,
-                "listed": s.listed,
-                "world": s.world,
-                "worldMode": s.world_mode,
-                "invite": s.invite,
-                "detail": s.detail,
-                "rttMs": s.rtt_ms,
-                "direct": s.direct,
-                "role": s.role,
-                "roster": s.peers,
-                "speakingPeers": s.speaking_peers,
-                "chatSeq": s.chat_seq,
-                "playerRows": player_rows,
-                "gameUpdate": game_update,
-            })
-        }
-        None => match game_update {
-            Some(update) => json!({ "gameUpdate": update }),
-            None => Value::Null,
-        },
-    };
-    owned(status.to_string())
+    let result = guard(|| {
+        ensure!(!window.is_null(), "Missing game window");
+        let player = &unsafe { &*window }.player;
+        let game_update = player.game_update();
+        let status = match player.status() {
+            Some(s) => {
+                let player_rows = match players_mode {
+                    1 => Some(player.hud_players(3)),
+                    2 => Some(player.players()),
+                    _ => None,
+                };
+                json!({
+                    "connected": s.connected,
+                    "peers": s.peer_count,
+                    "maxPlayers": s.max_players,
+                    "access": s.access,
+                    "listed": s.listed,
+                    "world": s.world,
+                    "worldMode": s.world_mode,
+                    "invite": s.invite,
+                    "detail": s.detail,
+                    "rttMs": s.rtt_ms,
+                    "direct": s.direct,
+                    "role": s.role,
+                    "roster": s.peers,
+                    "speakingPeers": s.speaking_peers,
+                    "chatSeq": s.chat_seq,
+                    "playerRows": player_rows,
+                    "gameUpdate": game_update,
+                })
+            }
+            None => match game_update {
+                Some(update) => json!({ "gameUpdate": update }),
+                None => Value::Null,
+            },
+        };
+        Ok(status)
+    });
+    owned(result.unwrap_or(Value::Null).to_string())
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn iris_chat_messages(window: *const Window) -> Text {

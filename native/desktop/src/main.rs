@@ -483,7 +483,7 @@ fn open_web_url(url: &str) -> Result<()> {
 
 impl Game {
     fn wants_pointer_lock(&self) -> bool {
-        self.capture && self.step_flags & 2 != 0
+        self.capture && self.step_flags & 2 != 0 && !self.wants_text_input()
     }
     fn wants_text_input(&self) -> bool {
         self.step_flags & 64 != 0
@@ -1254,8 +1254,32 @@ fn menu_event(
                 }
                 Key::S => Some(Hit::Sound),
                 Key::P => Some(Hit::Peers),
-                Key::Minus | Key::Left => Some(Hit::SensitivityDown),
-                Key::Equals | Key::Right => Some(Hit::SensitivityUp),
+                Key::Minus | Key::Left
+                    if lib.settings_tab == SettingsTab::Games
+                        && !keymod.intersects(
+                            Mod::LALTMOD
+                                | Mod::RALTMOD
+                                | Mod::LCTRLMOD
+                                | Mod::RCTRLMOD
+                                | Mod::LGUIMOD
+                                | Mod::RGUIMOD,
+                        ) =>
+                {
+                    Some(Hit::SensitivityDown)
+                }
+                Key::Equals | Key::Right
+                    if lib.settings_tab == SettingsTab::Games
+                        && !keymod.intersects(
+                            Mod::LALTMOD
+                                | Mod::RALTMOD
+                                | Mod::LCTRLMOD
+                                | Mod::RCTRLMOD
+                                | Mod::LGUIMOD
+                                | Mod::RGUIMOD,
+                        ) =>
+                {
+                    Some(Hit::SensitivityUp)
+                }
                 Key::V
                     if keymod.intersects(
                         Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD,
@@ -2008,6 +2032,7 @@ fn main() -> Result<()> {
                     ..
                 } if chat.opened()
                     && game.is_some()
+                    && !docked
                     && keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD) =>
                 {
                     chat.close();
@@ -2023,7 +2048,7 @@ fn main() -> Result<()> {
                         chat.event(&mut lib, &e, window.size(), &video);
                         if !chat.opened() {
                             lib.settings.friends.focus(None);
-                            if game.is_some() {
+                            if game.is_some() && !docked {
                                 text.stop(&window);
                             }
                         }
@@ -2035,7 +2060,10 @@ fn main() -> Result<()> {
                     repeat: false,
                     ..
                 } if focused && visible && !lib.options && lib.lobby.is_none() => {
-                    if let Some(g) = game.as_mut() {
+                    voice.set_ptt_held(false);
+                    if !docked
+                        && let Some(g) = game.as_mut()
+                    {
                         g.overlay(Page::Menu);
                         mouse.set_relative_mouse_mode(&window, false);
                         text.start(&window);
@@ -2061,6 +2089,7 @@ fn main() -> Result<()> {
                             ..
                         } = e
                             && in_session
+                            && !g.wants_text_input()
                             && (voice.is_capturing() || lib.settings.prefs.voice_speak)
                             && lib.settings.prefs.mic_mode != "open"
                             && !keymod.intersects(
@@ -2084,6 +2113,7 @@ fn main() -> Result<()> {
                             ..
                         } = e
                             && in_session
+                            && !g.wants_text_input()
                             && (!g.capture || g.wants_pointer_lock())
                             && !keymod.intersects(
                                 Mod::LSHIFTMOD
@@ -2157,6 +2187,15 @@ fn main() -> Result<()> {
                                 Action::Quit => {
                                     g.player.cancel();
                                     leave = true;
+                                }
+                                Action::ToggleSharingPause => {
+                                    let paused =
+                                        iris_games::store::bandwidth::toggle_sharing_paused();
+                                    g.ui.toast(if paused {
+                                        "Paused peer sharing."
+                                    } else {
+                                        "Resumed peer sharing."
+                                    });
                                 }
                                 Action::Page(page) => {
                                     voice.set_ptt_held(false);
@@ -2523,6 +2562,12 @@ fn main() -> Result<()> {
                                     docked = false;
                                     lib.pause_listing_watch();
                                     text.stop(&window);
+                                    if cursor_is_hand {
+                                        cursor_is_hand = false;
+                                        if let Some(c) = arrow_cursor.as_ref() {
+                                            c.set();
+                                        }
+                                    }
                                     window.set_title(&format!(
                                         "{}   ·   Shift+Tab   Game menu",
                                         g.title
@@ -2558,9 +2603,18 @@ fn main() -> Result<()> {
                             _ => {}
                         }
                     }
+                    let prev_muted = lib.settings.prefs.muted;
                     match menu_event(&mut lib, &layout, &mut pending_start, &e, &video) {
                         Ok(next) => launch = next,
                         Err(err) => lib.notice = err.to_string(),
+                    }
+                    if lib.settings.prefs.muted != prev_muted
+                        && let Some(g) = game.as_mut()
+                    {
+                        if lib.settings.prefs.muted {
+                            g.audio = None;
+                        }
+                        g.start_audio = !lib.settings.prefs.muted;
                     }
                 }
                 _ => {}
@@ -2685,6 +2739,9 @@ fn main() -> Result<()> {
                                     old.player.deactivate_host_autostart();
                                     let _ = old.player.save();
                                 }
+                                mouse.set_relative_mouse_mode(&window, false);
+                                text.start(&window);
+                                window.set_title("Iris Games")?;
                                 presenter.renderer().clear_game();
                             }
                             Err(err) => {
@@ -2848,6 +2905,12 @@ fn main() -> Result<()> {
                 chat.close();
                 lib.settings.friends.focus(None);
                 text.stop(&window);
+                if cursor_is_hand {
+                    cursor_is_hand = false;
+                    if let Some(c) = arrow_cursor.as_ref() {
+                        c.set();
+                    }
+                }
                 window.set_title(&format!("{}   ·   Shift+Tab   Game menu", existing.title))?;
                 redraw = true;
             } else {
@@ -2951,9 +3014,9 @@ fn main() -> Result<()> {
                         !active.ui.is_peer_muted(pkt.peer_id, pk, None, auto_mute)
                     })
                     .collect();
-                if !incoming.is_empty() {
-                    voice.receive_packets(incoming);
-                }
+                voice.receive_packets(incoming);
+            } else {
+                active.last_voice_state = None;
             }
             if let Some(s) = status.as_ref() {
                 active.observe(s, &mut lib, focused && visible, &mut panel);
@@ -3167,7 +3230,7 @@ fn main() -> Result<()> {
                     let update_snapshot = active.available_update.clone();
                     let show_floating_update = active.show_floating_update();
                     let updating = active.update_install.is_some();
-                    if active.ui.page == Page::Sessions {
+                    if active.ui.open() {
                         portraits = collect_portraits(
                             &lib,
                             &avatars_cache,
@@ -3200,7 +3263,7 @@ fn main() -> Result<()> {
                             avatars: &portraits.textures,
                         },
                     );
-                    if active.ui.page != Page::Sessions {
+                    if !active.ui.open() {
                         portraits.seed_players(&active.ui.players, &avatars_cache);
                     }
                 }
@@ -3442,6 +3505,37 @@ fn main() -> Result<()> {
                 && docked
             {
                 let status = active.player.status();
+                let online = status.is_some();
+                voice.sync_session(&sdl, smoke, online, &lib.settings.prefs);
+                if online && !smoke {
+                    let voice_listen = lib.settings.prefs.voice_listen;
+                    let voice_speak_armed = lib.settings.prefs.voice_speak
+                        && (voice.is_capturing() || lib.settings.prefs.mic_mode != "open");
+                    if active.last_voice_state != Some((voice_listen, voice_speak_armed)) {
+                        active.last_voice_state = Some((voice_listen, voice_speak_armed));
+                        active.player.set_voice_listen(voice_listen);
+                        active.player.set_voice_speak_armed(voice_speak_armed);
+                    }
+                    for (bytes, seq, ts_ms) in voice.drain_outbound() {
+                        active.player.send_voice(&bytes, seq, ts_ms);
+                    }
+                    let auto_mute = lib.settings.prefs.auto_mute_overmuted;
+                    let incoming: Vec<_> = active
+                        .player
+                        .drain_voice()
+                        .into_iter()
+                        .filter(|pkt| {
+                            let pk = status
+                                .as_ref()
+                                .and_then(|s| s.peers.iter().find(|p| p.peer_id == pkt.peer_id))
+                                .and_then(|p| p.pubkey.as_deref());
+                            !active.ui.is_peer_muted(pkt.peer_id, pk, None, auto_mute)
+                        })
+                        .collect();
+                    voice.receive_packets(incoming);
+                } else {
+                    active.last_voice_state = None;
+                }
                 if let Some(s) = status.as_ref() {
                     active.observe(s, &mut lib, focused && visible, &mut panel);
                     if background_wait_ms(active.last.elapsed()) == 0 {
@@ -3455,7 +3549,7 @@ fn main() -> Result<()> {
                         } else {
                             last_dpr
                         };
-                        match active.step(
+                        let docked_err = match active.step(
                             step_size,
                             step_dpr,
                             false,
@@ -3472,22 +3566,35 @@ fn main() -> Result<()> {
                                 if !upload_frame.meshes.is_empty()
                                     || !upload_frame.textures.is_empty()
                                 {
-                                    if let Err(err) =
-                                        presenter.present(&mut events, upload_frame, 0, 0, step_dpr)
-                                    {
-                                        let _ = game.take();
-                                        docked = false;
-                                        lib.notice = format!("Game stopped. {err}");
-                                    } else {
-                                        upload_frame.recycle_uploads();
+                                    match presenter.present(
+                                        &mut events,
+                                        upload_frame,
+                                        0,
+                                        0,
+                                        step_dpr,
+                                    ) {
+                                        Ok(()) => {
+                                            upload_frame.recycle_uploads();
+                                            None
+                                        }
+                                        Err(err) => Some(err),
                                     }
+                                } else {
+                                    None
                                 }
                             }
-                            Err(err) => {
-                                let _ = game.take();
-                                docked = false;
-                                lib.notice = format!("Game stopped. {err}");
+                            Err(err) => Some(err),
+                        };
+                        if let Some(err) = docked_err {
+                            voice.stop_all();
+                            if let Some(mut stopped) = game.take() {
+                                stopped.audio = None;
+                                stopped.player.deactivate_host_autostart();
+                                let _ = stopped.player.save();
                             }
+                            docked = false;
+                            presenter.renderer().clear_game();
+                            lib.notice = format!("Game stopped. {err}");
                         }
                         redraw = true;
                     }

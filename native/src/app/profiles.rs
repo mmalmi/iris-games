@@ -67,7 +67,10 @@ impl Profiles {
                     self.names.extend(found);
                     self.pending.clear();
                 }
-                Err(mpsc::error::TryRecvError::Disconnected) => self.pending.clear(),
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.worker = None;
+                    self.pending.clear();
+                }
                 Err(_) => {}
             }
         }
@@ -87,16 +90,34 @@ impl Profiles {
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
             self.last = Some(Instant::now());
-            self.seen.extend(&missing);
-            if self.worker.is_none() {
-                self.worker = root.and_then(Worker::start);
-            }
-            if self
-                .worker
-                .as_ref()
-                .is_some_and(|w| w.tx.try_send(missing.clone()).is_ok())
-            {
-                self.pending.extend(missing);
+            if root.is_none() {
+                self.seen.extend(&missing);
+            } else {
+                if self.worker.is_none() {
+                    self.worker = root.and_then(Worker::start);
+                }
+                let send_res = self
+                    .worker
+                    .as_ref()
+                    .map(|w| w.tx.try_send(missing.clone()));
+                match send_res {
+                    Some(Ok(())) => {
+                        self.seen.extend(&missing);
+                        self.pending.extend(missing);
+                    }
+                    Some(Err(mpsc::error::TrySendError::Closed(_))) => {
+                        self.worker = root.and_then(Worker::start);
+                        if self
+                            .worker
+                            .as_ref()
+                            .is_some_and(|w| w.tx.try_send(missing.clone()).is_ok())
+                        {
+                            self.seen.extend(&missing);
+                            self.pending.extend(missing);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let mut out = vec![1, keys.len() as u8];

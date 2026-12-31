@@ -63,11 +63,17 @@ fn referenced(names: &Names) -> BTreeSet<Hash> {
 #[derive(Default)]
 pub(super) struct Bucket {
     names: Option<Names>,
+    loaded_path: Option<PathBuf>,
 }
 
 impl Bucket {
+    pub fn reset(&mut self) {
+        self.names = None;
+        self.loaded_path = None;
+    }
+
     pub fn load(&mut self, path: &Path, blobs: &mut Blobs, used: &mut usize) -> Result<()> {
-        if self.names.is_some() {
+        if self.names.is_some() && self.loaded_path.as_deref() == Some(path) {
             return Ok(());
         }
         let names = read_names(path)?;
@@ -89,6 +95,7 @@ impl Bucket {
         *blobs = loaded;
         *used = size;
         self.names = Some(names);
+        self.loaded_path = Some(path.to_path_buf());
         Ok(())
     }
 

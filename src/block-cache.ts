@@ -42,7 +42,7 @@ function emptyTotals() {
   return { hash: TOTALS, bytes: 0, count: 0 }
 }
 
-function openCacheDb(dbName: string): Promise<IDBDatabase> {
+function openCacheDb(dbName: string, onClose?: () => void): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(dbName, 2)
     let blocked = false
@@ -82,7 +82,11 @@ function openCacheDb(dbName: string): Promise<IDBDatabase> {
     }
     req.onsuccess = () => {
       const db = req.result
-      db.onversionchange = () => db.close()
+      db.onversionchange = () => {
+        onClose?.()
+        db.close()
+      }
+      db.onclose = () => onClose?.()
       if (blocked) db.close()
       else resolve(db)
     }
@@ -135,7 +139,16 @@ export class BoundedBlockStore implements Store {
 
   private getDb(): Promise<IDBDatabase | null> {
     if (!this.useIndexedDb) return Promise.resolve(null)
-    return (this.idbPromise ??= openCacheDb(this.dbName).catch(() => null))
+    if (!this.idbPromise) {
+      const promise = openCacheDb(this.dbName, () => {
+        if (this.idbPromise === promise) this.idbPromise = undefined
+      }).catch(() => {
+        if (this.idbPromise === promise) this.idbPromise = undefined
+        return null
+      })
+      this.idbPromise = promise
+    }
+    return this.idbPromise
   }
 
   private getRam(key: string): Uint8Array | null {

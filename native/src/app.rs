@@ -238,8 +238,17 @@ fn push_io_response(
     op: u16,
     payload: &[u8],
 ) {
+    if cap < 12 {
+        return;
+    }
     let total = (12 + payload.len()).next_multiple_of(4);
-    if out.len() + total > cap {
+    if total > cap {
+        // Single reply exceeds the guest's io_in buffer: emit a 12-byte QUOTA header instead
+        // of silently dropping the request and deadlocking the guest.
+        out.extend_from_slice(&req_id.to_le_bytes());
+        out.extend_from_slice(&IO_STATUS_QUOTA.to_le_bytes());
+        out.extend_from_slice(&op.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
         return;
     }
     out.extend_from_slice(&req_id.to_le_bytes());
@@ -248,6 +257,27 @@ fn push_io_response(
     out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     out.extend_from_slice(payload);
     out.resize(out.len() + (total - 12 - payload.len()), 0);
+}
+
+fn copy_dir_files(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ft.is_dir() {
+            copy_dir_files(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 fn settings_request(path: &Path, op: u16, flags: &[u8], payload: &[u8]) -> (u16, Vec<u8>) {
@@ -439,6 +469,7 @@ pub struct Player {
     extra_storage_bytes: usize,
     retained: roots::Bucket,
     world_tree: WorldTreeStore,
+    ephemeral_world_tree: Option<tempfile::TempDir>,
     storage_write_sink: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
     permissions: GamePermissions,
     pub social_graph_requested: bool,
@@ -592,6 +623,10 @@ impl Player {
                 if let Some(ref s) = saved {
                     seed = s.seed;
                     resumed_host_save = true;
+                } else if lease.is_some() {
+                    let host_slot = format!("{package_id}-host");
+                    let _ = std::fs::remove_dir_all(saves.join("world-trees").join(&host_slot));
+                    let _ = std::fs::remove_dir_all(saves.join("extra").join(&host_slot));
                 }
                 let access = if mode == "host-open" {
                     Access::Open
@@ -675,6 +710,7 @@ impl Player {
             extra_storage_bytes: 0,
             retained: roots::Bucket::default(),
             world_tree: WorldTreeStore::default(),
+            ephemeral_world_tree: None,
             storage_write_sink: None,
             social_graph_requested: false,
             social_graph_enabled: true,
@@ -754,6 +790,16 @@ impl Player {
             self.resumed_host_save = true;
         }
         self.host_lease = lease;
+        // Carry the live solo World Tree into the hosted slot so promoting a solo session
+        // to live hosting keeps existing world files readable instead of seeing an empty tree.
+        let host_slot = format!("{}-host", self.package_id);
+        let solo_wt = self.saves_dir.join("world-trees").join(&self.solo_id);
+        let host_wt = self.saves_dir.join("world-trees").join(&host_slot);
+        if solo_wt.is_dir() {
+            let _ = std::fs::remove_dir_all(&host_wt);
+            let _ = copy_dir_files(&solo_wt, &host_wt);
+            self.world_tree = WorldTreeStore::default();
+        }
         self.permissions.networking = true;
         self.network = Some(session);
         let _ = self.save();
@@ -790,6 +836,13 @@ impl Player {
     fn clear_host_persistence(&mut self) {
         if self.host_lease.is_some() || self.host_record.is_some() {
             host_session::clear(&self.saves_dir, &self.package_id);
+            let host_slot = format!("{}-host", self.package_id);
+            let _ = std::fs::remove_dir_all(self.saves_dir.join("world-trees").join(&host_slot));
+            let _ = std::fs::remove_dir_all(self.saves_dir.join("extra").join(&host_slot));
+            self.world_tree = WorldTreeStore::default();
+            self.retained.reset();
+            self.extra_storage.clear();
+            self.extra_storage_bytes = 0;
             self.host_record = None;
             self.host_lease = None;
             self.resumed_host_save = false;
@@ -1096,12 +1149,22 @@ impl Player {
             let flags = &io_out[off + 6..off + 8];
             let payload = &io_out[off + 12..off + 12 + len];
             off += (12 + len).next_multiple_of(4);
-            let slot = if self.network.is_some() {
-                &self.package_id
+            let net_status = self.network.as_ref().map(Session::status);
+            let role = net_status.as_ref().map_or(0, |s| s.role);
+            let is_world = net_status.as_ref().is_some_and(|s| s.world);
+            // Only solo (role 0) and dedicated hosted rooms (role 1, !world) use persistent
+            // on-disk extra storage; guests (role 2) and elected #world= sessions stay isolated.
+            let persistent_storage_path = if role == 0 {
+                Some(self.saves_dir.join("extra").join(&self.solo_id))
+            } else if role == 1 && !is_world {
+                Some(
+                    self.saves_dir
+                        .join("extra")
+                        .join(format!("{}-host", self.package_id)),
+                )
             } else {
-                &self.solo_id
+                None
             };
-            let storage_path = self.saves_dir.join("extra").join(slot);
             let permitted = match op {
                 IO_OP_STORAGE_READ | IO_OP_RESOLVE => self.permissions.storage_read,
                 IO_OP_STORAGE_WRITE | IO_OP_RETAIN | IO_OP_RELEASE => {
@@ -1112,10 +1175,11 @@ impl Player {
             };
             if permitted
                 && self.storage_write_sink.is_none()
+                && let Some(storage_path) = persistent_storage_path.as_deref()
                 && self
                     .retained
                     .load(
-                        &storage_path,
+                        storage_path,
                         &mut self.extra_storage,
                         &mut self.extra_storage_bytes,
                     )
@@ -1148,7 +1212,7 @@ impl Player {
                             if keys.iter().all(|k| snapshot.members.contains(k)) {
                                 let bytes =
                                     self.profiles.read(self.lazy_assets.root.as_deref(), &keys);
-                                if responses.len() + 12 + bytes.len().next_multiple_of(4) <= cap {
+                                if (12 + bytes.len()).next_multiple_of(4) <= cap {
                                     (IO_STATUS_OK, bytes)
                                 } else {
                                     (IO_STATUS_QUOTA, Vec::new())
@@ -1191,11 +1255,7 @@ impl Player {
                                         let end = bytes.len().min(offset.saturating_add(PAGE));
                                         if offset >= end {
                                             (IO_STATUS_INVALID, &[][..])
-                                        } else if responses.len()
-                                            + 12
-                                            + (end - offset).next_multiple_of(4)
-                                            > cap
-                                        {
+                                        } else if (12 + (end - offset)).next_multiple_of(4) > cap {
                                             (IO_STATUS_QUOTA, &[][..])
                                         } else {
                                             (IO_STATUS_OK, &bytes[offset..end])
@@ -1301,16 +1361,18 @@ impl Player {
                 IO_OP_RETAIN | IO_OP_RELEASE | IO_OP_RESOLVE => {
                     let (status, hash) = if !permitted || self.storage_write_sink.is_some() {
                         (IO_STATUS_DENIED, None)
-                    } else {
+                    } else if let Some(storage_path) = persistent_storage_path.as_deref() {
                         self.retained
                             .request(
-                                &storage_path,
+                                storage_path,
                                 &mut self.extra_storage,
                                 &mut self.extra_storage_bytes,
                                 op,
                                 payload,
                             )
                             .unwrap_or((IO_STATUS_ERROR, None))
+                    } else {
+                        (IO_STATUS_DENIED, None)
                     };
                     push_io_response(
                         &mut responses,
@@ -1390,18 +1452,31 @@ impl Player {
                     push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, &hash);
                 }
                 IO_OP_WORLD_LIST | IO_OP_WORLD_READ | IO_OP_WORLD_WRITE | IO_OP_WORLD_DELETE => {
-                    let slot = if self.network.is_some() {
-                        format!("{}-host", self.package_id)
+                    let dir = if role == 0 {
+                        Some(self.saves_dir.join("world-trees").join(&self.solo_id))
+                    } else if role == 1 && !is_world {
+                        Some(
+                            self.saves_dir
+                                .join("world-trees")
+                                .join(format!("{}-host", self.package_id)),
+                        )
                     } else {
-                        self.solo_id.clone()
+                        if self.ephemeral_world_tree.is_none() {
+                            self.ephemeral_world_tree = tempfile::tempdir().ok();
+                        }
+                        self.ephemeral_world_tree
+                            .as_ref()
+                            .map(|d| d.path().to_path_buf())
                     };
-                    let dir = self.saves_dir.join("world-trees").join(slot);
-                    let writable = self.network.as_ref().is_none_or(|n| n.status().role != 2);
-                    let max_reply = cap.saturating_sub(responses.len() + 12);
-                    let (status, data) = self
-                        .world_tree
-                        .handle(&dir, writable, op, flags, payload, max_reply)
-                        .unwrap_or((IO_STATUS_ERROR, Vec::new()));
+                    let writable = role != 2;
+                    let max_reply = cap.saturating_sub(12);
+                    let (status, data) = match dir {
+                        Some(path) => self
+                            .world_tree
+                            .handle(&path, writable, op, flags, payload, max_reply)
+                            .unwrap_or((IO_STATUS_ERROR, Vec::new())),
+                        None => (IO_STATUS_ERROR, Vec::new()),
+                    };
                     push_io_response(&mut responses, cap, req_id, status, op, &data);
                 }
                 _ => {

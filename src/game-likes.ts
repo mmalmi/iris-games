@@ -275,6 +275,14 @@ function recomputeAndEmit() {
 function ensureDirectorySubscription() {
   if (dirSubscribed) return
   dirSubscribed = true
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && watchedRefCounts.size > 0) {
+        if (!likesSub) scheduleLikeWatch()
+        if (!deletionsSub) scheduleDeletionWatch()
+      }
+    })
+  }
   let lastGraphVersion = -1
   let lastViewer: string | null | undefined = undefined
   publisherDirectory.subscribe((dir) => {

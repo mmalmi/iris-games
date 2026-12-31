@@ -117,7 +117,7 @@ export function formatSaveHash(nhash: string): string {
   return '#save=' + nhash
 }
 
-function openHashtreeDb(): Promise<IDBDatabase> {
+function openHashtreeDb(onClose?: () => void): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, 1)
     req.onupgradeneeded = () => {
@@ -125,7 +125,15 @@ function openHashtreeDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(BLOCKS_STORE)) db.createObjectStore(BLOCKS_STORE)
       if (!db.objectStoreNames.contains(ROOTS_STORE)) db.createObjectStore(ROOTS_STORE)
     }
-    req.onsuccess = () => resolve(req.result)
+    req.onsuccess = () => {
+      const db = req.result
+      db.onversionchange = () => {
+        onClose?.()
+        db.close()
+      }
+      db.onclose = () => onClose?.()
+      resolve(db)
+    }
     req.onerror = () => reject(req.error)
   })
 }
@@ -135,7 +143,16 @@ export class IdbStore implements Store {
   private dbPromise?: Promise<IDBDatabase>
 
   private db() {
-    return (this.dbPromise ??= openHashtreeDb())
+    if (!this.dbPromise) {
+      const promise = openHashtreeDb(() => {
+        if (this.dbPromise === promise) this.dbPromise = undefined
+      }).catch((err) => {
+        if (this.dbPromise === promise) this.dbPromise = undefined
+        throw err
+      })
+      this.dbPromise = promise
+    }
+    return this.dbPromise
   }
 
   async put(hash: Hash, data: Uint8Array): Promise<boolean> {
@@ -151,6 +168,7 @@ export class IdbStore implements Store {
         if (!existed) store.put(new Uint8Array(data), key)
       }
       tx.oncomplete = () => resolve(!existed)
+      tx.onabort = () => reject(tx.error ?? Error('IndexedDB transaction aborted.'))
       tx.onerror = () => reject(tx.error)
     })
   }
@@ -184,6 +202,7 @@ export class IdbStore implements Store {
       const tx = db.transaction(BLOCKS_STORE, 'readwrite')
       tx.objectStore(BLOCKS_STORE).delete(key)
       tx.oncomplete = () => resolve(true)
+      tx.onabort = () => reject(tx.error ?? Error('IndexedDB transaction aborted.'))
       tx.onerror = () => reject(tx.error)
     })
   }
@@ -330,7 +349,7 @@ export class HashtreeSaveStorage {
       blocks: committed.newBlocks,
       retained: committed.retainedHashes,
     })
-    await session.acknowledgeCommitted(committed.deltaHashes, committed.generation)
+    await session.acknowledgeCommitted(committed.deltaHashes, committed.generation, committed.newBlocks.keys())
     return {
       nhash: committed.nhash,
       cid: committed.cid,
@@ -516,7 +535,15 @@ export class HashtreeSaveStorage {
     knownHashes?: Set<string>,
   ): Promise<SaveRecord> {
     const record = await this.saveWorldTree(slot, session, coreBytes, signer.pubkey)
-    return this.publishRecordToBlossom(slot, record, this.local, signer, remote, knownHashes)
+    return this.publishRecordToBlossom(
+      slot,
+      record,
+      this.local,
+      signer,
+      remote,
+      knownHashes,
+      session.getRemoteStore(),
+    )
   }
 
   private async publishRecordToBlossom(
@@ -526,6 +553,7 @@ export class HashtreeSaveStorage {
     signer: SaveSigner,
     remote?: Store,
     knownHashes?: Set<string>,
+    fallbackStore?: Store,
   ): Promise<SaveRecord> {
     const confirmedServers = new Set<string>()
     const targetRemote =
@@ -537,7 +565,7 @@ export class HashtreeSaveStorage {
           }
         },
       }))
-    await pushTreeDiff(sourceStore, record.cid, targetRemote, knownHashes)
+    await pushTreeDiff(sourceStore, record.cid, targetRemote, knownHashes, 4, fallbackStore)
     if (confirmedServers.size > 0) {
       record.blossomServers = [...confirmedServers]
     }
@@ -670,7 +698,41 @@ export class HashtreeSaveStorage {
       title: options.title,
       saveFormat: options.saveFormat,
     })
-    return this.publishRecordWithDeviceKey(slot, record, this.local, deviceSession, options)
+    return this.publishRecordWithDeviceKey(
+      slot,
+      record,
+      this.local,
+      deviceSession,
+      options,
+      session.getRemoteStore(),
+    )
+  }
+
+  /**
+   * Publish an already-committed local `SaveRecord` via Device Key without re-running
+   * local persistence (safe for background sync after `save` / `saveWorldTree`).
+   */
+  publishSavedRecordWithDeviceKey(
+    slot: string,
+    record: SaveRecord,
+    deviceSession: DeviceKeySession,
+    options: {
+      remote?: Store
+      knownHashes?: Set<string>
+      transport?: DeviceKeyRelayTransport
+      storage?: PermissionStorage | null
+      fallbackStore?: Store
+    } = {},
+  ): Promise<SaveRecord> {
+    const sourceStore = record.worldTree ? this.local : record.staged
+    return this.publishRecordWithDeviceKey(
+      slot,
+      record,
+      sourceStore,
+      deviceSession,
+      options,
+      options.fallbackStore,
+    )
   }
 
   private async publishRecordWithDeviceKey(
@@ -684,6 +746,7 @@ export class HashtreeSaveStorage {
       transport?: DeviceKeyRelayTransport
       storage?: PermissionStorage | null
     },
+    fallbackStore?: Store,
   ): Promise<SaveRecord> {
     const appSigner = createDeviceAppSigner(deviceSession)
     const confirmedServers = new Set<string>()
@@ -697,7 +760,7 @@ export class HashtreeSaveStorage {
           }
         },
       }))
-    await pushTreeDiff(sourceStore, record.cid, targetRemote, options.knownHashes)
+    await pushTreeDiff(sourceStore, record.cid, targetRemote, options.knownHashes, 4, fallbackStore)
     if (confirmedServers.size > 0) {
       record.blossomServers = [...confirmedServers]
     }
@@ -1119,7 +1182,7 @@ async function mergeConcurrentWorldTrees(
   const tree = new HashTree({ store: overlay, chunkSize: SAVE_CHUNK_SIZE, compress: true })
   const mergedEntries = new Map<string, DirEntry>()
 
-  // Walk in ascending priority so newer/higher-priority heads win only on exact path collisions,
+  // Walk in ascending priority so newer/higher-priority heads win on exact or file-vs-dir path collisions,
   // while non-conflicting files added on ANY concurrent device are preserved!
   const orderedAsc = [...heads].reverse()
   for (const item of orderedAsc) {
@@ -1132,6 +1195,13 @@ async function mergeConcurrentWorldTrees(
         if (entry.type === LinkType.Dir) {
           await walk(entry.cid, full, depth + 1)
         } else if (isValidWorldFilePath(full)) {
+          // Drop any lower-priority ancestor file or descendant file that conflicts with `full`.
+          const childPrefix = `${full}/`
+          for (const existing of Array.from(mergedEntries.keys())) {
+            if (existing.startsWith(childPrefix) || full.startsWith(`${existing}/`)) {
+              mergedEntries.delete(existing)
+            }
+          }
           mergedEntries.set(full, {
             name: entry.name,
             cid: entry.cid,

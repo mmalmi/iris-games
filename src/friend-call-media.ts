@@ -106,6 +106,7 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
   }
 
   // Outbound video
+  let camGen = 0
   let camStop: (() => void) | undefined
   let camStream: MediaStream | undefined
   let camVideo: HTMLVideoElement | undefined
@@ -140,6 +141,7 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
   }
 
   function stopCameraPipeline() {
+    camGen++
     if (camVideo) {
       camVideo.pause()
       camVideo.srcObject = null
@@ -226,14 +228,14 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
           return false
         }
         micAcquired = true
-        micMuted = false
+        setMicConsumerMuted('call', micMuted)
         if (!mixer) {
           mixer = createAudioMixerTap((chunk) => publish(1, chunk), {
             bitrate: CALL_AUDIO_BITRATE,
             onRms: handleMicRms,
           })
         }
-        mixer.setMic(stream, micLive)
+        mixer.setMic(stream, micLive && !micMuted)
         return true
       } catch (err) {
         options.onError?.(formatMediaError(err, 'microphone'))
@@ -263,19 +265,20 @@ export function createFriendCallMedia(options: FriendCallMediaOptions): FriendCa
         options.onError?.('Video calls need a browser with VP8 encoding.')
         return false
       }
+      const gen = ++camGen
       try {
         const acquired = await acquireCamera('call', 'call', () => {
           stopCameraPipeline()
           options.onCameraEnded?.()
         })
-        if (closed) {
+        if (closed || gen !== camGen) {
           acquired.stop()
           return false
         }
         const support = await VideoEncoder.isConfigSupported(callVideoProfile(480, 360))
-        if (!support.supported || closed) {
+        if (!support.supported || closed || gen !== camGen) {
           acquired.stop()
-          if (!closed) options.onError?.('Video calls need a browser with VP8 encoding.')
+          if (!closed && gen === camGen) options.onError?.('Video calls need a browser with VP8 encoding.')
           return false
         }
         camStream = acquired.stream

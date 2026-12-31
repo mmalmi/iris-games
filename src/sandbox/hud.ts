@@ -155,6 +155,13 @@ export class HudLayer {
     })
   }
 
+  delete(slot: number) {
+    const existing = this.sprites.get(slot)
+    if (!existing) return
+    if (isImageBitmap(existing.canvas)) existing.canvas.close()
+    this.sprites.delete(slot)
+  }
+
   /** The decoded pictures of the game's own files, by slot. */
   *bitmaps(): Iterable<[number, ImageBitmap]> {
     for (const [slot, sprite] of this.sprites) if (isImageBitmap(sprite.canvas)) yield [slot, sprite.canvas]

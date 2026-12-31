@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { HashTree, MemoryStore, nhashDecode, sha256, toHex } from '@hashtree/core'
+import { HashTree, LinkType, MemoryStore, nhashDecode, sha256, toHex } from '@hashtree/core'
 import { ReliableCodec, roomTag, type RawLink } from '../src/sandbox/net.ts'
 import {
   IO_OP_WORLD_DELETE,
@@ -11,6 +11,7 @@ import {
   IO_STATUS_INVALID,
   IO_STATUS_NOT_FOUND,
   IO_STATUS_OK,
+  IO_STATUS_QUOTA,
   MAX_IO_BYTES,
   MAX_IO_PAYLOAD,
   MAX_SAVE_BYTES,
@@ -518,5 +519,119 @@ describe('sharded Iris-Drive-compatible Hashtree saves and Merkle diff sync', ()
     assert.ok(MAX_IO_PAYLOAD > 0)
 
     hostIo.dispose()
+  })
+
+  it('preserves concurrent delta blocks across commit, diffs lazy remote trees, and avoids io_in head-of-line deadlock', async () => {
+    // 1. Concurrent write during commit: acknowledgeCommitted(deltaHashes, gen, persistedHashes) must retain new unpersisted blocks.
+    const baseStore = new MemoryStore()
+    const session = new WorldTreeSession(baseStore, { writable: true })
+    await session.writeChunk('cells/a.bin', 0, 4, new Uint8Array([1, 2, 3, 4]))
+    // Overwrite cells/a.bin before first commit so [1,2,3,4] becomes an unreachable hash in deltaHashes.
+    await session.writeChunk('cells/a.bin', 0, 4, new Uint8Array([9, 9, 9, 9]))
+    const committed = await session.commitCore(new Uint8Array([1]))
+    // Simulate IDB persisting committed.newBlocks while a concurrent write recreates [1,2,3,4] in cells/b.bin!
+    for (const [hex, bytes] of committed.newBlocks) {
+      await baseStore.put(Uint8Array.from(Buffer.from(hex, 'hex')), bytes)
+    }
+    await session.writeChunk('cells/b.bin', 0, 4, new Uint8Array([1, 2, 3, 4]))
+    await session.acknowledgeCommitted(committed.deltaHashes, committed.generation, committed.newBlocks.keys())
+    // Flush the second commit and verify the recreated [1,2,3,4] block is still intact and readable!
+    const committed2 = await session.commitCore(new Uint8Array([2]))
+    assert.ok(committed2.newBlocks.size > 0)
+    const readBack = await session.read('cells/b.bin', 0, 4)
+    assert.deepEqual(readBack?.data, new Uint8Array([1, 2, 3, 4]))
+
+    // 2. pushTreeDiff succeeds when an unmodified subtree is missing locally but present on remote/fallback.
+    const remoteStore = new MemoryStore()
+    const remoteTree = new HashTree({ store: remoteStore })
+    const { cid: subFile } = await remoteTree.putFile(new Uint8Array([9, 8, 7, 6]))
+    const { cid: remoteDir } = await remoteTree.putDirectory([
+      { name: 'keep.bin', cid: subFile, size: 4, type: LinkType.Blob },
+    ])
+    const localPartial = new MemoryStore()
+    // Put ONLY the root directory node and one new file into localPartial (missing remoteDir's children).
+    const localTree = new HashTree({ store: localPartial })
+    const { cid: newFile } = await localTree.putFile(new Uint8Array([4, 3, 2, 1]))
+    const { cid: nextRoot } = await localTree.putDirectory([
+      { name: 'remote_sub', cid: remoteDir, size: 4, type: LinkType.Dir },
+      { name: 'fresh.bin', cid: newFile, size: 4, type: LinkType.Blob },
+    ])
+    const pushed = await pushTreeDiff(localPartial, nextRoot, remoteStore, undefined, undefined, remoteStore)
+    assert.ok(pushed.uploaded >= 2)
+    assert.ok(await remoteStore.has(nextRoot.hash))
+
+    // 3. SandboxHostIo.drainIoIn downgrades oversized responses to IO_STATUS_QUOTA instead of deadlocking.
+    const bigSession = new WorldTreeSession(new MemoryStore(), { writable: true })
+    const payload = new Uint8Array(200).fill(0x41)
+    await bigSession.writeChunk('cells/big.bin', 0, payload.length, payload)
+    const hostIo = new SandboxHostIo({
+      gameId: 'quota-test',
+      eagerAssetCount: 0,
+      eagerBytes: 0,
+      lazyAssetPaths: [],
+      getPermissions: () => ({ ...DEFAULT_GAME_PERMISSIONS }),
+      requestPermission: async () => false,
+      deliverAsset: async () => false,
+      worldTree: bigSession,
+    })
+    const makeFrame = (reqId: number, op: number, body: Uint8Array) => {
+      const total = (12 + body.length + 3) & ~3
+      const out = new Uint8Array(total)
+      const dv = new DataView(out.buffer)
+      dv.setUint32(0, reqId, true)
+      dv.setUint16(4, op, true)
+      dv.setUint16(6, 0, true)
+      dv.setUint32(8, body.length, true)
+      out.set(body, 12)
+      return out
+    }
+    const f1 = makeFrame(10, IO_OP_WORLD_READ, encodeWorldReadRequest('cells/big.bin', 0, 200))
+    const f2 = makeFrame(11, IO_OP_WORLD_READ, encodeWorldReadRequest('cells/missing.bin', 0, 4))
+    const combined = new Uint8Array(f1.length + f2.length)
+    combined.set(f1, 0)
+    combined.set(f2, f1.length)
+    hostIo.handleIoOut(combined.buffer, false)
+    // Wait for async world-tree handlers to enqueue both responses.
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 5))
+      const drained = hostIo.drainIoIn(64)
+      if (drained) {
+        const dv = new DataView(drained)
+        assert.equal(dv.getUint32(0, true), 10)
+        assert.equal(dv.getUint16(4, true), IO_STATUS_QUOTA)
+        assert.equal(dv.getUint32(8, true), 0)
+        assert.equal(dv.getUint32(12, true), 11)
+        assert.equal(dv.getUint16(16, true), IO_STATUS_NOT_FOUND)
+        break
+      }
+      if (i === 39) assert.fail('Timed out waiting for drained QUOTA + NOT_FOUND responses')
+    }
+    // Reset clears queued responses cleanly.
+    hostIo.handleIoOut(f2.buffer.slice(0), false)
+    await new Promise((r) => setTimeout(r, 15))
+    hostIo.reset()
+    assert.equal(hostIo.drainIoIn(64), undefined)
+    hostIo.dispose()
+
+    // 4. ReliableCodec rejects malformed fragment metadata and stops ACKing past 128 pending messages.
+    const codec = new ReliableCodec()
+    const tag = roomTag('test-room')
+    const frag = (msgId: number, idx: number, total: number, channel = 0) => {
+      const b = new Uint8Array(10)
+      const v = new DataView(b.buffer)
+      v.setUint32(0, msgId, true)
+      v.setUint8(4, channel)
+      v.setUint16(5, idx, true)
+      v.setUint16(7, total, true)
+      b[9] = 0x42
+      return b
+    }
+    assert.ok(codec.onFrag(tag, 'peer-a', frag(1, 0, 2, 0), 1000))
+    assert.equal(codec.onFrag(tag, 'peer-a', frag(1, 1, 3, 0), 1000), undefined) // mismatched total
+    assert.equal(codec.onFrag(tag, 'peer-a', frag(1, 1, 2, 5), 1000), undefined) // mismatched channel
+    for (let id = 2; id <= 128; id++) {
+      assert.ok(codec.onFrag(tag, 'peer-a', frag(id, 0, 2, 0), 1000))
+    }
+    assert.equal(codec.onFrag(tag, 'peer-a', frag(129, 0, 2, 0), 1000), undefined) // cap reached: must not ACK dropped fragment
   })
 })

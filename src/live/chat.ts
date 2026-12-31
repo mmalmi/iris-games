@@ -240,7 +240,7 @@ export class LiveChat {
     if (
       this.tips.some(
         (existing) =>
-          existing.id === parsed.id ||
+          existing.id === 'tip:' + parsed.id ||
           (parsed.paymentHash && existing.paymentHash === parsed.paymentHash),
       )
     ) {

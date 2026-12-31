@@ -1004,7 +1004,11 @@
   let worldRev = 0
   let worldSyncNote = ''
   let worldAbort: AbortController | undefined
-  let worldSaveInFlight = false
+  let worldSavePromise: Promise<void> | undefined
+  let worldSaveQueued = false
+  let worldSaveQueuedRemote = false
+  let loadedExplicitSnapshot = false
+  let pendingHudOps: FramePacket['hudOps'] | undefined
   let seenRemoteCheckpoints = new Set<string>()
 
   $: if (account) {
@@ -1017,6 +1021,7 @@
       runtime &&
       !worldStore &&
       !pendingRestore &&
+      !loadedExplicitSnapshot &&
       netRole === ROLE_SOLO &&
       account.pubkey !== loadedSavePubkey &&
       !savedProgressThisBoot
@@ -1031,6 +1036,7 @@
             !saved ||
             worldStore ||
             pendingRestore ||
+            loadedExplicitSnapshot ||
             netRole !== ROLE_SOLO ||
             account?.pubkey !== targetPubkey ||
             loadedSavePubkey === targetPubkey ||
@@ -1643,8 +1649,14 @@
             remoteStore: saved.remoteStore,
             commit: () =>
               saved.worldTree && worldTreeSession
-                ? hashtreeSaves.saveWorldTree(slot, worldTreeSession, saved.bytes, pubkey, { title: bundle.spec.title })
-                : hashtreeSaves.save(slot, saved.bytes, pubkey, { title: bundle.spec.title }),
+                ? hashtreeSaves.saveWorldTree(slot, worldTreeSession, saved.bytes, pubkey, {
+                    title: bundle.spec.title,
+                    saveFormat: bundle.spec.saveFormat,
+                  })
+                : hashtreeSaves.save(slot, saved.bytes, pubkey, {
+                    title: bundle.spec.title,
+                    saveFormat: bundle.spec.saveFormat,
+                  }),
           }
         })
         closeSavesModal()
@@ -1729,7 +1741,14 @@
       checkSaveSize(file.size)
       await restoreSave(async (slot, pubkey) => {
         const bytes = new Uint8Array(await file.arrayBuffer())
-        return { bytes, commit: () => hashtreeSaves.save(slot, bytes, pubkey, { title: bundle.spec.title }) }
+        return {
+          bytes,
+          commit: () =>
+            hashtreeSaves.save(slot, bytes, pubkey, {
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            }),
+        }
       })
       saveMessage = 'Imported save file.'
       closeSavesModal()
@@ -1814,11 +1833,22 @@
   }
 
   async function updateKeyboardLock(): Promise<boolean> {
-    const isPaused = overlayFocused || modalPaused || Boolean(profileCardPubkey) || minimized
+    const isPaused =
+      overlayFocused ||
+      modalPaused ||
+      permissionsModalOpen ||
+      Boolean(activePromptKind) ||
+      Boolean(profileCardPubkey) ||
+      minimized
     const wantLock = shouldLockEscape({
       fullscreen,
       paused: isPaused,
-      modalOpen: netModalOpen || controlsModalOpen || savesModalOpen,
+      modalOpen:
+        netModalOpen ||
+        controlsModalOpen ||
+        savesModalOpen ||
+        permissionsModalOpen ||
+        Boolean(activePromptKind),
     })
     const seq = ++keyboardLockSeq
     const locked = await syncEscapeKeyboardLock(wantLock)
@@ -1861,6 +1891,10 @@
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
       shiftDownAt = -Infinity
       mouseDx = mouseDy = wheelY = 0
+      moveTouchId = lookTouchId = -1
+      touchMoveX = touchMoveY = touchStickX = touchStickY = 0
+      touchHeld.clear()
+      clearRtsTouch()
       gestures.reset()
       gestureDrag = false
       heldEscapeCodes.clear()
@@ -1881,7 +1915,9 @@
     if (!active) menuBehindPanel = false
     if (active) overlayFocused = false
     modalPaused = active
-    syncPauseSideEffects(active || overlayFocused || Boolean(profileCardPubkey))
+    syncPauseSideEffects(
+      active || overlayFocused || permissionsModalOpen || Boolean(activePromptKind) || Boolean(profileCardPubkey),
+    )
   }
 
   function openOverlay() {
@@ -1902,6 +1938,9 @@
 
   function closeAllOverlayModals(refocus = true) {
     finishPick()
+    finishUpload()
+    for (const prompt of promptQueue.splice(0)) prompt.resolve(false)
+    activePromptKind = null
     if (netModalOpen) {
       netModalOpen = false
       hostDialog?.close()
@@ -2684,85 +2723,105 @@
   }
 
   async function persistWorldCheckpoint(forceRemote = false) {
-    if (!runtime || !worldStore || !worldTarget || worldSaveInFlight || pendingRestore) return
-    const current = runtime
-    const store = worldStore
-    const pubkey = account?.pubkey
-    const stillCurrent = () => current === runtime && store === worldStore && pubkey === account?.pubkey
-    worldSaveInFlight = true
-    try {
-      const data = await current.requestSave()
-      const useTree = Boolean(worldTreeSession?.isActive())
-      if ((!data?.byteLength && !useTree) || !stillCurrent()) return
-      const coreBytes = data ?? new Uint8Array(0)
-      // Always persist personal local progress (position/inventory/hotbar) for this world.
-      if (useTree && worldTreeSession) {
-        await hashtreeSaves.saveWorldTree(saveSlotId(), worldTreeSession, coreBytes, pubkey, {
-          title: bundle.spec.title,
-          saveFormat: bundle.spec.saveFormat,
-        })
-      } else {
-        await hashtreeSaves.save(saveSlotId(), coreBytes, pubkey, {
-          title: bundle.spec.title,
-          saveFormat: bundle.spec.saveFormat,
-        })
-      }
-      if (!stillCurrent()) return
-      const shouldPublishShared =
-        (worldMode === 'mesh' && netRole === ROLE_MESH) ||
-        (worldMode === 'elected' && netRole === ROLE_HOST)
-      if (!shouldPublishShared) return
-      const dTag =
-        worldMode === 'mesh' && net instanceof SandboxMeshNet
-          ? 'crdt:' + net.writerTag
-          : 'world-head'
-      worldRev += 1
-      let signer: SaveSigner | undefined
-      if (account) {
+    if (!runtime || !worldStore || !worldTarget || pendingRestore) return
+    if (worldSavePromise) {
+      worldSaveQueued = true
+      worldSaveQueuedRemote = worldSaveQueuedRemote || forceRemote
+      await worldSavePromise
+      return
+    }
+    const run = (async () => {
+      let nextRemote = forceRemote
+      while (true) {
+        worldSaveQueued = false
+        worldSaveQueuedRemote = false
+        if (!runtime || !worldStore || !worldTarget || pendingRestore) return
+        const current = runtime
+        const store = worldStore
+        const pubkey = account?.pubkey
+        const stillCurrent = () =>
+          current === runtime && store === worldStore && pubkey === account?.pubkey && !pendingRestore
         try {
-          const existingDevice = loadDeviceKeySession(account.pubkey)
-          if (existingDevice) {
-            const app = createDeviceAppSigner(existingDevice)
-            signer = {
-              pubkey: app.pubkey,
-              signEvent: app.signEvent,
-              nip44Encrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
-              nip44Decrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
-            }
-          } else if (!account.method || account.method === 'nsec') {
-            // Only invoke the main signer silently when no browser popup is needed.
-            signer = await saveSigner()
+          const data = await current.requestSave()
+          const useTree = Boolean(worldTreeSession?.isActive())
+          if ((!data?.byteLength && !useTree) || !stillCurrent()) break
+          const coreBytes = data ?? new Uint8Array(0)
+          // Always persist personal local progress (position/inventory/hotbar) for this world.
+          if (useTree && worldTreeSession) {
+            await hashtreeSaves.saveWorldTree(saveSlotId(), worldTreeSession, coreBytes, pubkey, {
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
+          } else {
+            await hashtreeSaves.save(saveSlotId(), coreBytes, pubkey, {
+              title: bundle.spec.title,
+              saveFormat: bundle.spec.saveFormat,
+            })
           }
+          if (!stillCurrent()) break
+          const shouldPublishShared =
+            (worldMode === 'mesh' && netRole === ROLE_MESH) ||
+            (worldMode === 'elected' && netRole === ROLE_HOST)
+          if (!shouldPublishShared) break
+          const dTag =
+            worldMode === 'mesh' && net instanceof SandboxMeshNet
+              ? 'crdt:' + net.writerTag
+              : 'world-head'
+          worldRev += 1
+          let signer: SaveSigner | undefined
+          if (account) {
+            try {
+              const existingDevice = loadDeviceKeySession(account.pubkey)
+              if (existingDevice) {
+                const app = createDeviceAppSigner(existingDevice)
+                signer = {
+                  pubkey: app.pubkey,
+                  signEvent: app.signEvent,
+                  nip44Encrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
+                  nip44Decrypt: () => Promise.reject(Error('Unused for Blossom auth.')),
+                }
+              } else if (!account.method || account.method === 'nsec') {
+                // Only invoke the main signer silently when no browser popup is needed.
+                signer = await saveSigner()
+              }
+            } catch {
+              /* Fall back to inline/local persistence. */
+            }
+          }
+          if (!stillCurrent()) break
+          worldSyncNote = 'Syncing…'
+          const saved = await store.saveCheckpoint(coreBytes, {
+            dTag,
+            rev: worldRev,
+            signer,
+            forceRemote: nextRemote,
+            worldTree: worldTreeSession,
+          })
+          if (!stillCurrent()) break
+          if (saved.skippedUnchanged) {
+            worldRev -= 1
+          } else if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
+            net.announceSyncHead(saved.rev, saved.nhash)
+            net.announceHead(saved)
+          } else if (worldMode === 'elected' && net instanceof SandboxElectedNet) {
+            net.setCheckpointRev(worldRev)
+            net.announceSyncHead(saved.rev, saved.nhash)
+          }
+          worldSyncNote = saved.remotePublished
+            ? `Synced (${Math.max(1, Math.round(saved.size / 1024))} KB)`
+            : 'Saved locally'
         } catch {
-          /* Fall back to inline/local persistence. */
+          if (stillCurrent()) worldSyncNote = 'Saved locally'
         }
+        if (!worldSaveQueued || cancelled) break
+        nextRemote = worldSaveQueuedRemote
       }
-      if (!stillCurrent()) return
-      worldSyncNote = 'Syncing…'
-      const saved = await store.saveCheckpoint(coreBytes, {
-        dTag,
-        rev: worldRev,
-        signer,
-        forceRemote,
-        worldTree: worldTreeSession,
-      })
-      if (!stillCurrent()) return
-      if (saved.skippedUnchanged) {
-        worldRev -= 1
-      } else if (worldMode === 'mesh' && net instanceof SandboxMeshNet) {
-        net.announceSyncHead(saved.rev, saved.nhash)
-        net.announceHead(saved)
-      } else if (worldMode === 'elected' && net instanceof SandboxElectedNet) {
-        net.setCheckpointRev(worldRev)
-        net.announceSyncHead(saved.rev, saved.nhash)
-      }
-      worldSyncNote = saved.remotePublished
-        ? `Synced (${Math.max(1, Math.round(saved.size / 1024))} KB)`
-        : 'Saved locally'
-    } catch {
-      if (stillCurrent()) worldSyncNote = 'Saved locally'
+    })()
+    worldSavePromise = run
+    try {
+      await run
     } finally {
-      worldSaveInFlight = false
+      if (worldSavePromise === run) worldSavePromise = undefined
     }
   }
 
@@ -2940,7 +2999,7 @@
 
         const [started, personalLocal] = await Promise.all([
           electedNet.start({ maxPlayers: gameMaxPlayers }),
-          hashtreeSaves.loadLocal(saveSlotId(), account?.pubkey),
+          hashtreeSaves.loadLocalRoot(saveSlotId(), account?.pubkey),
         ])
         if (signal.aborted || attempt !== joinSeq || cancelled) return
 
@@ -2953,7 +3012,7 @@
         netRole = started.role
         loadLabel = started.role === ROLE_HOST ? 'Loading shared world as host…' : 'Syncing from active host…'
         loadPercent = 82
-        await bootRuntime(started.seed, started.role, personalLocal?.bytes)
+        await bootRuntime(started.seed, started.role, undefined, undefined, personalLocal)
         if (signal.aborted || attempt !== joinSeq || cancelled) return
         pendingWorldTarget = undefined
         peerNotifier.markWorldReady(netPeers)
@@ -3350,6 +3409,9 @@
       netStatus = 'connecting'
       hostBusyNote = 'Connecting…'
       signer = await resolveAuthSigner(signal)
+    } else {
+      netStatus = 'connecting'
+      hostBusyNote = 'Connecting…'
     }
     if (signal.aborted || cancelled) return false
     if (signer) {
@@ -3358,11 +3420,12 @@
     }
 
     if (!hostLease) {
-      hostLease = await acquireHostSessionLease(bundle.gameId)
+      const acquired = await acquireHostSessionLease(bundle.gameId)
       if (signal.aborted || cancelled) {
-        releaseHostLease()
+        acquired?.release()
         return false
       }
+      hostLease = acquired
     }
     const credentials = hostLease ? reused : undefined
     if (netRole === ROLE_SOLO && saveTimer !== undefined) {
@@ -3555,48 +3618,53 @@
           await persistWorldCheckpoint(nextRemote)
           savedProgressThisBoot = true
         } else {
+          const current = runtime
           const slot = saveSlotId()
           const pubkey = account?.pubkey
-          const data = await runtime?.requestSave()
+          const data = await current?.requestSave()
+          if (
+            cancelled ||
+            pendingRestore ||
+            !current ||
+            current !== runtime ||
+            slot !== saveSlotId() ||
+            pubkey !== account?.pubkey
+          ) {
+            return
+          }
           const useTree = Boolean(worldTreeSession?.isActive())
+          let committedRecord: Awaited<ReturnType<typeof hashtreeSaves.save>> | undefined
           if (useTree && worldTreeSession) {
-            await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, {
+            committedRecord = await hashtreeSaves.saveWorldTree(slot, worldTreeSession, data ?? undefined, pubkey, {
               title: bundle.spec.title,
               saveFormat: bundle.spec.saveFormat,
             })
             savedProgressThisBoot = true
           } else if (data && data.byteLength > 0) {
-            await hashtreeSaves.save(slot, data, pubkey, {
+            committedRecord = await hashtreeSaves.save(slot, data, pubkey, {
               title: bundle.spec.title,
               saveFormat: bundle.spec.saveFormat,
             })
             savedProgressThisBoot = true
           }
           // If this browser already has an enrolled Device Key (zero prompts, zero relay wait),
-          // silently push private Merkle diffs in the background so other browsers see updates.
+          // silently push private Merkle diffs of the ALREADY-COMMITTED record in the background
+          // so other browsers see updates without ever re-writing local IDB or mutating WorldTreeSession.
           const existingDevice = pubkey ? loadDeviceKeySession(pubkey) : null
           if (
+            committedRecord &&
             existingDevice &&
             !bgCloudSyncInFlight &&
-            (nextRemote || performance.now() - lastBgCloudSyncAt >= 15_000) &&
-            ((useTree && worldTreeSession) || (data && data.byteLength > 0))
+            (nextRemote || performance.now() - lastBgCloudSyncAt >= 15_000)
           ) {
             bgCloudSyncInFlight = true
             lastBgCloudSyncAt = performance.now()
-            const treeRef = useTree ? worldTreeSession : undefined
-            const coreCopy = data ? data.slice() : undefined
-            void (treeRef
-              ? hashtreeSaves.pushWorldTreeWithDeviceKey(slot, treeRef, coreCopy, existingDevice, {
-                  knownHashes: bgCloudKnownHashes,
-                  title: bundle.spec.title,
-                  saveFormat: bundle.spec.saveFormat,
-                })
-              : hashtreeSaves.pushWithDeviceKey(slot, coreCopy!, existingDevice, {
-                  knownHashes: bgCloudKnownHashes,
-                  title: bundle.spec.title,
-                  saveFormat: bundle.spec.saveFormat,
-                })
-            )
+            const fallbackStore = useTree ? worldTreeSession?.getRemoteStore() : undefined
+            void hashtreeSaves
+              .publishSavedRecordWithDeviceKey(slot, committedRecord, existingDevice, {
+                knownHashes: bgCloudKnownHashes,
+                fallbackStore,
+              })
               .catch(() => {})
               .finally(() => {
                 bgCloudSyncInFlight = false
@@ -3719,7 +3787,14 @@
             if (minimized || paused || anyModalOpen) {
               ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
             }
-            const recyclable = renderer?.render(frame, w, h, dpr, hudNames)
+            let renderFrame = frame
+            if (pendingHudOps !== undefined) {
+              if (frame.hudUnchanged) {
+                renderFrame = { ...frame, hudOps: pendingHudOps, hudUnchanged: false }
+              }
+              pendingHudOps = undefined
+            }
+            const recyclable = renderer?.render(renderFrame, w, h, dpr, hudNames)
             if (minimized || paused || anyModalOpen) {
               ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
             }
@@ -3732,6 +3807,9 @@
             return
           }
         } else {
+          if ((frame.stepFlags & STEP_RENDER) && !frame.hudUnchanged) {
+            pendingHudOps = frame.hudOps
+          }
           const hiddenRecycle: ArrayBuffer[] = []
           // Still apply mesh/texture ops while skipping a visual render so uploads are never lost or leaked.
           if (renderer && (frame.meshOps.length || frame.texOps.length)) {
@@ -3866,26 +3944,34 @@
     const loaded = await read(slot, pubkey)
     const { bytes, commit } = loaded
     assertCurrent()
-    if (loaded.worldTree && loaded.cid && worldTreeSession) {
-      await worldTreeSession.attachRoot(loaded.cid, loaded.remoteStore)
-    } else if (worldTreeSession) {
-      await worldTreeSession.reset()
-    }
+    // Validate the candidate save BEFORE mutating the live WorldTreeSession so a
+    // rejected restore never clears uncommitted dirty blocks in `deltaStore`.
     const next = createRuntime()
     pendingRestore = next
+    let treeMutated = false
     try {
       await next.start(bundle.wasm, currentSeed, role, bytes.byteLength ? bytes : undefined, binaryAssets, bundle.spec.memoryMiB)
+      assertCurrent()
+      if (loaded.worldTree && loaded.cid && worldTreeSession) {
+        await worldTreeSession.attachRoot(loaded.cid, loaded.remoteStore)
+        treeMutated = true
+      } else if (worldTreeSession) {
+        await worldTreeSession.reset()
+        treeMutated = true
+      }
       assertCurrent()
       await commit()
       assertCurrent()
       clearTimeout(saveTimer)
       saveTimer = undefined
+      hostIo?.reset()
+      pendingHudOps = undefined
       previous?.stop()
       runtime = next
       wantsPointerLock = false
       ensureRenderLoop?.()
     } catch (err) {
-      if (worldTreeSession) {
+      if (treeMutated && worldTreeSession) {
         if (prevTreeActive && prevTreeRoot) await worldTreeSession.attachRoot(prevTreeRoot)
         else await worldTreeSession.reset()
       }
@@ -3902,6 +3988,8 @@
     pendingRestore = undefined
     runtime?.stop()
     runtime = undefined
+    hostIo?.reset()
+    pendingHudOps = undefined
     clearTimeout(saveTimer)
     saveTimer = undefined
   }
@@ -4269,9 +4357,11 @@
     if (
       e.code === 'KeyV' &&
       !e.repeat &&
+      !e.shiftKey &&
       !e.ctrlKey &&
       !e.altKey &&
       !e.metaKey &&
+      !wantsTextInput &&
       ($mediaIndicator.micActive || (inMultiplayer && voiceSpeakSetting)) &&
       micMode === 'ptt' &&
       !keyOverrides.KeyV &&
@@ -4913,8 +5003,9 @@
                 return false
               }
             }
-            if (!runtime) return false
-            return runtime.deliverAsset(slot, bytes)
+            const target = runtime
+            if (!target) return false
+            return target.deliverAsset(slot, bytes)
           },
           externalRead: (hash, limit, signal) => remoteBlock(hash, limit, signal),
           onStatsChange: (s) => {
@@ -5044,10 +5135,9 @@
               (publicWorldHub ? INPUT_PUBLIC_WORLDS : 0) |
               (skipVisual ? INPUT_SKIP_RENDER : 0)
             const mode = inputPacket.flags & INPUT_RENDERER_MASK
-            if (mode !== graphicsMode) {
-              graphicsMode = mode
-              webgpuIssue = renderer?.webgpuIssue ?? ''
-            }
+            const issue = renderer?.webgpuIssue ?? ''
+            if (mode !== graphicsMode) graphicsMode = mode
+            if (issue !== webgpuIssue) webgpuIssue = issue
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
             inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0
@@ -5348,6 +5438,7 @@
               startup.bootLabel = 'Generating world…'
               syncStartupProgress()
               const defaultSeed = 1337
+              if (snapshotRoot) loadedExplicitSnapshot = true
               await bootRuntime(
                 defaultSeed,
                 ROLE_SOLO,
@@ -5390,6 +5481,10 @@
       keysLo = keysHi = pressedLo = pressedHi = mouseHeld = mousePressed = 0
       shiftDownAt = -Infinity
       mouseDx = mouseDy = wheelY = 0
+      moveTouchId = lookTouchId = -1
+      touchMoveX = touchMoveY = touchStickX = touchStickY = 0
+      touchHeld.clear()
+      clearRtsTouch()
       gestures.reset()
       gestureDrag = false
       heldEscapeCodes.clear()
@@ -5467,6 +5562,7 @@
     }
     window.addEventListener('keydown', onKeyDown)
     window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('mouseup', onMouseUp)
     window.addEventListener('paste', onPaste)
     window.addEventListener('pointerdown', onGestureUnlock, { capture: true, passive: true })
     window.addEventListener('touchstart', onGestureUnlock, { capture: true, passive: true })
@@ -5513,6 +5609,7 @@
       void syncEscapeKeyboardLock(false)
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('mouseup', onMouseUp)
       window.removeEventListener('paste', onPaste)
       window.removeEventListener('pointerdown', onGestureUnlock, { capture: true })
       window.removeEventListener('touchstart', onGestureUnlock, { capture: true })
@@ -6532,7 +6629,8 @@
             e.preventDefault()
             touchAction('mine', true)
           }}
-          ontouchend={() => touchAction('mine', false)}>Mine</button
+          ontouchend={() => touchAction('mine', false)}
+          ontouchcancel={() => touchAction('mine', false)}>Mine</button
         >
         <button
           class="pad"
@@ -6541,7 +6639,8 @@
             e.preventDefault()
             touchAction('place', true)
           }}
-          ontouchend={() => touchAction('place', false)}>Place</button
+          ontouchend={() => touchAction('place', false)}
+          ontouchcancel={() => touchAction('place', false)}>Place</button
         >
         <button
           class="pad"
@@ -6550,7 +6649,8 @@
             e.preventDefault()
             touchAction('jump', true)
           }}
-          ontouchend={() => touchAction('jump', false)}>Jump</button
+          ontouchend={() => touchAction('jump', false)}
+          ontouchcancel={() => touchAction('jump', false)}>Jump</button
         >
         <button
           class="pad small"
@@ -6559,7 +6659,8 @@
             e.preventDefault()
             touchAction('bag', true)
           }}
-          ontouchend={() => touchAction('bag', false)}>Bag</button
+          ontouchend={() => touchAction('bag', false)}
+          ontouchcancel={() => touchAction('bag', false)}>Bag</button
         >
         <button
           class="pad small"
@@ -6577,6 +6678,7 @@
 <dialog
   bind:this={hostDialog}
   onclose={() => {
+    if (!netModalOpen || hostDialog.open) return
     netModalOpen = false
     pause(false)
   }}
@@ -6982,6 +7084,7 @@
 <dialog
   bind:this={savesDialog}
   onclose={() => {
+    if (!savesModalOpen || savesDialog.open) return
     savesModalOpen = false
     pause(false)
   }}

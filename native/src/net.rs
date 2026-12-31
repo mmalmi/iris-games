@@ -161,6 +161,16 @@ impl Inbox {
         false
     }
 
+    fn has_room(&self, body_len: usize) -> bool {
+        if body_len > MAX_MESSAGE {
+            return false;
+        }
+        let size = (8 + body_len).next_multiple_of(4);
+        let reliable_bytes = self.bytes.saturating_sub(self.unreliable_bytes);
+        let reliable_packets = self.packets.len().saturating_sub(self.unreliable_packets);
+        reliable_bytes + size <= 4 * MAX_FRAME && reliable_packets < MAX_INBOX_PACKETS
+    }
+
     fn push(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
         let size = (8 + body.len()).next_multiple_of(4);
         ensure!(body.len() <= MAX_MESSAGE, "Multiplayer inbox exceeded its limit.");

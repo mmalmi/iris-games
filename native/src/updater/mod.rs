@@ -423,7 +423,10 @@ impl AppUpdater {
             match &state.stage {
                 Stage::Failed {
                     version, failure, ..
-                } => !failure.during_install() && version.is_none(),
+                } => {
+                    state.available_version.is_none()
+                        || (!failure.during_install() && version.is_none())
+                }
                 Stage::Idle | Stage::UpToDate => true,
                 _ => false,
             }

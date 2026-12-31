@@ -37,6 +37,7 @@ export const MAX_MESH_OPS_BYTES = 1024 * 1024
 export const MAX_MESH_OPS = 8192
 export const MAX_TEX_OPS_BYTES = 16384
 export const MAX_TEX_OPS = 1024
+export const MAX_STEP_UPLOAD_BYTES = 128 * 1024 * 1024
 export const MAX_NET_BYTES = 1024 * 1024
 export const MAX_NET_PACKET = 65000
 export const MAX_SAVE_BYTES = 4 * 1024 * 1024
@@ -488,6 +489,7 @@ export type FramePacket = {
   meshOps: MeshOp[]
   texOps: TexUpload[]
   hudOps: HudCommand[]
+  hudUnchanged?: boolean
   audioCues: AudioCueData[]
   pcm?: ArrayBuffer
   pcmRate?: number
@@ -1150,6 +1152,7 @@ export function readMeshOps(
   len: number,
   transfer: Transferable[],
   pool?: ArrayBuffer[],
+  budget: { remaining: number } = { remaining: MAX_STEP_UPLOAD_BYTES },
 ): MeshOp[] {
   if (len === 0) return []
   if (len > MAX_MESH_OPS_BYTES) throw Error('Mesh command buffer too large')
@@ -1175,13 +1178,15 @@ export function readMeshOps(
       }
       const stride = vertexStride(flags)
       const vBytes = vertexCount * stride
+      const iBytes = indexCount * 4
+      if (vBytes + iBytes > budget.remaining) throw Error('Frame upload budget exceeded')
+      budget.remaining -= vBytes + iBytes
       checkSlice(view.byteLength, vertexPtr, vBytes, 4)
       const vertices = takeReusableBuffer(pool, vBytes)
       if (vBytes > 0) new Uint8Array(vertices, 0, vBytes).set(bytes.subarray(vertexPtr, vertexPtr + vBytes))
       transfer.push(vertices)
       let indices: ArrayBuffer | undefined
       if (indexCount > 0) {
-        const iBytes = indexCount * 4
         checkSlice(view.byteLength, indexPtr, iBytes, 4)
         indices = takeReusableBuffer(pool, iBytes)
         new Uint8Array(indices, 0, iBytes).set(bytes.subarray(indexPtr, indexPtr + iBytes))
@@ -1205,6 +1210,8 @@ export function readMeshOps(
       }
       if (instanceCount > 0 && targetMeshId === 0) throw Error('Invalid target mesh ID')
       const byteLen = instanceCount * DRAW_BYTES
+      if (byteLen > budget.remaining) throw Error('Frame upload budget exceeded')
+      budget.remaining -= byteLen
       checkSlice(view.byteLength, instPtr, byteLen, 4)
       const instances = takeReusableBuffer(pool, byteLen)
       if (byteLen > 0) new Uint8Array(instances, 0, byteLen).set(bytes.subarray(instPtr, instPtr + byteLen))
@@ -1235,6 +1242,7 @@ export function readTexOps(
   len: number,
   transfer: Transferable[],
   pool?: ArrayBuffer[],
+  budget: { remaining: number } = { remaining: MAX_STEP_UPLOAD_BYTES },
 ): TexUpload[] {
   if (len === 0) return []
   if (len > MAX_TEX_OPS_BYTES) throw Error('Texture op buffer too large')
@@ -1271,6 +1279,8 @@ export function readTexOps(
       : compressed
         ? compressedTextureBytes(width, height, (flags & TEX_MIPMAP) !== 0)
         : width * height * 4
+    if (byteLen > budget.remaining) throw Error('Frame upload budget exceeded')
+    budget.remaining -= byteLen
     checkSlice(view.byteLength, rgbaPtr, byteLen, 1)
     const rgba = takePooledBuffer(pool, byteLen)
     new Uint8Array(rgba).set(bytes.subarray(rgbaPtr, rgbaPtr + byteLen))

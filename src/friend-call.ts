@@ -504,7 +504,7 @@ async function ensureActiveMedia(wantVideo: boolean): Promise<FriendCallMedia | 
   if (activeMedia) return activeMedia
   if (activeMediaLoading) return activeMediaLoading
   const callId = engine.getState().callId
-  activeMediaLoading = import('./friend-call-media.ts')
+  const loading = import('./friend-call-media.ts')
     .then(async ({ createFriendCallMedia }) => {
       if (!engine || engine.getState().phase !== 'active' || engine.getState().callId !== callId) {
         return null
@@ -526,22 +526,29 @@ async function ensureActiveMedia(wantVideo: boolean): Promise<FriendCallMedia | 
 
       const micOk = await media.startAudio(computeCallAudioLive())
       if (!engine || engine.getState().phase !== 'active' || engine.getState().callId !== callId) {
-        stopMedia()
+        if (activeMedia === media) stopMedia()
+        else media.close()
         return null
       }
       if (!micOk) engine.setLocalMediaState({ muted: true })
       if (wantVideo) {
         const camOk = await media.setCameraEnabled(true)
-        if (!camOk && engine.getState().phase === 'active') {
+        if (!engine || engine.getState().phase !== 'active' || engine.getState().callId !== callId) {
+          if (activeMedia === media) stopMedia()
+          else media.close()
+          return null
+        }
+        if (!camOk) {
           engine.setLocalMediaState({ video: false })
         }
       }
       return media
     })
     .finally(() => {
-      activeMediaLoading = null
+      if (activeMediaLoading === loading) activeMediaLoading = null
     })
-  return activeMediaLoading
+  activeMediaLoading = loading
+  return loading
 }
 
 async function notifyIncomingCall(state: FriendCallState) {
@@ -623,6 +630,11 @@ export function handleIncomingFriendCallPacket(fromPeerId: string, payload: Uint
 }
 
 export function startFriendCall(peerPubkey: string, video: boolean, overrideFipsPeer?: string): boolean {
+  const eng = ensureEngine()
+  if (eng.getState().phase !== 'idle') {
+    eng.setError('Already on a call.')
+    return false
+  }
   const bridge = getFriendCallBridge()
   if (!bridge || !bridge.connected) {
     callStore.set(emptyCallState('', 'Go online to call friends.'))
@@ -633,7 +645,7 @@ export function startFriendCall(peerPubkey: string, video: boolean, overrideFips
     callStore.set(emptyCallState('', 'Friend isn’t reachable online right now.'))
     return false
   }
-  return ensureEngine().startCall(peerPubkey, peerFips, video)
+  return eng.startCall(peerPubkey, peerFips, video)
 }
 
 export function acceptFriendCall(withVideo?: boolean) {

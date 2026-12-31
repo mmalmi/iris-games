@@ -63,6 +63,7 @@ const SKIN_TANGENT_VBUF: [gpu::VertexBufferLayout<'static>; 1] = [gpu::VertexBuf
 pub(super) struct MaterialPipelinePair {
     pub base: gpu::RenderPipeline,
     pub skin: Option<gpu::RenderPipeline>,
+    pub tangent: bool,
 }
 
 struct TierMaterialSpec {
@@ -118,13 +119,13 @@ pub(super) struct Targets {
 }
 
 pub(super) struct TierPipelines {
-    pub solid: gpu::RenderPipeline,
+    pub solid: Option<gpu::RenderPipeline>,
     pub solid_lean: Option<gpu::RenderPipeline>,
     pub alt_solid: Option<gpu::RenderPipeline>,
     pub alt_solid_lean: Option<gpu::RenderPipeline>,
     pub solid_cutout: Option<gpu::RenderPipeline>,
     pub solid_cutout_lean: Option<gpu::RenderPipeline>,
-    pub mist: gpu::RenderPipeline,
+    pub mist: Option<gpu::RenderPipeline>,
     pub mist_lean: Option<gpu::RenderPipeline>,
     pub skin_solid: Option<gpu::RenderPipeline>,
     pub skin_solid_cutout: Option<gpu::RenderPipeline>,
@@ -135,6 +136,7 @@ struct TierBuilder {
     module: gpu::ShaderModule,
     world_layout: gpu::PipelineLayout,
     solid_entry: &'static str,
+    tier_variants: bool,
     gbuffer: bool,
     split_solid: bool,
     cutout_solid: bool,
@@ -143,10 +145,30 @@ struct TierBuilder {
     use_prepass: bool,
     use_cutout_prepass: bool,
     materials: Vec<Option<TierMaterialSpec>>,
+    device_lost: Arc<AtomicBool>,
+    shader_lock: Arc<Mutex<()>>,
 }
 
 impl TierBuilder {
-    fn build(&self, device: &gpu::Device, tier: u32) -> TierPipelines {
+    fn build(&self, device: &gpu::Device, tier: u32) -> Option<TierPipelines> {
+        let _guard = self.shader_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.device_lost.load(Ordering::Acquire) {
+            return None;
+        }
+        device.push_error_scope(gpu::ErrorFilter::Internal);
+        device.push_error_scope(gpu::ErrorFilter::OutOfMemory);
+        device.push_error_scope(gpu::ErrorFilter::Validation);
+        let built = self.build_inner(device, tier);
+        let val_err = pollster::block_on(device.pop_error_scope());
+        let oom_err = pollster::block_on(device.pop_error_scope());
+        let int_err = pollster::block_on(device.pop_error_scope());
+        if val_err.or(oom_err).or(int_err).is_some() || self.device_lost.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(built)
+    }
+
+    fn build_inner(&self, device: &gpu::Device, tier: u32) -> TierPipelines {
         let solid_depth = || {
             if self.use_prepass {
                 depth_state(false, 0, 0.0)
@@ -257,30 +279,34 @@ impl TierBuilder {
             })
         };
         TierPipelines {
-            solid: make("solidTier", "vertex", &STATIC_VBUF, self.solid_entry, false, solid_targets, solid_depth()),
-            solid_lean: self.lean_variants.then(|| {
+            solid: self.tier_variants.then(|| {
+                make("solidTier", "vertex", &STATIC_VBUF, self.solid_entry, false, solid_targets, solid_depth())
+            }),
+            solid_lean: (self.tier_variants && self.lean_variants).then(|| {
                 make("solidLeanTier", "vertex", &STATIC_VBUF, self.solid_entry, true, solid_targets, solid_depth())
             }),
-            alt_solid: self.split_solid.then(|| {
+            alt_solid: (self.tier_variants && self.split_solid).then(|| {
                 make("altSolidTier", "vertex", &STATIC_VBUF, "altSolidFragment", false, solid_targets, solid_depth())
             }),
-            alt_solid_lean: (self.split_solid && self.lean_variants).then(|| {
+            alt_solid_lean: (self.tier_variants && self.split_solid && self.lean_variants).then(|| {
                 make("altSolidLeanTier", "vertex", &STATIC_VBUF, "altSolidFragment", true, solid_targets, solid_depth())
             }),
-            solid_cutout: self.cutout_solid.then(|| {
+            solid_cutout: (self.tier_variants && self.cutout_solid).then(|| {
                 make("solidCutoutTier", "vertex", &STATIC_VBUF, "cutoutSolidFragment", false, solid_targets, cutout_depth())
             }),
-            solid_cutout_lean: (self.cutout_solid && self.lean_variants).then(|| {
+            solid_cutout_lean: (self.tier_variants && self.cutout_solid && self.lean_variants).then(|| {
                 make("solidCutoutLeanTier", "vertex", &STATIC_VBUF, "cutoutSolidFragment", true, solid_targets, cutout_depth())
             }),
-            mist: make("mistTier", "vertex", &STATIC_VBUF, "mistFragment", false, mist_targets, depth_state(false, 0, 0.0)),
-            mist_lean: self.lean_variants.then(|| {
+            mist: self.tier_variants.then(|| {
+                make("mistTier", "vertex", &STATIC_VBUF, "mistFragment", false, mist_targets, depth_state(false, 0, 0.0))
+            }),
+            mist_lean: (self.tier_variants && self.lean_variants).then(|| {
                 make("mistLeanTier", "vertex", &STATIC_VBUF, "mistFragment", true, mist_targets, depth_state(false, 0, 0.0))
             }),
-            skin_solid: self.skinning.then(|| {
+            skin_solid: (self.tier_variants && self.skinning).then(|| {
                 make("skinSolidTier", "skinVertex", &SKIN_VBUF, self.solid_entry, false, solid_targets, solid_depth())
             }),
-            skin_solid_cutout: (self.skinning && self.cutout_solid).then(|| {
+            skin_solid_cutout: (self.tier_variants && self.skinning && self.cutout_solid).then(|| {
                 make("skinSolidCutoutTier", "skinVertex", &SKIN_VBUF, "cutoutSolidFragment", false, solid_targets, cutout_depth())
             }),
             materials: self
@@ -362,7 +388,11 @@ impl TierBuilder {
                                 cache: None,
                             })
                         });
-                    Some(MaterialPipelinePair { base, skin })
+                    Some(MaterialPipelinePair {
+                        base,
+                        skin,
+                        tangent: m.tangent,
+                    })
                 })
                 .collect(),
         }
@@ -441,8 +471,10 @@ impl StudioPipelines {
             let _ = std::thread::Builder::new()
                 .name(format!("studio-tier-{tier}"))
                 .spawn(move || {
-                    let built = Arc::new(b.build(&dev, tier as u32));
-                    cache.lock().unwrap()[tier] = Some(built);
+                    if let Some(built) = b.build(&dev, tier as u32) {
+                        cache.lock().unwrap_or_else(|e| e.into_inner())[tier] =
+                            Some(Arc::new(built));
+                    }
                 });
         }
         None
@@ -595,9 +627,11 @@ fn buffer_entry(
 }
 
 impl StudioPipelines {
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         device: &gpu::Device,
-        device_lost: &AtomicBool,
+        device_lost: Arc<AtomicBool>,
+        shader_lock: Arc<Mutex<()>>,
         hdr_rgb: gpu::TextureFormat,
         output: gpu::TextureFormat,
         shaders: &GameShaders,
@@ -1043,6 +1077,7 @@ impl StudioPipelines {
                 &STATIC_VBUF
             };
             let vs = m.vertex.as_deref().unwrap_or("vertex");
+            let mat_device_lost = Arc::clone(&device_lost);
             jobs.push(CompileJob::Material(
                 mat_idx,
                 Box::new(move |progress| {
@@ -1052,7 +1087,7 @@ impl StudioPipelines {
                             source: gpu::ShaderSource::Wgsl(src.into()),
                         })
                     });
-                    if device_lost.load(Ordering::Acquire)
+                    if mat_device_lost.load(Ordering::Acquire)
                         || progress.cancelled.load(Ordering::Acquire)
                     {
                         return None;
@@ -1084,7 +1119,7 @@ impl StudioPipelines {
                     });
                     progress.finish_pipeline();
                     let skin = if has_mat_skin {
-                        if device_lost.load(Ordering::Acquire)
+                        if mat_device_lost.load(Ordering::Acquire)
                             || progress.cancelled.load(Ordering::Acquire)
                         {
                             return None;
@@ -1135,7 +1170,14 @@ impl StudioPipelines {
                             tangent: m.tangent,
                         }
                     });
-                    Some((MaterialPipelinePair { base, skin }, tier_spec))
+                    Some((
+                        MaterialPipelinePair {
+                            base,
+                            skin,
+                            tangent: m.tangent,
+                        },
+                        tier_spec,
+                    ))
                 }),
             ));
         }
@@ -1816,6 +1858,7 @@ impl StudioPipelines {
                     module,
                     world_layout,
                     solid_entry,
+                    tier_variants: shaders.tier_variants,
                     gbuffer: shaders.gbuffer,
                     split_solid: shaders.split_solid,
                     cutout_solid: shaders.cutout_solid,
@@ -1824,6 +1867,8 @@ impl StudioPipelines {
                     use_prepass,
                     use_cutout_prepass,
                     materials: tier_mats,
+                    device_lost,
+                    shader_lock,
                 })
             }),
             tier_pipes: Arc::new(Mutex::new([None, None, None])),

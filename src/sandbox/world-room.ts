@@ -888,6 +888,10 @@ export class SandboxMeshNet implements NetSession {
           this.abort.signal,
           this.maxPeers,
         )
+    if (this.closed || this.abort.signal.aborted) {
+      fips.close()
+      throw new DOMException('Connection canceled.', 'AbortError')
+    }
     this.link = fips
     this.link.setDirectListener?.((addr, direct) => {
       const peer = this.addrToPeer.get(addr)
@@ -1179,7 +1183,7 @@ export class SandboxMeshNet implements NetSession {
         createdAt: Date.now(),
       })
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
+      this.inbox.push({ peerId, kind: NET_DATA, flags: body[0], payload: body.subarray(1) }, false)
     } else if (type === TYPE_BLOCK_REQ) {
       this.blockSync.onBlockReq(fromAddr, body)
     } else if (type === TYPE_BLOCK_RES) {
@@ -1608,7 +1612,9 @@ export class SandboxElectedNet implements NetSession {
     const short = peerShortOf(msg.peer)
     this.voicePeerAddrs.add(short)
     const knownHostPeer = this.addrToPeer.get(short)
-    const fallbackPeerId = msg.hosting ? 0 : (knownHostPeer?.peerId ?? 0xffff)
+    const fallbackPeerId = msg.hosting
+      ? 0
+      : (knownHostPeer?.peerId ?? (0x8000 | (parseInt(short.slice(0, 4), 16) & 0x7fff)))
     if (knownHostPeer || msg.hosting || !prev) {
       this.voiceMesh?.admitPeer(fallbackPeerId, short)
     }
@@ -1641,7 +1647,14 @@ export class SandboxElectedNet implements NetSession {
     if (this.closed) return
     const now = performance.now()
     for (const [peer, info] of this.presence) {
-      if (now - info.seen > PRESENCE_TIMEOUT_MS) this.presence.delete(peer)
+      if (now - info.seen > PRESENCE_TIMEOUT_MS) {
+        this.presence.delete(peer)
+        const short = peerShortOf(peer)
+        if (short !== this.hostAddr && !this.addrToPeer.has(short)) {
+          this.voicePeerAddrs.delete(short)
+          this.voiceMesh?.removePeer(short)
+        }
+      }
     }
 
     const candidates: HostCandidate[] = [
@@ -1816,12 +1829,14 @@ export class SandboxElectedNet implements NetSession {
       for (const addr of this.addrToPeer.keys()) {
         this.link?.send(addr, bye)
         this.codec.dropPeer(addr)
+        this.blockSync.dropPeer(addr)
         this.chatQueue.dropPeer(addr)
       }
       this.addrToPeer.clear()
       this.peerToAddr.clear()
     } else if (this.hostAddr) {
       this.codec.dropPeer(this.hostAddr)
+      this.blockSync.dropPeer(this.hostAddr)
       this.chatQueue.dropPeer(this.hostAddr)
     }
 
@@ -2043,12 +2058,15 @@ export class SandboxElectedNet implements NetSession {
     } else if (type === TYPE_PONG) {
       if (acceptPongProbe(peer.ping, body, now)) this.emitPeerCount()
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({
-        peerId: peer.peerId,
-        kind: NET_DATA,
-        flags: body[0],
-        payload: body.subarray(1),
-      })
+      this.inbox.push(
+        {
+          peerId: peer.peerId,
+          kind: NET_DATA,
+          flags: body[0],
+          payload: body.subarray(1),
+        },
+        false,
+      )
     } else if (type === TYPE_BLOCK_REQ) {
       this.blockSync.onBlockReq(fromAddr, body)
     } else if (type === TYPE_BLOCK_RES) {
@@ -2151,7 +2169,7 @@ export class SandboxElectedNet implements NetSession {
       if (acceptPongProbe(this.hostPing, body, now)) this.emitPeerCount()
       if (this.hostFull) this.link?.tryDirect?.(this.hostFull)
     } else if (type === TYPE_UNRELIABLE && body.byteLength >= 1) {
-      this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.subarray(1) })
+      this.inbox.push({ peerId: 0, kind: NET_DATA, flags: body[0], payload: body.subarray(1) }, false)
     } else if (type === TYPE_BLOCK_REQ) {
       this.blockSync.onBlockReq(this.hostAddr, body)
     } else if (type === TYPE_BLOCK_RES) {
@@ -2211,6 +2229,11 @@ export class SandboxElectedNet implements NetSession {
     for (const [peer, info] of this.presence) {
       if (now - info.seen > PRESENCE_TIMEOUT_MS) {
         this.presence.delete(peer)
+        const short = peerShortOf(peer)
+        if (short !== this.hostAddr && !this.addrToPeer.has(short)) {
+          this.voicePeerAddrs.delete(short)
+          this.voiceMesh?.removePeer(short)
+        }
         presenceDropped = true
       }
     }

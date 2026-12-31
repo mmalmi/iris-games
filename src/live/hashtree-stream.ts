@@ -392,10 +392,7 @@ function createGameBroadcastMedia(
     }
   }
 
-  if (
-    typeof AudioContext !== 'undefined' &&
-    (hasAudioTrack(gameAudioStream) || hasAudioTrack(micStream))
-  ) {
+  if (typeof AudioContext !== 'undefined') {
     try {
       audioCtx = new AudioContext()
       dest = audioCtx.createMediaStreamDestination()
@@ -695,6 +692,14 @@ export async function startHashtreeBroadcast(options: {
         if (!closed) options.notice('Live update delayed. Still streaming locally.')
       },
     })
+    if (signal.aborted) {
+      closed = true
+      await broadcast.stop({ finalizeArchive: false }).catch(() => {})
+      registerLiveStreamBlockProvider(null)
+      media.close()
+      buffer.clear()
+      signal.throwIfAborted()
+    }
   } catch (error) {
     registerLiveStreamBlockProvider(null)
     media.close()
