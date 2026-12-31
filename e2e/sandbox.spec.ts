@@ -4032,7 +4032,7 @@ test('without navigator.gpu WebGL still poses the mesh and reports the fallback'
   expect(await page.evaluate(() => 'gpu' in navigator)).toBe(false)
   await expect(page.locator('canvas[data-sandbox]')).toHaveAttribute('data-pose', '0,220')
   await page.keyboard.press('Shift+Tab')
-  await expect(page.getByTestId('overlay-renderer')).toHaveText('WebGL · WebGPU unavailable')
+  await expect(page.getByTestId('overlay-renderer')).toHaveText('WebGL · No WebGPU API')
 })
 
 test('multiplayer TEX_INDEXED screen-quad renders live palette updates across FIPS join, gameplay, and peer leave', async ({

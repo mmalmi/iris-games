@@ -304,7 +304,7 @@ export class Studio {
     this.tierQueue = []
     this.tierCompiling = false
     this.tierCompilingTier = -1
-    this.activeTier = 3
+    this.activeTier = -1 // Count dwell from the first draw, even when it starts at the highest tier.
     this.activeTierSince = 0
     this.stagedBitmaps = new Map()
     this.warmup = Promise.resolve()

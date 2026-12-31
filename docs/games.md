@@ -23,7 +23,7 @@ Validate with `pnpm games check /path/to/stage`, inspect headless timings/VRAM/s
 
 ### Quality and performance checklist
 
-For games with custom shaders, press **Shift+Tab** to see whether the browser uses WebGPU or WebGL. Use **Activity** for draw counts and resolution. Check both paths with **F8** and test a browser without WebGPU. On WebGL, check that characters move and that the scene is visible without custom shaders.
+For games with custom shaders, press **Shift+Tab** to see whether the browser uses WebGPU or WebGL. The overlay distinguishes a missing WebGPU API from a browser that could not supply an adapter or start the game’s WebGPU renderer. Use **Activity** for draw counts and resolution. Check both paths with **F8** and test a browser without WebGPU. On WebGL, check that characters move and that the scene is visible without custom shaders.
 
 - **Frame one.** Launch into a readable scene with clear objective, controls, and immediate visual and audio feedback (cues or PCM).
 - **Desktop, touch, and gamepad.** Size HUD and camera from `InputState.width`/`height` (CSS px) across desktop widescreen and mobile portrait/landscape, leaving margin for the top-left overlay button and mobile controls when `flags & 2` is set. Configure `touchControls`, return `STEP_TOUCH_GESTURES`, or draw custom touch controls via `touch_ptr` + `STEP_TOUCH_POINTS` ([`TouchState`](wasm-v1.md#touchstate)). Prefer `touch_move_x`/`y` over adding stick input to WASD (native mirrors stick to keys).

@@ -1599,7 +1599,17 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     await badRenderer.ready
     assert.equal(fakePreview.dataset.studio, 'fallback')
     assert.equal(badRenderer.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGL)
+    assert.equal(badRenderer.webgpuIssue, 'WebGPU setup failed')
     badRenderer.dispose()
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true, value: { gpu: { requestAdapter: async () => null } },
+    })
+    const noAdapter = new BadCls(fakeGlCanvas, fakeHudCanvas)
+    await noAdapter.ready
+    assert.equal(noAdapter.gpuInputFlags & INPUT_RENDERER_MASK, INPUT_WEBGL)
+    assert.equal(noAdapter.webgpuIssue, 'No WebGPU adapter')
+    noAdapter.dispose()
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
     ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
@@ -2024,6 +2034,7 @@ test('tierVariants boots universally on MAX_TIER=0, upgrades drawn tiers asynchr
       ready: Promise<void>
       studio: {
         activeTier: number
+        activeTierSince: number
         tierPipe: (name: string, tier: number, fallback: unknown, used?: boolean, allowCompile?: boolean) => unknown
       }
       render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
@@ -2067,7 +2078,9 @@ test('tierVariants boots universally on MAX_TIER=0, upgrades drawn tiers asynchr
       }
     }
     // Transient single frames (<600 ms dwell) do not kick off higher-tier compiles prematurely.
+    const firstFrame = performance.now()
     renderer.render(makeFrame(SCENE_GPU_TIER_FULL, true, DRAW_ALT_SOLID), 640, 360, 1)
+    assert.ok(renderer.studio.activeTierSince >= firstFrame)
     renderer.render(makeFrame(SCENE_GPU_TIER_HIGH, false, DRAW_ALT_SOLID), 640, 360, 1)
     renderer.render(makeFrame(SCENE_GPU_TIER_MED, false, DRAW_ALT_SOLID), 640, 360, 1)
     assert.equal(compiled.length, 0)

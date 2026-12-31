@@ -1216,6 +1216,7 @@
   let binaryAssets: SandboxBinaryAsset[] = []
   let renderer: SandboxRenderer | undefined
   let graphicsMode = 0
+  let webgpuIssue = ''
   let audio: SandboxAudio | undefined
   // Suspending a solo game must not stop serving peers or recording a broadcast.
   let suspendedAt: number | undefined
@@ -5043,7 +5044,10 @@
               (publicWorldHub ? INPUT_PUBLIC_WORLDS : 0) |
               (skipVisual ? INPUT_SKIP_RENDER : 0)
             const mode = inputPacket.flags & INPUT_RENDERER_MASK
-            if (mode !== graphicsMode) graphicsMode = mode
+            if (mode !== graphicsMode) {
+              graphicsMode = mode
+              webgpuIssue = renderer?.webgpuIssue ?? ''
+            }
             inputPacket.keysLo = blocked ? 0 : (keysLo | (usePad ? gamepad.keysLo : 0)) >>> 0
             inputPacket.keysHi = blocked ? 0 : keysHi
             inputPacket.keysPressedLo = blocked ? 0 : (pressedLo | (usePad ? gamepad.keysPressedLo : 0)) >>> 0
@@ -5222,6 +5226,11 @@
             }
           }
           renderer = new Renderer(glCanvas, hudCanvas, layout)
+          if (layout && Renderer === SandboxRenderer) {
+            renderer.webgpuIssue = !window.isSecureContext
+              ? 'WebGPU needs HTTPS'
+              : shaders ? 'WebGPU failed to load' : 'No WebGPU API'
+          }
           if (showActivity || gpuProfileRequested) renderer.setProfiling(true)
           if (typeof window !== 'undefined') {
             const w = window as unknown as Record<string, unknown>
@@ -5907,7 +5916,7 @@
             {/if}
           </span>
           {#if graphicsMode === INPUT_WEBGL}
-            <span data-testid="overlay-renderer">WebGL · WebGPU unavailable</span>
+            <span data-testid="overlay-renderer">WebGL · {webgpuIssue || 'WebGPU unavailable'}</span>
           {:else if graphicsMode === INPUT_WEBGL_MANUAL}
             <span data-testid="overlay-renderer">WebGL · F8 for WebGPU</span>
           {:else if graphicsMode === INPUT_WEBGPU}

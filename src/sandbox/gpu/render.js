@@ -134,6 +134,7 @@ class GameRenderer extends Original {
   }
   giveUp(e) {
     if (this.closed || this.lastStudioAttr === 'fallback') return
+    this.webgpuIssue ||= 'WebGPU stopped'
     console.warn('Game WebGPU unavailable', e?.message || e)
     this.setPreview(false, 'fallback')
     this.enabled = false
@@ -159,6 +160,8 @@ class GameRenderer extends Original {
     }
   }
   async initGpu(onProgress) {
+    // Keep the failed step for the overlay without exposing driver logs or shader source.
+    this.webgpuIssue = 'No WebGPU adapter'
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' })
     if (!adapter) throw NO_ADAPTER
     const requiredFeatures = [
@@ -168,6 +171,7 @@ class GameRenderer extends Original {
       'indirect-first-instance',
       'timestamp-query',
     ].filter((f) => adapter.features.has(f))
+    this.webgpuIssue = 'WebGPU device failed'
     const device = (this.device = await adapter.requestDevice({ requiredFeatures }))
     if (this.closed) {
       device.destroy()
@@ -183,6 +187,7 @@ class GameRenderer extends Original {
     device.onuncapturederror = (e) => failed(e.error)
     device.lost.then((info) => failed(`Device lost: ${info?.message || info?.reason || 'no reason given'}`))
     onProgress?.(0.06)
+    this.webgpuIssue = 'WebGPU setup failed'
     device.pushErrorScope('validation')
     const studio = new Studio(device, this.preview, this.shaders)
     studio.setProfiling(this.profilingEnabled)
@@ -206,6 +211,7 @@ class GameRenderer extends Original {
     studio.images(this.kept.pictureOps())
     if (this.reopening) for (const [slot, bitmap] of this.hudLayer.bitmaps()) studio.stageBitmap(slot, bitmap)
     this.studio = studio
+    this.webgpuIssue = ''
     // After a loss the last picture stays until there is a new one.
     this.setPreview(this.lastShow, 'ready')
     onProgress?.(1, lastInfo)

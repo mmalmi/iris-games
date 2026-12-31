@@ -388,6 +388,7 @@ export class SandboxRenderer {
   private readonly paletteOffset: number
   private readonly lightsOffset: number
   private readonly hasShaders: boolean
+  webgpuIssue = ''
 
   constructor(glCanvas: HTMLCanvasElement, hudCanvas: HTMLCanvasElement, layout?: GameShaders) {
     // WebGL still needs the scene layout when the browser has no WebGPU API.
