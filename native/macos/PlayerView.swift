@@ -637,12 +637,14 @@ final class PlayerView: NSView {
   }
   override func rightMouseUp(with e: NSEvent) { buttons &= ~2 }
   override func otherMouseDown(with e: NSEvent) {
-    guard playing else { return }
+    guard playing, e.buttonNumber == 2 else { return }
     move(e)
     buttons |= 4
     clicked |= 4
   }
-  override func otherMouseUp(with e: NSEvent) { buttons &= ~4 }
+  override func otherMouseUp(with e: NSEvent) {
+    if e.buttonNumber == 2 { buttons &= ~4 }
+  }
   override func scrollWheel(with e: NSEvent) { if playing { wheel -= Float(e.scrollingDeltaY) } }
   override func mouseMoved(with e: NSEvent) { move(e) }
   override func mouseDragged(with e: NSEvent) { move(e) }

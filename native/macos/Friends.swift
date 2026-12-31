@@ -27,6 +27,7 @@ final class FriendsPanel: NSObject, NSWindowDelegate, ObservableObject {
   @Published var pinned = false
   @Published var focused = false
   private var panel: NSPanel?
+  var panelWindow: NSWindow? { panel }
   private weak var settings: GameSettings?
 
   func show(_ prefs: GameSettings, key: String? = nil) {

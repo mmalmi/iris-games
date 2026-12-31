@@ -152,17 +152,42 @@ impl Chat {
             lib.settings.friends.refresh_lan();
             return;
         }
+        let nav_back = matches!(
+            e,
+            Event::MouseButtonDown {
+                mouse_btn: MouseButton::X1,
+                ..
+            }
+        ) || matches!(
+            e,
+            Event::KeyDown {
+                scancode: Some(Key::Left),
+                keymod,
+                repeat: false,
+                ..
+            } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+        ) || matches!(
+            e,
+            Event::KeyDown {
+                scancode: Some(Key::LeftBracket),
+                keymod,
+                repeat: false,
+                ..
+            } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
+        );
         if self.privacy {
-            if matches!(
-                e,
-                Event::KeyDown {
-                    scancode: Some(Key::Escape),
-                    ..
-                } | Event::GamepadButtonDown {
-                    button: Button::East,
-                    ..
-                }
-            ) {
+            if nav_back
+                || matches!(
+                    e,
+                    Event::KeyDown {
+                        scancode: Some(Key::Escape),
+                        ..
+                    } | Event::GamepadButtonDown {
+                        button: Button::East,
+                        ..
+                    }
+                )
+            {
                 self.privacy = false;
                 self.error.clear();
                 return;
@@ -207,6 +232,11 @@ impl Chat {
         let mut friend_toggle = false;
         let mut change = 0;
         match e {
+            _ if nav_back => {
+                self.close();
+                lib.settings.friends.focus(None);
+                return;
+            }
             Event::KeyDown {
                 scancode: Some(Key::Escape | Key::F7),
                 repeat: false,

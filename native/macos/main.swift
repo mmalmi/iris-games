@@ -119,27 +119,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     refreshController()
     navMonitor = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .swipe]) {
       [weak self] event in
-      guard let self, event.window === self.window, !self.isFullscreenPlaying,
-        self.window.attachedSheet == nil, !self.settings.presented
-      else { return event }
+      guard let self else { return event }
+      let targetWindow = event.window ?? NSApp.keyWindow
       switch event.type {
       case .otherMouseDown:
         if event.buttonNumber == 3 {
-          self.model.goBack()
-          return nil
+          return self.handleNavBack(in: targetWindow) ? nil : event
         }
         if event.buttonNumber == 4 {
-          self.model.goForward()
-          return nil
+          return self.handleNavForward(in: targetWindow) ? nil : event
         }
       case .swipe:
         if event.deltaX > 0 {
-          self.model.goBack()
-          return nil
+          return self.handleNavBack(in: targetWindow) ? nil : event
         }
         if event.deltaX < 0 {
-          self.model.goForward()
-          return nil
+          return self.handleNavForward(in: targetWindow) ? nil : event
         }
       default:
         break
@@ -194,13 +189,55 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
   }
   @objc private func find() { if !isFullscreenPlaying { toolbar.focus() } }
+  @discardableResult
+  private func handleNavBack(in eventWindow: NSWindow?) -> Bool {
+    if let fp = friends.panelWindow,
+      eventWindow === fp || eventWindow?.sheetParent === fp
+    {
+      if let sheet = fp.attachedSheet {
+        fp.endSheet(sheet)
+      } else {
+        friends.close()
+      }
+      return true
+    }
+    guard eventWindow === window || eventWindow?.sheetParent === window,
+      !isFullscreenPlaying
+    else { return false }
+    if settings.presented {
+      settings.presented = false
+      return true
+    }
+    if model.join != nil {
+      model.join = nil
+      return true
+    }
+    if model.error != nil {
+      model.error = nil
+      return true
+    }
+    if let sheet = window.attachedSheet {
+      window.endSheet(sheet)
+      return true
+    }
+    model.goBack()
+    return true
+  }
+
+  @discardableResult
+  private func handleNavForward(in eventWindow: NSWindow?) -> Bool {
+    guard eventWindow === window, !isFullscreenPlaying,
+      window.attachedSheet == nil, !settings.presented
+    else { return false }
+    model.goForward()
+    return true
+  }
+
   @objc private func navigateBack() {
-    if !isFullscreenPlaying && window.attachedSheet == nil && !settings.presented { model.goBack() }
+    handleNavBack(in: NSApp.keyWindow ?? window)
   }
   @objc private func navigateForward() {
-    if !isFullscreenPlaying && window.attachedSheet == nil && !settings.presented {
-      model.goForward()
-    }
+    handleNavForward(in: NSApp.keyWindow ?? window)
   }
   private func argument(_ key: String) -> String? {
     let args = CommandLine.arguments
@@ -1379,6 +1416,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     pumpRunLoop(0.1)
     guard model.isStoreRoot, abs(storeSV.contentView.bounds.origin.y - beforeY) <= 1 else {
       fail("Back while docked lost Store scroll position: got \(storeSV.contentView.bounds.origin.y)")
+    }
+    // Back navigation dismisses Settings without popping Store history.
+    settings.presented = true
+    pumpRunLoop(0.1)
+    guard handleNavBack(in: window.attachedSheet ?? window), !settings.presented, model.isStoreRoot
+    else {
+      fail("Back navigation did not dismiss Settings cleanly")
     }
     // Re-clicking Play on the same docked game expands instead of restarting.
     let samePlayer = player

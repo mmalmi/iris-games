@@ -1042,6 +1042,7 @@ impl Layout {
         // Modal / Full-screen sub-pages.
         if let Some(_room) = lib.lobby.as_ref() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Back, self.top_bar.back);
             self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             self.push_hit(Hit::Chat, [right - 110., 68., 110., 38.]);
             let end = self.bottom - 104.;
@@ -1050,6 +1051,7 @@ impl Layout {
         }
         if lib.options {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Back, self.top_bar.back);
             self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             for (hit, [l, t, bw, bh], _) in settings_actions(lib, w) {
                 self.push_hit(hit, [x + l, t, bw, bh]);
@@ -1058,6 +1060,7 @@ impl Layout {
         }
         if let Some(issue) = lib.issue.as_ref() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Back, self.top_bar.back);
             self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             for i in 0..issue.sessions.len() {
                 let top = 216. + i as f32 * 58.;
@@ -1075,6 +1078,7 @@ impl Layout {
         }
         if lib.invitation().is_some() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Back, self.top_bar.back);
             self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             self.push_hit(Hit::Join, [x + 24., 212., 180., 44.]);
             self.push_hit(Hit::Home, [x + 218., 212., 140., 44.]);
@@ -1082,6 +1086,7 @@ impl Layout {
         }
         if lib.invite_prompt.is_some() {
             self.push_hit(Hit::BrandHome, self.top_bar.brand);
+            self.push_hit(Hit::Back, self.top_bar.back);
             self.push_hit(Hit::Fullscreen, self.top_bar.fullscreen);
             let card_w = w.min(540.);
             let cx = (self.win_w - card_w) * 0.5;
@@ -1811,25 +1816,24 @@ impl Layout {
             p.center_icon(tb.fullscreen, 17., Icon::Expand, TEXT_SUB);
         }
 
-        if lib.options {
-            p.text(
-                tb.brand[0] + tb.brand[2] + 16.,
-                p.text_top(28., 13.),
-                13.,
-                TEXT_SUB,
-                "Tab to switch sections   ·   Esc to close",
-                (tb.fullscreen[0] - (tb.brand[0] + tb.brand[2] + 24.)).max(120.),
-            );
-            return;
-        }
+        let modal_open = lib.options
+            || lib.lobby.is_some()
+            || lib.issue.is_some()
+            || lib.invitation().is_some()
+            || lib.invite_prompt.is_some();
 
-        // Back & Forward buttons.
+        // Back & Forward buttons (always visible, including inside Settings and other sub-views).
         for (hit, rect, enabled, glyph) in [
-            (Hit::Back, tb.back, lib.can_go_back(), Icon::Back),
+            (
+                Hit::Back,
+                tb.back,
+                modal_open || lib.can_go_back(),
+                Icon::Back,
+            ),
             (
                 Hit::Forward,
                 tb.forward,
-                lib.can_go_forward(),
+                !modal_open && lib.can_go_forward(),
                 Icon::Forward,
             ),
         ] {
@@ -1839,12 +1843,21 @@ impl Layout {
             p.center_icon(rect, 16., glyph, if enabled { WHITE } else { DIM });
         }
 
+        if lib.options {
+            let hint_x = tb.forward[0] + tb.forward[2] + 16.;
+            p.text(
+                hint_x,
+                p.text_top(28., 13.),
+                13.,
+                TEXT_SUB,
+                "Tab to switch sections   ·   Esc to close",
+                (tb.fullscreen[0] - hint_x - 8.).max(120.),
+            );
+            return;
+        }
+
         // Centered destination capsule (Store | Library | Open sessions | Live).
-        let in_main = !lib.options
-            && lib.lobby.is_none()
-            && lib.issue.is_none()
-            && lib.invitation().is_none()
-            && lib.invite_prompt.is_none();
+        let in_main = !modal_open;
         p.pill(tb.capsule, PILL_BG);
         p.round_outline(tb.capsule, BORDER_SUBTLE, 18);
 

@@ -712,6 +712,27 @@ fn action(lib: &mut Library, hit: Hit) -> Result<Option<Launch>> {
             return Ok(None);
         }
         Hit::Back => {
+            if lib.preview.take().is_some() {
+                return Ok(None);
+            }
+            if lib.invite_prompt.take().is_some() {
+                return Ok(None);
+            }
+            if lib.lobby.take().is_some() {
+                lib.draft.clear();
+                lib.notice.clear();
+                return Ok(None);
+            }
+            if lib.options {
+                lib.options = false;
+                lib.profile_page = 0;
+                lib.notice.clear();
+                return Ok(None);
+            }
+            if lib.issue.is_some() || lib.invitation().is_some() {
+                lib.home()?;
+                return Ok(None);
+            }
             lib.go_back();
             return Ok(None);
         }
@@ -999,6 +1020,58 @@ fn escape_exits_fullscreen(
         && lib.invite_prompt.is_none()
 }
 
+fn is_nav_back(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::X1,
+            ..
+        }
+    ) || matches!(
+        e,
+        Event::KeyDown {
+            scancode: Some(Key::Left),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+    ) || matches!(
+        e,
+        Event::KeyDown {
+            scancode: Some(Key::LeftBracket),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
+    )
+}
+
+fn is_nav_forward(e: &Event) -> bool {
+    matches!(
+        e,
+        Event::MouseButtonDown {
+            mouse_btn: MouseButton::X2,
+            ..
+        }
+    ) || matches!(
+        e,
+        Event::KeyDown {
+            scancode: Some(Key::Right),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD)
+    ) || matches!(
+        e,
+        Event::KeyDown {
+            scancode: Some(Key::RightBracket),
+            keymod,
+            repeat: false,
+            ..
+        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD)
+    )
+}
+
 fn menu_event(
     lib: &mut Library,
     layout: &Layout,
@@ -1009,6 +1082,7 @@ fn menu_event(
     if let Some(i) = lib.preview {
         let n = lib.screenshots.len();
         let hit = match e {
+            _ if is_nav_back(e) => Hit::ClosePreview,
             Event::KeyDown {
                 scancode: Some(Key::Escape),
                 ..
@@ -1045,6 +1119,7 @@ fn menu_event(
     }
     if let Some(prompt) = lib.invite_prompt.as_mut() {
         let hit = match e {
+            _ if is_nav_back(e) => Some(Hit::LocalInviteCancel),
             Event::KeyDown {
                 scancode: Some(Key::Escape),
                 repeat: false,
@@ -1099,6 +1174,7 @@ fn menu_event(
     }
     if let Some(room) = lib.lobby.as_ref() {
         let hit = match e {
+            _ if is_nav_back(e) => Some(Hit::Chat),
             Event::KeyDown {
                 scancode: Some(Key::Escape | Key::F6),
                 repeat: false,
@@ -1142,6 +1218,7 @@ fn menu_event(
     }
     if lib.options {
         let hit = match e {
+            _ if is_nav_back(e) => Some(Hit::Settings),
             Event::KeyDown {
                 scancode: Some(key),
                 repeat: false,
@@ -1217,6 +1294,7 @@ fn menu_event(
     }
     if lib.issue.is_some() {
         let hit = match e {
+            _ if is_nav_back(e) => Some(Hit::Home),
             Event::KeyDown {
                 scancode: Some(Key::H),
                 repeat: false,
@@ -1270,6 +1348,7 @@ fn menu_event(
     }
     if lib.invitation().is_some() {
         let hit = match e {
+            _ if is_nav_back(e) => Some(Hit::Home),
             Event::KeyDown {
                 scancode: Some(Key::J),
                 repeat: false,
@@ -1362,38 +1441,8 @@ fn menu_event(
             lib.select(1);
             None
         }
-        Event::KeyDown {
-            scancode: Some(Key::Left),
-            keymod,
-            repeat: false,
-            ..
-        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => Some(Hit::Back),
-        Event::KeyDown {
-            scancode: Some(Key::Right),
-            keymod,
-            repeat: false,
-            ..
-        } if keymod.intersects(Mod::LALTMOD | Mod::RALTMOD) => Some(Hit::Forward),
-        Event::KeyDown {
-            scancode: Some(Key::LeftBracket),
-            keymod,
-            repeat: false,
-            ..
-        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) => Some(Hit::Back),
-        Event::KeyDown {
-            scancode: Some(Key::RightBracket),
-            keymod,
-            repeat: false,
-            ..
-        } if keymod.intersects(Mod::LGUIMOD | Mod::RGUIMOD) => Some(Hit::Forward),
-        Event::MouseButtonDown {
-            mouse_btn: MouseButton::X1,
-            ..
-        } => Some(Hit::Back),
-        Event::MouseButtonDown {
-            mouse_btn: MouseButton::X2,
-            ..
-        } => Some(Hit::Forward),
+        _ if is_nav_back(e) => Some(Hit::Back),
+        _ if is_nav_forward(e) => Some(Hit::Forward),
         Event::KeyDown {
             scancode: Some(Key::Escape),
             ..
@@ -4253,6 +4302,45 @@ mod tests {
         assert!(!escape_exits_fullscreen(&esc, &lib, false, true));
         lib.options = false;
         assert!(escape_exits_fullscreen(&esc, &lib, false, true));
+        Ok(())
+    }
+
+    #[test]
+    fn mouse_and_toolbar_back_work_in_settings_and_sub_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::new(dir.path().join("library"), true)?;
+        let mouse_event = |mouse_btn: MouseButton| Event::MouseButtonDown {
+            timestamp: 0,
+            window_id: 0,
+            which: 0,
+            mouse_btn,
+            clicks: 1,
+            x: 0.0,
+            y: 0.0,
+        };
+        assert!(is_nav_back(&mouse_event(MouseButton::X1)));
+        assert!(!is_nav_back(&mouse_event(MouseButton::X2)));
+        assert!(is_nav_forward(&mouse_event(MouseButton::X2)));
+        assert!(!is_nav_forward(&mouse_event(MouseButton::X1)));
+
+        // Settings exposes a clickable Back button in the top bar and closes on Hit::Back.
+        lib.options = true;
+        let layout = Layout::new((1024, 680), &lib);
+        assert!(layout.hit_rect(Hit::Back).is_some());
+        action(&mut lib, Hit::Back)?;
+        assert!(!lib.options);
+
+        // Lobby also exposes Back in the top bar and closes on Hit::Back.
+        lib.lobby = Some(iris_games::lobby::Lobby::new(&lib.settings.prefs));
+        let lobby_layout = Layout::new((1024, 680), &lib);
+        assert!(lobby_layout.hit_rect(Hit::Back).is_some());
+        action(&mut lib, Hit::Back)?;
+        assert!(lib.lobby.is_none());
+
+        // Preview closes on Hit::Back.
+        lib.preview = Some(0);
+        action(&mut lib, Hit::Back)?;
+        assert!(lib.preview.is_none());
         Ok(())
     }
 }
