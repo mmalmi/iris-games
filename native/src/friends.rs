@@ -214,6 +214,7 @@ pub struct Friends {
     active: Option<String>,
     presence: HashMap<String, DecryptedPresence>,
     lan_discovered: HashMap<String, transport::DiscoveredLanPeer>,
+    lan_friends: HashSet<String>,
     cleared_at: HashMap<String, u64>,
     path: Option<PathBuf>,
     contacts: Contacts,
@@ -294,6 +295,7 @@ impl Friends {
             }
         } else if self.link.take().is_some() {
             self.lan_discovered.clear();
+            self.lan_friends.clear();
             self.lan_peers.clear();
         }
     }
@@ -364,6 +366,7 @@ impl Friends {
         self.connected = false;
         self.presence.clear();
         self.lan_discovered.clear();
+        self.lan_friends.clear();
         self.lan_peers.clear();
         self.cleared_at.clear();
         self.threads.clear();
@@ -430,6 +433,7 @@ impl Friends {
         if !self.lan_enabled {
             self.lan_advertising = false;
             self.lan_discovered.clear();
+            self.lan_friends.clear();
             self.lan_peers.clear();
             self.update_connected();
         }
@@ -525,6 +529,7 @@ impl Friends {
         self.lan_discovered
             .get(key)
             .is_some_and(|p| p.expires_at > at)
+            || (self.is_friend(key) && self.lan_friends.contains(key))
     }
 
     fn display_name_for(&self, key: &str, pk: PublicKey) -> String {
@@ -1239,6 +1244,17 @@ impl Friends {
                         changed = true;
                     }
                 }
+                Update::LanFriends(keys) => {
+                    let filtered: HashSet<String> = keys
+                        .into_iter()
+                        .filter(|k| k != &self.owner && self.is_friend(k))
+                        .collect();
+                    if self.lan_friends != filtered {
+                        self.lan_friends = filtered;
+                        self.reconcile(at);
+                        changed = true;
+                    }
+                }
                 Update::Presence(results) => {
                     for item in results {
                         match item {
@@ -1597,6 +1613,20 @@ mod tests {
                 .map(|p| p.relation.as_str()),
             Some("friend")
         );
+
+        // Even if a friend isn't publicly advertising in `lan_discovered`, a verified LAN
+        // transport / LAN pubsub presence still marks their friend row with `lan: true`.
+        inbox.lan_discovered.remove(&peer_a);
+        inbox.lan_friends.insert(peer_a.clone());
+        inbox.reconcile(at);
+        let friend_row = inbox.threads.iter().find(|t| t.key == peer_a).unwrap();
+        assert!(friend_row.friend && friend_row.online && friend_row.lan);
+
+        // Leaving LAN clears `lan: false` cleanly.
+        inbox.lan_friends.clear();
+        inbox.reconcile(at);
+        let friend_row = inbox.threads.iter().find(|t| t.key == peer_a).unwrap();
+        assert!(friend_row.friend && !friend_row.lan);
     }
 
     #[test]

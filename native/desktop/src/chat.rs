@@ -14,6 +14,7 @@ const PANEL: u32 = 0xff2b1918;
 const WHITE: u32 = 0xfffafafa;
 const DIM: u32 = 0xffd0bcb8;
 const LIME: u32 = 0xff78ffd5;
+const LAN_PILL: u32 = 0x2878ffd5;
 
 pub fn format_chat_clock(ms: u64) -> Option<String> {
     if ms == 0 {
@@ -456,35 +457,22 @@ impl Chat {
             }
             let host = hosting(row);
             let detail = if row.request {
-                if row.lan {
-                    "Friend request · LAN".into()
-                } else {
-                    "Friend request".into()
-                }
+                "Friend request".into()
             } else if row.unread > 0 {
                 "New message".into()
             } else if !row.friend {
                 if row.outgoing {
-                    if row.lan {
-                        "Request sent · LAN".into()
-                    } else {
-                        "Request sent".into()
-                    }
+                    "Request sent".into()
                 } else if row.online && row.lan {
-                    "Local network".into()
+                    "On your network".into()
                 } else {
                     "Offline".into()
                 }
             } else if row.online {
-                let base = if row.status.is_empty() {
-                    "Online"
+                if row.status.is_empty() {
+                    "Online".into()
                 } else {
-                    &row.status
-                };
-                if row.lan {
-                    format!("{base} · LAN")
-                } else {
-                    base.into()
+                    row.status.clone()
                 }
             } else if host {
                 "Hosting a game".into()
@@ -494,7 +482,13 @@ impl Chat {
             let accent = !row.request && (row.online || host) && !(!row.friend && row.outgoing);
             let label = display_name(&row.key, &row.name);
             portrait(&mut p, &row.key, 40., y + 7., 32.);
-            p.text(82., y + 4., 16., WHITE, &label, 156.);
+            let name_w = if row.lan { 114. } else { 156. };
+            p.text(82., y + 4., 16., WHITE, &label, name_w);
+            if row.lan {
+                let badge = [202., y + 5., 38., 18.];
+                p.pill(badge, LAN_PILL);
+                p.text_centered(badge, 11., LIME, "LAN", true);
+            }
             p.text(
                 82.,
                 y + 24.,
@@ -512,6 +506,7 @@ impl Chat {
                 let title = display_name(&row.key, &row.name);
                 let show_friend_button = !row.friend && !row.request && friends.signed_in();
                 portrait(&mut p, &row.key, 274., 84., 30.);
+                let lan_extra = if row.lan { 46. } else { 0. };
                 p.text(
                     314.,
                     87.,
@@ -519,30 +514,21 @@ impl Chat {
                     WHITE,
                     &title,
                     if show_friend_button {
-                        (w - 606.).max(140.)
+                        (w - 606. - lan_extra).max(120.)
                     } else {
-                        (w - 470.).max(140.)
+                        (w - 470. - lan_extra).max(140.)
                     },
                 );
                 let host = hosting(row);
                 let status = if row.request {
-                    if row.lan {
-                        "Friend request · LAN".into()
-                    } else {
-                        "Friend request".into()
-                    }
+                    "Friend request".into()
                 } else if !row.friend && row.online && row.lan {
-                    "Local network".into()
+                    "On your network".into()
                 } else if row.online {
-                    let base = if row.status.is_empty() {
-                        "Online"
+                    if row.status.is_empty() {
+                        "Online".into()
                     } else {
-                        &row.status
-                    };
-                    if row.lan {
-                        format!("{base} · LAN")
-                    } else {
-                        base.into()
+                        row.status.clone()
                     }
                 } else if host {
                     "Hosting a game".into()
@@ -550,14 +536,20 @@ impl Chat {
                     "Offline".into()
                 };
                 if show_friend_button {
+                    let status_x = w - 284. - lan_extra;
                     p.text(
-                        w - 284.,
+                        status_x,
                         91.,
                         13.,
                         if row.online || host { LIME } else { DIM },
                         &status,
                         110.,
                     );
+                    if row.lan {
+                        let badge = [w - 214., 89., 38., 18.];
+                        p.pill(badge, LAN_PILL);
+                        p.text_centered(badge, 11., LIME, "LAN", true);
+                    }
                     let btn = header_friend_button(w);
                     p.pill(btn, if row.outgoing { PANEL } else { LIME });
                     p.text_centered(
@@ -572,14 +564,20 @@ impl Chat {
                         true,
                     );
                 } else {
+                    let status_x = w - 150. - lan_extra;
                     p.text(
-                        w - 150.,
+                        status_x,
                         91.,
                         13.,
                         if row.online || host { LIME } else { DIM },
                         &status,
                         124.,
                     );
+                    if row.lan {
+                        let badge = [w - 66., 89., 38., 18.];
+                        p.pill(badge, LAN_PILL);
+                        p.text_centered(badge, 11., LIME, "LAN", true);
+                    }
                 }
                 if row.messages.is_empty() && !row.friend && !row.request {
                     let hint = if friends.signed_in() {
@@ -755,8 +753,10 @@ mod tests {
         let mut row = Thread::default();
         row.key = peer_key.clone();
         row.name = "Fallback Name".into();
+        row.friend = true;
         row.online = true;
         row.lan = true;
+        row.unread = 1;
         lib.settings.friends.threads.push(row);
         let mut chat = Chat::default();
         chat.open();
@@ -779,6 +779,15 @@ mod tests {
         assert_eq!(
             avatar_sprites, 2,
             "expected avatar in both sidebar row and selected detail header"
+        );
+        let lan_badges = frame
+            .hud
+            .iter()
+            .filter(|cmd| matches!(cmd, Hud::Text { text, .. } if text == "LAN"))
+            .count();
+        assert_eq!(
+            lan_badges, 2,
+            "expected LAN badge in both Friends sidebar row (even with unread) and detail header"
         );
         assert!(
             frame

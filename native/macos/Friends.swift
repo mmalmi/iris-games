@@ -103,16 +103,23 @@ private struct FriendsView: View {
 
   private func statusSummary(_ row: Conversation) -> String {
     if row.request {
-      return row.lan == true ? "Friend request · Local network" : "Friend request"
+      return "Friend request"
     }
     if row.online {
       if row.friend != true && row.lan == true {
         return "Local network"
       }
-      let base = (row.status?.isEmpty == false ? row.status! : "Online")
-      return row.lan == true ? "\(base) · Local network" : base
+      return (row.status?.isEmpty == false ? row.status! : "Online")
     }
     return "Offline"
+  }
+
+  private var lanBadge: some View {
+    Text("LAN")
+      .font(.caption2.weight(.semibold))
+      .foregroundStyle(overlayAccent)
+      .padding(.horizontal, 5).padding(.vertical, 1)
+      .background(overlayAccent.opacity(0.14), in: Capsule())
   }
 
   private func send(_ row: Conversation) {
@@ -131,11 +138,7 @@ private struct FriendsView: View {
         Text(item.name).lineLimit(1)
         Spacer(minLength: 4)
         if showLanBadge && item.lan == true {
-          Text("LAN")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(overlayAccent)
-            .padding(.horizontal, 5).padding(.vertical, 1)
-            .background(overlayAccent.opacity(0.14), in: Capsule())
+          lanBadge
         } else if item.friend != true && item.outgoing == true {
           Text("Sent")
             .font(.caption2)
@@ -251,6 +254,9 @@ private struct FriendsView: View {
         if let row = settings.conversations.first(where: { $0.key == panel.selected }) {
           HStack(spacing: 8) {
             Text(row.name).font(.title2.bold()).lineLimit(1)
+            if row.lan == true {
+              lanBadge
+            }
             Spacer()
             Text(statusSummary(row)).font(.callout).foregroundStyle(.secondary)
             if row.friend != true && !row.request && settings.signedIn {

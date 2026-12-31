@@ -104,6 +104,7 @@ pub(super) enum Update {
     LanAdvertising(bool),
     Presence(Vec<DecryptedPresenceResult>),
     LanPeers(Vec<DiscoveredLanPeer>),
+    LanFriends(HashSet<String>),
     Wrap(OpenedFriendWrap),
     Message {
         key: String,
@@ -433,6 +434,21 @@ impl Routes {
             .values()
             .filter(|r| r.expires > at)
             .map(|r| r.peer.pubkey_bytes())
+            .collect()
+    }
+
+    fn lan_friend_keys(&self, connected_lan_peers: &HashSet<String>, at: u64) -> HashSet<String> {
+        if connected_lan_peers.is_empty() {
+            return HashSet::new();
+        }
+        self.directory
+            .iter()
+            .filter(|(pk, r)| {
+                self.friend_keys.contains(*pk)
+                    && r.expires > at
+                    && connected_lan_peers.contains(&r.peer.pubkey_hex())
+            })
+            .map(|(pk, _)| pk.clone())
             .collect()
     }
 
@@ -879,6 +895,8 @@ async fn run(
     let allowed_lan_peers = Arc::new(RwLock::new(HashSet::<String>::new()));
     let mut discovered_hexes = Vec::<String>::new();
     let mut connected_lan_peers = HashSet::<String>::new();
+    let mut lan_pubsub_friends = HashMap::<String, u64>::new();
+    let mut last_lan_friends = HashSet::<String>::new();
 
     let mut pubsub = if cfg.lan_enabled {
         start_lan_pubsub(endpoint.clone(), allowed_lan_peers.clone()).await
@@ -993,6 +1011,11 @@ async fn run(
                     }
                     discovered_hexes.clear();
                     connected_lan_peers.clear();
+                    lan_pubsub_friends.clear();
+                    if !last_lan_friends.is_empty() {
+                        last_lan_friends.clear();
+                        let _ = updates.try_send(Update::LanFriends(HashSet::new()));
+                    }
                     if let Ok(mut guard) = allowed_lan_peers.write() {
                         guard.clear();
                     }
@@ -1149,8 +1172,15 @@ async fn run(
                     )
                     .await;
                     let at = now();
+                    lan_pubsub_friends.retain(|pk, exp| *exp > at && cfg.friend_keys.contains(pk));
                     if let Some(snapshot) = lan.snapshot_if_changed(at) {
                         let _ = updates.try_send(Update::LanPeers(snapshot));
+                    }
+                    let mut next_lan_friends = routes.lan_friend_keys(&connected_lan_peers, at);
+                    next_lan_friends.extend(lan_pubsub_friends.keys().cloned());
+                    if next_lan_friends != last_lan_friends {
+                        last_lan_friends = next_lan_friends.clone();
+                        let _ = updates.try_send(Update::LanFriends(next_lan_friends));
                     }
                     let period = if cfg.browsing {
                         Some(LAN_BROWSE_ACTIVE_INTERVAL)
@@ -1225,11 +1255,29 @@ async fn run(
                         } else if let Some(grant) = routes.grants.get(&ev.pubkey.to_hex()).cloned()
                             && let Some(decoded) = decrypt_presence(&grant, ev, at)
                         {
+                            match &decoded {
+                                DecryptedPresenceResult::Presence(p)
+                                    if cfg.friend_keys.contains(&p.pubkey) && p.expires_at > at =>
+                                {
+                                    lan_pubsub_friends.insert(p.pubkey.clone(), p.expires_at);
+                                }
+                                DecryptedPresenceResult::Clear { pubkey, .. } => {
+                                    lan_pubsub_friends.remove(pubkey);
+                                }
+                                _ => {}
+                            }
                             routes.apply_presence(std::slice::from_ref(&decoded), at);
                             if has_keys {
                                 crate::store::bandwidth::set_verified_friend_peers(
                                     routes.verified_friend_peers(at),
                                 );
+                            }
+                            let mut next_lan_friends =
+                                routes.lan_friend_keys(&connected_lan_peers, at);
+                            next_lan_friends.extend(lan_pubsub_friends.keys().cloned());
+                            if next_lan_friends != last_lan_friends {
+                                last_lan_friends = next_lan_friends.clone();
+                                let _ = updates.try_send(Update::LanFriends(next_lan_friends));
                             }
                             let _ = updates.try_send(Update::Presence(vec![decoded]));
                         }
@@ -1248,6 +1296,19 @@ async fn run(
                 let at = now();
                 routes.apply_presence(&presence_results, at);
                 crate::store::bandwidth::set_verified_friend_peers(routes.verified_friend_peers(at));
+                if cfg.lan_enabled {
+                    let mut next_lan_friends = routes.lan_friend_keys(&connected_lan_peers, at);
+                    next_lan_friends.extend(
+                        lan_pubsub_friends
+                            .iter()
+                            .filter(|(_, exp)| **exp > at)
+                            .map(|(pk, _)| pk.clone()),
+                    );
+                    if next_lan_friends != last_lan_friends {
+                        last_lan_friends = next_lan_friends.clone();
+                        let _ = updates.try_send(Update::LanFriends(next_lan_friends));
+                    }
+                }
                 if !presence_results.is_empty() {
                     let _ = updates.try_send(Update::Presence(presence_results));
                 }

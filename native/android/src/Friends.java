@@ -123,6 +123,29 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
             });
         }
         void back(){selected=null;draft=null;update("focus:");}
+        TextView lanBadge(){
+            TextView badge=ui.label("LAN",11,MINT,true);
+            badge.setPadding(ui.dp(7),ui.dp(2),ui.dp(7),ui.dp(2));
+            badge.setBackground(ui.background(0x28d5ff78,999));
+            return badge;
+        }
+        View personRow(String name,String subtitle,boolean accent,boolean onLan,Runnable action){
+            LinearLayout row=ui.box(true);
+            row.setPadding(ui.dp(14),ui.dp(10),ui.dp(14),ui.dp(10));
+            row.setBackground(ui.background(CARD,14));
+            LinearLayout text=ui.box(false);
+            text.setGravity(Gravity.START);
+            text.addView(ui.label(name,15,WHITE,true));
+            ui.gap(text,3);
+            text.addView(ui.label(subtitle,12,accent?MINT:DIM,false));
+            row.addView(text,new LinearLayout.LayoutParams(0,WRAP,1));
+            if(onLan){
+                ui.gap(row,8);
+                row.addView(lanBadge());
+            }
+            row.setOnClickListener(v->action.run());
+            return row;
+        }
         void render(){
             String input=draft==null?"":draft.getText().toString();
             boolean focused=draft!=null && draft.hasFocus();
@@ -137,6 +160,11 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
             LinearLayout header=ui.box(true);
             header.addView(ui.label(current==null?"Friends & messages":current.optString("name"),19,WHITE,true),
                 new LinearLayout.LayoutParams(0,WRAP,1));
+            if(current!=null && current.optBoolean("lan")){
+                ui.gap(header,8);
+                header.addView(lanBadge());
+                ui.gap(header,8);
+            }
             header.addView(ui.button(selected==null?"Done":"Back",false,()->{
                 if(selected==null)dialog.dismiss();else back();
             }));
@@ -186,13 +214,17 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                         ui.gap(content,7);
                         boolean onLan=row.optBoolean("lan");
                         if(onLan)hasLanThread=true;
+                        boolean rowOnline=row.optBoolean("online");
+                        String rawStatus=row.optString("status","");
                         String info;
                         if(row.optInt("unread")>0)info="New message";
-                        else if(j==1)info=onLan?"Friend request · LAN":"Friend request";
-                        else if(row.optBoolean("online"))info=onLan?"Online · LAN":"Online";
+                        else if(j==1)info="Friend request";
+                        else if(rowOnline)info=rawStatus.isEmpty()?"Online":rawStatus;
                         else info="Offline";
-                        content.addView(ui.button(row.optString("name")+"   ·   "+info,false,()->{
-                            selected=row.optString("key");update("focus:"+selected);
+                        boolean accent=j==0 && (rowOnline || row.optInt("unread")>0);
+                        String rowKey=row.optString("key");
+                        content.addView(personRow(row.optString("name"),info,accent,onLan,()->{
+                            selected=rowKey;update("focus:"+selected);
                         }),MATCH,WRAP);
                     }
                 }
@@ -215,7 +247,8 @@ final class Friends implements Application.ActivityLifecycleCallbacks {
                         else if(row.optBoolean("lan"))info="On local network";
                         else info="Offline";
                         String peerKey=row.optString("key");
-                        content.addView(ui.button(row.optString("name")+"   ·   "+info,false,()->{
+                        boolean onLan=row.optBoolean("lan");
+                        content.addView(personRow(row.optString("name"),info,onLan && !row.optBoolean("outgoing"),onLan,()->{
                             selected=peerKey;update("focus:"+selected);
                         }),MATCH,WRAP);
                         shown++;
