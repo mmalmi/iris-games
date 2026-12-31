@@ -2958,17 +2958,29 @@ fn main() -> Result<()> {
             if let Some(s) = status.as_ref() {
                 active.observe(s, &mut lib, focused && visible, &mut panel);
             }
-            let paused = active.ui.open() && !online;
-            let solo_backgrounded = !smoke && !online && (!focused || !visible);
-            active.player.set_paused(paused || solo_backgrounded);
+            let solo_backgrounded = !should_step_game(focused, visible, online, smoke);
+            let paused = (active.ui.open() && !online) || solo_backgrounded;
+            active.player.set_paused(paused);
             redraw |= active.ui.expire_toast();
             if paused && !redraw {
                 continue;
             }
-            if !should_step_game(focused, visible, online, smoke) {
+            // Startup can finish while another window has focus. Replace the
+            // last shader progress frame without advancing a paused game.
+            let waiting_focus = show_startup_pause(
+                solo_backgrounded,
+                render_visible,
+                active.has_rendered_frame(),
+                redraw,
+            );
+            if solo_backgrounded && !waiting_focus {
                 continue;
             }
-            if !smoke && (!focused || !visible) && background_wait_ms(active.last.elapsed()) > 0 {
+            if online
+                && !smoke
+                && (!focused || !visible)
+                && background_wait_ms(active.last.elapsed()) > 0
+            {
                 continue;
             }
             let (render_w, render_h) = render_extent(render_visible, (w, h), smoke);
@@ -3100,8 +3112,10 @@ fn main() -> Result<()> {
                 }
                 let base = active.frame.hud.len();
                 let flags = active.frame.flags;
-                if waiting_connect {
-                    let message = if starting_runtime {
+                if waiting_focus || waiting_connect {
+                    let message = if waiting_focus {
+                        "Game paused. Focus this window to start."
+                    } else if starting_runtime {
                         "Starting game…"
                     } else {
                         "Connecting to players…"
@@ -3596,6 +3610,10 @@ fn should_step_game(focused: bool, visible: bool, online: bool, smoke: bool) -> 
     smoke || online || (focused && visible)
 }
 
+fn show_startup_pause(background_solo: bool, visible: bool, has_scene: bool, redraw: bool) -> bool {
+    background_solo && visible && !has_scene && redraw
+}
+
 fn background_wait_ms(elapsed: Duration) -> u32 {
     let remaining = BACKGROUND_STEP_INTERVAL.saturating_sub(elapsed);
     if remaining.is_zero() {
@@ -3735,6 +3753,20 @@ mod tests {
         release.send(())?;
         let _ = pending.rx.recv_timeout(timeout)??;
         Ok(())
+    }
+
+    #[test]
+    fn unfocused_startup_replaces_shader_progress_without_stepping() {
+        assert!(!should_step_game(false, true, false, false));
+        assert!(show_startup_pause(true, true, false, true));
+        assert_eq!(
+            plan_game_present(true, false, false, true, false, false, true),
+            PresentPlan::HostOnly
+        );
+        assert!(!show_startup_pause(true, false, false, true));
+        assert!(!show_startup_pause(true, true, true, true));
+        assert!(!show_startup_pause(true, true, false, false));
+        assert!(!show_startup_pause(false, true, false, true));
     }
 
     #[test]
