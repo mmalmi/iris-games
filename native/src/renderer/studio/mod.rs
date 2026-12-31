@@ -575,6 +575,12 @@ impl<'a> PassContext<'a> {
     }
 }
 
+struct PendingPipelineCache {
+    cache: gpu::PipelineCache,
+    path: PathBuf,
+    initial_len: usize,
+}
+
 pub(super) struct Studio {
     shaders: GameShaders,
     uniform_bytes: usize,
@@ -693,11 +699,10 @@ impl Studio {
         if adapter_info.backend == gpu::Backend::Gl && shaders.temporal {
             return None;
         }
-        // WARP compiles and executes the full lighting pipeline on the CPU.
-        // Large games can spend minutes here before presenting a single frame.
-        if adapter_info.backend == gpu::Backend::Dx12
-            && adapter_info.device_type == gpu::DeviceType::Cpu
-        {
+        // Software adapters (Windows WARP, Linux lavapipe/llvmpipe) compile and execute
+        // the full lighting pipeline on the CPU. Large games can spend minutes here
+        // before presenting a single frame.
+        if adapter_info.device_type == gpu::DeviceType::Cpu {
             return None;
         }
         let skip_path = studio_skip_path(cache_dir, adapter_info, &shaders);
@@ -726,7 +731,7 @@ impl Studio {
         device.push_error_scope(gpu::ErrorFilter::Internal);
         device.push_error_scope(gpu::ErrorFilter::OutOfMemory);
         device.push_error_scope(gpu::ErrorFilter::Validation);
-        let result = Self::build(
+        let built = Self::build(
             device,
             queue,
             device_lost,
@@ -756,7 +761,22 @@ impl Studio {
             }
             return None;
         }
-        if let (Some(studio), Some(slot)) = (result.as_ref(), cache)
+        let (studio, pending_cache) = built?;
+        if let Some(pending) = pending_cache {
+            std::thread::Builder::new()
+                .name("iris-vk-cache-save".into())
+                .spawn(move || {
+                    if let Some(data) = pending.cache.get_data()
+                        && !data.is_empty()
+                        && data.len() as u64 <= MAX_PIPELINE_CACHE_BYTES
+                        && data.len() != pending.initial_len
+                    {
+                        let _ = persist_pipeline_cache(&pending.path, &data);
+                    }
+                })
+                .ok();
+        }
+        if let Some(slot) = cache
             && !was_reused
         {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -767,12 +787,35 @@ impl Studio {
                 pipes: Arc::clone(&studio.pipes),
             });
         }
-        result
+        Some(studio)
     }
 
     #[cfg(all(test, target_os = "macos"))]
     pub(super) fn pipes_ptr(&self) -> usize {
         Arc::as_ptr(&self.pipes) as usize
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn material_skin_flags(&self) -> Vec<bool> {
+        self.pipes
+            .materials
+            .iter()
+            .map(|m| m.skin.is_some())
+            .collect()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn tier_material_skin_flags(
+        &self,
+        device: &gpu::Device,
+        tier: usize,
+    ) -> Option<Vec<Option<bool>>> {
+        self.pipes.tier_pipelines(device, tier).map(|tp| {
+            tp.materials
+                .iter()
+                .map(|opt| opt.as_ref().map(|m| m.skin.is_some()))
+                .collect()
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,7 +831,7 @@ impl Studio {
         uniform_bytes: usize,
         reused_pipes: Option<Arc<StudioPipelines>>,
         progress: &super::ShaderProgress,
-    ) -> Option<Self> {
+    ) -> Option<(Self, Option<PendingPipelineCache>)> {
         let smooth = device.create_sampler(&gpu::SamplerDescriptor {
             mag_filter: gpu::FilterMode::Linear,
             min_filter: gpu::FilterMode::Linear,
@@ -884,10 +927,10 @@ impl Studio {
         let spot_lamp = tex2d(device, spot_lamp_size, spot_lamp_size, DEPTH, 1);
         let spot_lamp_view = spot_lamp.create_view(&Default::default());
 
-        let pipes = if let Some(cached) = reused_pipes {
+        let (pipes, pending_cache) = if let Some(cached) = reused_pipes {
             progress.begin(1);
             progress.finish_pipeline();
-            cached
+            (cached, None)
         } else {
             let (pipeline_cache, cache_path, initial_cache_len) =
                 open_pipeline_cache(device, adapter_info, cache_dir);
@@ -900,21 +943,14 @@ impl Studio {
                 pipeline_cache.as_ref(),
                 progress,
             )?;
-            if let (Some(cache), Some(path)) = (pipeline_cache, cache_path)
-                && !device_lost.load(Ordering::Acquire)
-                && let Some(data) = cache.get_data()
-                && !data.is_empty()
-                && data.len() as u64 <= MAX_PIPELINE_CACHE_BYTES
-                && data.len() != initial_cache_len
-            {
-                std::thread::Builder::new()
-                    .name("iris-vk-cache-save".into())
-                    .spawn(move || {
-                        let _ = persist_pipeline_cache(&path, &data);
-                    })
-                    .ok();
-            }
-            Arc::new(built)
+            let pending = pipeline_cache.zip(cache_path).map(|(cache, path)| {
+                PendingPipelineCache {
+                    cache,
+                    path,
+                    initial_len: initial_cache_len,
+                }
+            });
+            (Arc::new(built), pending)
         };
         let depth_group = Self::make_depth_group(
             device,
@@ -939,7 +975,8 @@ impl Studio {
             });
 
         let lights_cap = if shaders.lights { lights_bytes } else { 0 };
-        Some(Self {
+        Some((
+            Self {
             shaders,
             uniform_bytes,
             lights_bytes,
@@ -1005,7 +1042,7 @@ impl Studio {
             indirect_shadow_cutout: Vec::new(),
             indirect_spot: Vec::new(),
             indirect_lamp: Vec::new(),
-        })
+        }, pending_cache))
     }
 
     pub fn invalidate_materials(&mut self) {

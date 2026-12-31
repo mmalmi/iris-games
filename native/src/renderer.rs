@@ -63,7 +63,7 @@ pub struct ShaderProgress {
 impl ShaderProgress {
     fn begin(&self, total: usize) {
         self.completed.store(0, Ordering::Relaxed);
-        self.total.store(total, Ordering::Relaxed);
+        self.total.store(total, Ordering::Release);
     }
 
     fn finish_pipeline(&self) {
@@ -75,15 +75,13 @@ impl ShaderProgress {
     }
 
     pub fn counts(&self) -> (usize, usize) {
-        (
-            self.completed.load(Ordering::Acquire),
-            self.total.load(Ordering::Relaxed),
-        )
+        let total = self.total.load(Ordering::Acquire);
+        let done = self.completed.load(Ordering::Acquire).min(total);
+        (done, total)
     }
 
     pub fn fraction(&self) -> f32 {
-        let done = self.completed.load(Ordering::Acquire);
-        let total = self.total.load(Ordering::Relaxed);
+        let (done, total) = self.counts();
         done as f32 / total.max(1) as f32
     }
 }

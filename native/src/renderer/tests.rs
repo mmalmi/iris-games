@@ -2556,3 +2556,244 @@ struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
     );
     Ok(())
 }
+
+#[test]
+fn studio_progress_counts_solid_and_material_pipelines_and_aligns_tier_mats() -> Result<()> {
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .context("GPU adapter")?;
+    let font = test_font()?;
+    let graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    let world = r#"
+override LEAN: bool = false;
+override MAX_TIER: u32 = 3u;
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(7) var<storage, read> bones: array<mat4x4f>;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct SV { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @location(4) j: vec4u, @location(5) w: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+@vertex fn shadow(v: V) -> @builtin(position) vec4f { return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn skinShadow(v: SV) -> @builtin(position) vec4f { let _b = bones[v.j.x]; return g.vp * objects[v.idx].model * vec4f(v.pos, 1.0); }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@vertex fn skinVertex(v: SV) -> F { let _b = bones[v.j.x]; return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn fragment(_f: F) -> @location(0) vec4f { return vec4f(f32(MAX_TIER) * 0.25, select(0.2, 0.8, LEAN), 0.2, 1.0); }
+@fragment fn skyFragment(_f: F) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+@fragment fn mistFragment(_f: F) -> @location(0) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); }
+"#;
+    let mat_wgsl = r#"
+override LEAN: bool = false;
+override MAX_TIER: u32 = 3u;
+struct Globals { vp: mat4x4f, eye: vec4f }
+struct Instance { model: mat4x4f, tint: vec4f, info: vec4u }
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> objects: array<Instance>;
+@group(0) @binding(2) var shadows: texture_depth_2d;
+@group(0) @binding(3) var compare: sampler_comparison;
+@group(0) @binding(4) var mirror_tex: texture_2d<f32>;
+@group(0) @binding(5) var local_shadows: texture_depth_2d;
+@group(0) @binding(6) var iso_repeat: sampler;
+@group(0) @binding(7) var<storage, read> bones: array<mat4x4f>;
+@group(1) @binding(0) var surface: texture_2d<f32>;
+@group(1) @binding(1) var linear: sampler;
+struct V { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @builtin(instance_index) idx: u32 }
+struct SV { @location(0) pos: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) c: vec4f, @location(4) j: vec4u, @location(5) w: vec4f, @builtin(instance_index) idx: u32 }
+struct F { @builtin(position) clip: vec4f }
+@vertex fn vertex(v: V) -> F { return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@vertex fn skinVertex(v: SV) -> F { let _b = bones[v.j.x]; return F(g.vp * objects[v.idx].model * vec4f(v.pos, 1.0)); }
+@fragment fn matFrag(_f: F) -> @location(0) vec4f { return vec4f(f32(MAX_TIER) * 0.25, select(0.1, 0.9, LEAN), 0.5, 1.0); }
+"#;
+    let lens = r#"
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+@group(0) @binding(2) var glow: texture_2d<f32>;
+struct Out { @builtin(position) p: vec4f, @location(0) uv: vec2f }
+@vertex fn screen(@builtin(vertex_index) i: u32) -> Out {
+    let v = vec2f(f32(i & 1u) * 2.0, f32(i >> 1u) * 2.0);
+    return Out(vec4f(v * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), v);
+}
+@fragment fn copy(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn tent(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv); }
+@fragment fn bright(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) * 0.0; }
+@fragment fn lens(o: Out) -> @location(0) vec4f { return textureSample(src, smp, o.uv) + textureSample(glow, smp, o.uv) * 0.0; }
+"#;
+    let base_shaders = GameShaders {
+        world: world.into(),
+        lens: lens.into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: true,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: Vec::new(),
+    };
+    let base_progress = ShaderProgress::default();
+    let base_studio = Studio::new_with_cache(
+        &graphics.device,
+        &graphics.queue,
+        &graphics.device_lost,
+        &graphics.adapter_info,
+        None,
+        graphics.hdr_rgb,
+        graphics.format,
+        base_shaders.clone(),
+        &base_progress,
+        None,
+    );
+    assert!(base_studio.is_some());
+    let (base_done, base_total) = base_progress.counts();
+    assert_eq!(base_done, base_total);
+    // 1 solid + 10 base jobs (skinSolid, mist, skinMist, sky, lens, shadow, skinShadow, copy, tent, bright) = 11.
+    assert_eq!(base_total, 11);
+
+    let mut with_mats = base_shaders;
+    with_mats.materials = vec![
+        crate::runtime::lighting::MaterialShader {
+            name: "mat_no_tier".into(),
+            stage: crate::runtime::lighting::MaterialStage::Solid,
+            fragment: "fragment".into(),
+            vertex: None,
+            skin_vertex: None,
+            wgsl: None,
+            lean: false,
+            tier_variants: false,
+            tangent: false,
+        },
+        crate::runtime::lighting::MaterialShader {
+            name: "mat_skinned_tier".into(),
+            stage: crate::runtime::lighting::MaterialStage::Solid,
+            fragment: "matFrag".into(),
+            vertex: Some("vertex".into()),
+            skin_vertex: Some("skinVertex".into()),
+            wgsl: Some(mat_wgsl.into()),
+            lean: true,
+            tier_variants: true,
+            tangent: false,
+        },
+    ];
+    let mat_progress = ShaderProgress::default();
+    let mat_studio = Studio::new_with_cache(
+        &graphics.device,
+        &graphics.queue,
+        &graphics.device_lost,
+        &graphics.adapter_info,
+        None,
+        graphics.hdr_rgb,
+        graphics.format,
+        with_mats,
+        &mat_progress,
+        None,
+    )
+    .context("Studio with named materials")?;
+    let (mat_done, mat_total) = mat_progress.counts();
+    assert_eq!(mat_done, mat_total);
+    // +1 base (mat_no_tier) +2 base+skin (mat_skinned_tier) = +3 pipelines included in progress.
+    assert_eq!(mat_total, base_total + 3);
+    assert_eq!(mat_progress.fraction(), 1.0);
+    assert_eq!(mat_studio.material_skin_flags(), vec![false, true]);
+
+    // Wait for background tier-0 compile and verify slot alignment ([None, Some(true)]).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let tier0_flags = loop {
+        if let Some(flags) = mat_studio.tier_material_skin_flags(&graphics.device, 0) {
+            break flags;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for tier-0 material pipelines"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(tier0_flags, vec![None, Some(true)]);
+    Ok(())
+}
+
+#[test]
+fn studio_skips_cpu_software_adapters_for_vulkan_and_dx12() -> Result<()> {
+    let instance = gpu::Instance::default();
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))
+        .context("GPU adapter")?;
+    let font = test_font()?;
+    let graphics = Graphics::new(&adapter, gpu::TextureFormat::Bgra8Unorm, &font)?;
+    let shaders = GameShaders {
+        world: "fn f(){}".into(),
+        lens: "fn g(){}".into(),
+        reflection: false,
+        local_shadow: false,
+        cutout_shadow: false,
+        field: false,
+        skinning: false,
+        aux_texture: false,
+        gbuffer: false,
+        post_scene: false,
+        lights: false,
+        lamp_shadow: false,
+        lamps: 0,
+        uniform_bytes: DEFAULT_GPU_UNIFORMS,
+        lights_bytes: DEFAULT_GPU_LIGHTS,
+        temporal: false,
+        gi_half: false,
+        cloud_half: false,
+        sky_wgsl: None,
+        cutout_prepass_wgsl: None,
+        lamp_cull: false,
+        cutout_solid: false,
+        cutout_prepass: false,
+        split_solid: false,
+        lean_variants: false,
+        tier_variants: false,
+        materials: Vec::new(),
+    };
+    for backend in [gpu::Backend::Vulkan, gpu::Backend::Dx12] {
+        let mut cpu_info = graphics.adapter_info.clone();
+        cpu_info.backend = backend;
+        cpu_info.device_type = gpu::DeviceType::Cpu;
+        let progress = ShaderProgress::default();
+        let studio = Studio::new_with_cache(
+            &graphics.device,
+            &graphics.queue,
+            &graphics.device_lost,
+            &cpu_info,
+            None,
+            graphics.hdr_rgb,
+            graphics.format,
+            shaders.clone(),
+            &progress,
+            None,
+        );
+        assert!(
+            studio.is_none(),
+            "CPU software adapter on {backend:?} must skip Studio shaders"
+        );
+        assert_eq!(progress.counts(), (0, 0));
+    }
+    Ok(())
+}

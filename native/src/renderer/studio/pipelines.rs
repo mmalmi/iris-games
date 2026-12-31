@@ -66,14 +66,13 @@ pub(super) struct MaterialPipelinePair {
 }
 
 struct TierMaterialSpec {
-    module: gpu::ShaderModule,
+    module: Option<gpu::ShaderModule>,
     stage: MaterialStage,
     vertex: String,
     skin_vertex: Option<String>,
     fragment: String,
     lean: bool,
     tangent: bool,
-    tier_variants: bool,
 }
 
 fn depth_state(write: bool, constant: i32, slope: f32) -> gpu::DepthStencilState {
@@ -143,7 +142,7 @@ struct TierBuilder {
     skinning: bool,
     use_prepass: bool,
     use_cutout_prepass: bool,
-    materials: Vec<TierMaterialSpec>,
+    materials: Vec<Option<TierMaterialSpec>>,
 }
 
 impl TierBuilder {
@@ -287,10 +286,9 @@ impl TierBuilder {
             materials: self
                 .materials
                 .iter()
-                .map(|m| {
-                    if !m.tier_variants {
-                        return None;
-                    }
+                .map(|opt| {
+                    let m = opt.as_ref()?;
+                    let mat_mod = m.module.as_ref().unwrap_or(&self.module);
                     let targets = match m.stage {
                         MaterialStage::Mist => mist_targets,
                         MaterialStage::Solid | MaterialStage::Cutout => solid_targets,
@@ -310,13 +308,13 @@ impl TierBuilder {
                         label: Some("matTier"),
                         layout: Some(&self.world_layout),
                         vertex: gpu::VertexState {
-                            module: &m.module,
+                            module: mat_mod,
                             entry_point: Some(&m.vertex),
                             compilation_options: Default::default(),
                             buffers: vbuf,
                         },
                         fragment: Some(gpu::FragmentState {
-                            module: &m.module,
+                            module: mat_mod,
                             entry_point: Some(&m.fragment),
                             compilation_options: gpu::PipelineCompilationOptions {
                                 constants,
@@ -343,13 +341,13 @@ impl TierBuilder {
                                 label: Some("matSkinTier"),
                                 layout: Some(&self.world_layout),
                                 vertex: gpu::VertexState {
-                                    module: &m.module,
+                                    module: mat_mod,
                                     entry_point: Some(sv),
                                     compilation_options: Default::default(),
                                     buffers: svbuf,
                                 },
                                 fragment: Some(gpu::FragmentState {
-                                    module: &m.module,
+                                    module: mat_mod,
                                     entry_point: Some(&m.fragment),
                                     compilation_options: gpu::PipelineCompilationOptions {
                                         constants,
@@ -978,24 +976,9 @@ impl StudioPipelines {
                 })
             };
 
-        // Probe `solid` first: populates the Vulkan PipelineCache before remaining pipelines
-        // run, and fails fast (~3 s instead of ~25 s) on mobile drivers (e.g. PowerVR)
-        // that reject monolithic world shaders with VK_ERROR_UNKNOWN.
-        let solid = make_world(
-            "solid",
-            &world_layout,
-            "vertex",
-            &STATIC_VBUF,
-            Some(solid_entry),
-            solid_targets,
-            solid_depth(),
-        );
-        if device_lost.load(Ordering::Acquire) {
-            return None;
-        }
-
-        // Compile remaining Studio pipelines in parallel (longest fragment shaders first) across
-        // CPU cores so cold Vulkan/Metal/DX12 shader compilation doesn't stall on one core.
+        // Build the full job list (base + per-surface material pipelines) up front so
+        // `ShaderProgress` reports every compiled pipeline from `0/N` through `N/N` with no
+        // uncounted serial work after 100%, and so heavy material shaders compile in parallel.
         const LAMP_ENTRIES: [&str; 4] = ["lampShadow", "lampShadow1", "lampShadow2", "lampShadow3"];
         const SKIN_LAMP_ENTRIES: [&str; 4] = [
             "skinLampShadow",
@@ -1005,11 +988,160 @@ impl StudioPipelines {
         ];
         const N_SLOTS: usize = 43;
         const LEAN_CONST: [(&str, f64); 1] = [("LEAN", 1.0)];
-        type Job<'a> = (usize, Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>);
-        let mut jobs: Vec<Job<'_>> = Vec::with_capacity(N_SLOTS);
-        // Heavy world fragment shaders first (LPT scheduling).
+        type BuiltMaterial = (MaterialPipelinePair, Option<TierMaterialSpec>);
+        type CoreJobFn<'a> = Box<dyn FnOnce() -> gpu::RenderPipeline + Send + 'a>;
+        type MatJobFn<'a> =
+            Box<dyn FnOnce(&crate::renderer::ShaderProgress) -> Option<BuiltMaterial> + Send + 'a>;
+        enum CompileJob<'a> {
+            Core(usize, CoreJobFn<'a>),
+            Material(usize, MatJobFn<'a>),
+        }
+        let has_skin = skin_layouts.is_some();
+        let has_tier_variants =
+            shaders.tier_variants || shaders.materials.iter().any(|m| m.tier_variants);
+        let mut jobs: Vec<CompileJob<'_>> =
+            Vec::with_capacity(N_SLOTS + shaders.materials.len());
+        let mut core_count = 0usize;
+        macro_rules! push_core {
+            ($slot:expr, $f:expr $(,)?) => {{
+                core_count += 1;
+                jobs.push(CompileJob::Core($slot, $f));
+            }};
+        }
+        // Schedule heaviest per-surface material shaders first (LPT) so cold Vulkan/Metal/DX12
+        // compilation saturates all worker threads instead of stalling on a serial tail.
+        let mut mat_order: Vec<usize> = (0..shaders.materials.len()).collect();
+        mat_order.sort_by(|&a, &b| {
+            let weight = |idx: usize| {
+                let m = &shaders.materials[idx];
+                let bytes = m.wgsl.as_deref().map_or(shaders.world.len(), str::len);
+                let pipes = 1 + usize::from(has_skin && m.skin_vertex.is_some());
+                bytes.saturating_mul(pipes)
+            };
+            weight(b).cmp(&weight(a))
+        });
+        let module_ref = &module;
+        let world_layout_ref = &world_layout;
+        let mut mat_pipe_count = 0usize;
+        for mat_idx in mat_order {
+            let m = &shaders.materials[mat_idx];
+            let has_mat_skin = has_skin && m.skin_vertex.is_some();
+            mat_pipe_count += 1 + usize::from(has_mat_skin);
+            let mat_targets = match m.stage {
+                MaterialStage::Mist => mist_targets,
+                MaterialStage::Solid | MaterialStage::Cutout => solid_targets,
+            };
+            let mat_ds = match m.stage {
+                MaterialStage::Mist => depth_state(false, 0, 0.0),
+                MaterialStage::Cutout => cutout_depth(),
+                MaterialStage::Solid => solid_depth(),
+            };
+            let mat_consts: &[(&str, f64)] = if m.lean { &LEAN_CONST } else { &[] };
+            let vbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                &TANGENT_VBUF
+            } else {
+                &STATIC_VBUF
+            };
+            let vs = m.vertex.as_deref().unwrap_or("vertex");
+            jobs.push(CompileJob::Material(
+                mat_idx,
+                Box::new(move |progress| {
+                    let mat_mod_opt = m.wgsl.as_deref().map(|src| {
+                        device.create_shader_module(gpu::ShaderModuleDescriptor {
+                            label: Some(&m.name),
+                            source: gpu::ShaderSource::Wgsl(src.into()),
+                        })
+                    });
+                    if device_lost.load(Ordering::Acquire)
+                        || progress.cancelled.load(Ordering::Acquire)
+                    {
+                        return None;
+                    }
+                    let mat_mod = mat_mod_opt.as_ref().unwrap_or(module_ref);
+                    let base = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                        label: Some(&m.name),
+                        layout: Some(world_layout_ref),
+                        vertex: gpu::VertexState {
+                            module: mat_mod,
+                            entry_point: Some(vs),
+                            compilation_options: Default::default(),
+                            buffers: vbuf,
+                        },
+                        fragment: Some(gpu::FragmentState {
+                            module: mat_mod,
+                            entry_point: Some(&m.fragment),
+                            compilation_options: gpu::PipelineCompilationOptions {
+                                constants: mat_consts,
+                                ..Default::default()
+                            },
+                            targets: mat_targets,
+                        }),
+                        primitive: Default::default(),
+                        depth_stencil: Some(mat_ds.clone()),
+                        multisample: Default::default(),
+                        multiview: None,
+                        cache: pipeline_cache,
+                    });
+                    progress.finish_pipeline();
+                    let skin = if has_mat_skin {
+                        if device_lost.load(Ordering::Acquire)
+                            || progress.cancelled.load(Ordering::Acquire)
+                        {
+                            return None;
+                        }
+                        let sv = m.skin_vertex.as_deref().unwrap();
+                        let svbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
+                            &SKIN_TANGENT_VBUF
+                        } else {
+                            &SKIN_VBUF
+                        };
+                        let pipe = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
+                            label: Some(&m.name),
+                            layout: Some(world_layout_ref),
+                            vertex: gpu::VertexState {
+                                module: mat_mod,
+                                entry_point: Some(sv),
+                                compilation_options: Default::default(),
+                                buffers: svbuf,
+                            },
+                            fragment: Some(gpu::FragmentState {
+                                module: mat_mod,
+                                entry_point: Some(&m.fragment),
+                                compilation_options: gpu::PipelineCompilationOptions {
+                                    constants: mat_consts,
+                                    ..Default::default()
+                                },
+                                targets: mat_targets,
+                            }),
+                            primitive: Default::default(),
+                            depth_stencil: Some(mat_ds),
+                            multisample: Default::default(),
+                            multiview: None,
+                            cache: pipeline_cache,
+                        });
+                        progress.finish_pipeline();
+                        Some(pipe)
+                    } else {
+                        None
+                    };
+                    let tier_spec = (has_tier_variants && m.tier_variants).then(|| {
+                        TierMaterialSpec {
+                            module: mat_mod_opt,
+                            stage: m.stage,
+                            vertex: vs.to_string(),
+                            skin_vertex: m.skin_vertex.clone(),
+                            fragment: m.fragment.clone(),
+                            lean: m.lean,
+                            tangent: m.tangent,
+                        }
+                    });
+                    Some((MaterialPipelinePair { base, skin }, tier_spec))
+                }),
+            ));
+        }
+        // Heavy world fragment shaders next (LPT scheduling).
         if shaders.lean_variants {
-            jobs.push((
+            push_core!(
                 37,
                 Box::new(|| {
                     make_world_const(
@@ -1023,9 +1155,9 @@ impl StudioPipelines {
                         solid_depth(),
                     )
                 }),
-            ));
+            );
             if shaders.split_solid {
-                jobs.push((
+                push_core!(
                     38,
                     Box::new(|| {
                         make_world_const(
@@ -1039,10 +1171,10 @@ impl StudioPipelines {
                             solid_depth(),
                         )
                     }),
-                ));
+                );
             }
             if shaders.cutout_solid {
-                jobs.push((
+                push_core!(
                     40,
                     Box::new(|| {
                         make_world_const(
@@ -1056,9 +1188,9 @@ impl StudioPipelines {
                             cutout_depth(),
                         )
                     }),
-                ));
+                );
             }
-            jobs.push((
+            push_core!(
                 39,
                 Box::new(|| {
                     make_mod_const(
@@ -1073,8 +1205,8 @@ impl StudioPipelines {
                         depth_state(true, 0, 0.0),
                     )
                 }),
-            ));
-            jobs.push((
+            );
+            push_core!(
                 41,
                 Box::new(|| {
                     make_world_const(
@@ -1088,10 +1220,10 @@ impl StudioPipelines {
                         depth_state(false, 0, 0.0),
                     )
                 }),
-            ));
+            );
         }
         if shaders.split_solid {
-            jobs.push((
+            push_core!(
                 33,
                 Box::new(|| {
                     make_world(
@@ -1104,9 +1236,9 @@ impl StudioPipelines {
                         solid_depth(),
                     )
                 }),
-            ));
+            );
             if skin_layouts.is_some() {
-                jobs.push((
+                push_core!(
                     34,
                     Box::new(|| {
                         make_world(
@@ -1119,11 +1251,11 @@ impl StudioPipelines {
                             solid_depth(),
                         )
                     }),
-                ));
+                );
             }
         }
         if skin_layouts.is_some() {
-            jobs.push((
+            push_core!(
                 15,
                 Box::new(|| {
                     make_world(
@@ -1136,10 +1268,10 @@ impl StudioPipelines {
                         solid_depth(),
                     )
                 }),
-            ));
+            );
         }
         if use_prepass {
-            jobs.push((
+            push_core!(
                 31,
                 Box::new(|| {
                     make_world(
@@ -1152,9 +1284,9 @@ impl StudioPipelines {
                         prepass_depth(),
                     )
                 }),
-            ));
+            );
             if skin_layouts.is_some() {
-                jobs.push((
+                push_core!(
                     32,
                     Box::new(|| {
                         make_world(
@@ -1167,11 +1299,11 @@ impl StudioPipelines {
                             prepass_depth(),
                         )
                     }),
-                ));
+                );
             }
         }
         if use_cutout_prepass {
-            jobs.push((
+            push_core!(
                 35,
                 Box::new(|| {
                     make_mod_const(
@@ -1186,9 +1318,9 @@ impl StudioPipelines {
                         prepass_depth(),
                     )
                 }),
-            ));
+            );
             if skin_layouts.is_some() {
-                jobs.push((
+                push_core!(
                     36,
                     Box::new(|| {
                         make_mod_const(
@@ -1203,11 +1335,11 @@ impl StudioPipelines {
                             prepass_depth(),
                         )
                     }),
-                ));
+                );
             }
         }
         if shaders.cutout_solid {
-            jobs.push((
+            push_core!(
                 5,
                 Box::new(|| {
                     make_world(
@@ -1220,9 +1352,9 @@ impl StudioPipelines {
                         cutout_depth(),
                     )
                 }),
-            ));
+            );
             if skin_layouts.is_some() {
-                jobs.push((
+                push_core!(
                     16,
                     Box::new(|| {
                         make_world(
@@ -1235,10 +1367,10 @@ impl StudioPipelines {
                             cutout_depth(),
                         )
                     }),
-                ));
+                );
             }
         }
-        jobs.push((
+        push_core!(
             10,
             Box::new(|| {
                 make_world(
@@ -1251,9 +1383,9 @@ impl StudioPipelines {
                     depth_state(false, 0, 0.0),
                 )
             }),
-        ));
+        );
         if skin_layouts.is_some() {
-            jobs.push((
+            push_core!(
                 18,
                 Box::new(|| {
                     make_world(
@@ -1266,10 +1398,10 @@ impl StudioPipelines {
                         depth_state(false, 0, 0.0),
                     )
                 }),
-            ));
+            );
         }
         if shaders.reflection {
-            jobs.push((
+            push_core!(
                 7,
                 Box::new(|| {
                     make_world(
@@ -1282,9 +1414,9 @@ impl StudioPipelines {
                         depth_state(true, 0, 0.0),
                     )
                 }),
-            ));
+            );
             if skin_layouts.is_some() {
-                jobs.push((
+                push_core!(
                     17,
                     Box::new(|| {
                         make_world(
@@ -1297,11 +1429,11 @@ impl StudioPipelines {
                             depth_state(true, 0, 0.0),
                         )
                     }),
-                ));
+                );
             }
         }
         if shaders.field {
-            jobs.push((
+            push_core!(
                 6,
                 Box::new(|| {
                     make_world(
@@ -1314,9 +1446,9 @@ impl StudioPipelines {
                         depth_state(true, 0, 0.0),
                     )
                 }),
-            ));
+            );
         }
-        jobs.push((
+        push_core!(
             8,
             Box::new(|| {
                 make_mod_const(
@@ -1331,9 +1463,9 @@ impl StudioPipelines {
                     depth_state(true, 0, 0.0),
                 )
             }),
-        ));
+        );
         if shaders.reflection && (hdr_rgb != HDR || shaders.gbuffer) {
-            jobs.push((
+            push_core!(
                 9,
                 Box::new(|| {
                     make_mod_const(
@@ -1348,10 +1480,10 @@ impl StudioPipelines {
                         depth_state(true, 0, 0.0),
                     )
                 }),
-            ));
+            );
         }
         if let Some(cpl) = cloud_pipe_layout.as_ref() {
-            jobs.push((
+            push_core!(
                 42,
                 Box::new(move || {
                     device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
@@ -1380,21 +1512,21 @@ impl StudioPipelines {
                         cache: pipeline_cache,
                     })
                 }),
-            ));
+            );
         }
         // Post-processing shaders.
         if let Some(gpl) = gi_pipe_layout.as_ref() {
-            jobs.push((22, Box::new(move || make_post("gi", HDR, Some(gpl)))));
+            push_core!(22, Box::new(move || make_post("gi", HDR, Some(gpl))));
         }
         if let Some(rpl) = resolve_pipe_layout.as_ref() {
-            jobs.push((23, Box::new(move || make_post("resolve", HDR, Some(rpl)))));
+            push_core!(23, Box::new(move || make_post("resolve", HDR, Some(rpl))));
         }
-        jobs.push((
+        push_core!(
             24,
             Box::new(|| make_post("lens", output, lens_pipe_layout.as_ref())),
-        ));
+        );
         // Shadow and lightweight post shaders.
-        jobs.push((
+        push_core!(
             0,
             Box::new(|| {
                 make_world(
@@ -1407,9 +1539,9 @@ impl StudioPipelines {
                     depth_state(true, 1, 1.55),
                 )
             }),
-        ));
+        );
         if shaders.local_shadow {
-            jobs.push((
+            push_core!(
                 1,
                 Box::new(|| {
                     make_world(
@@ -1422,7 +1554,7 @@ impl StudioPipelines {
                         depth_state(true, 1, 1.4),
                     )
                 }),
-            ));
+            );
         }
         let lamp_count = if shaders.lamp_shadow {
             shaders.lamps.clamp(1, 4) as usize
@@ -1430,10 +1562,9 @@ impl StudioPipelines {
             0
         };
         let shadow_layout_ref = &shadow_layout;
-        for k in 0..lamp_count {
-            let entry = LAMP_ENTRIES[k];
+        for (k, &entry) in LAMP_ENTRIES.iter().enumerate().take(lamp_count) {
             let slot = if k == 0 { 2 } else { 24 + k };
-            jobs.push((
+            push_core!(
                 slot,
                 Box::new(move || {
                     make_world(
@@ -1446,10 +1577,10 @@ impl StudioPipelines {
                         depth_state(true, 1, 1.4),
                     )
                 }),
-            ));
+            );
         }
         if shaders.cutout_shadow {
-            jobs.push((
+            push_core!(
                 3,
                 Box::new(|| {
                     make_world(
@@ -1462,10 +1593,10 @@ impl StudioPipelines {
                         depth_state(true, 1, 1.55),
                     )
                 }),
-            ));
+            );
         }
         if let Some((skin_shadow_layout, skin_cutout_layout)) = skin_layouts.as_ref() {
-            jobs.push((
+            push_core!(
                 11,
                 Box::new(move || {
                     make_world(
@@ -1478,9 +1609,9 @@ impl StudioPipelines {
                         depth_state(true, 1, 1.55),
                     )
                 }),
-            ));
+            );
             if shaders.local_shadow {
-                jobs.push((
+                push_core!(
                     12,
                     Box::new(move || {
                         make_world(
@@ -1493,12 +1624,11 @@ impl StudioPipelines {
                             depth_state(true, 1, 1.4),
                         )
                     }),
-                ));
+                );
             }
-            for k in 0..lamp_count {
-                let entry = SKIN_LAMP_ENTRIES[k];
+            for (k, &entry) in SKIN_LAMP_ENTRIES.iter().enumerate().take(lamp_count) {
                 let slot = if k == 0 { 13 } else { 27 + k };
-                jobs.push((
+                push_core!(
                     slot,
                     Box::new(move || {
                         make_world(
@@ -1511,10 +1641,10 @@ impl StudioPipelines {
                             depth_state(true, 1, 1.4),
                         )
                     }),
-                ));
+                );
             }
             if shaders.cutout_shadow {
-                jobs.push((
+                push_core!(
                     14,
                     Box::new(move || {
                         make_world(
@@ -1527,14 +1657,43 @@ impl StudioPipelines {
                             depth_state(true, 1, 1.55),
                         )
                     }),
-                ));
+                );
             }
         }
-        jobs.push((19, Box::new(|| make_post("copy", hdr_rgb, None))));
-        jobs.push((20, Box::new(|| make_post("tent", hdr_rgb, None))));
-        jobs.push((21, Box::new(|| make_post("bright", hdr_rgb, None))));
+        push_core!(
+            19,
+            Box::new(|| make_post("copy", hdr_rgb, None))
+        );
+        push_core!(
+            20,
+            Box::new(|| make_post("tent", hdr_rgb, None))
+        );
+        push_core!(
+            21,
+            Box::new(|| make_post("bright", hdr_rgb, None))
+        );
 
-        progress.begin(jobs.len());
+        progress.begin(1 + core_count + mat_pipe_count);
+        if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        // Probe `solid` first: populates the Vulkan PipelineCache before remaining pipelines
+        // run, and fails fast (~3 s instead of ~25 s) on mobile drivers (e.g. PowerVR)
+        // that reject monolithic world shaders with VK_ERROR_UNKNOWN.
+        let solid = make_world(
+            "solid",
+            &world_layout,
+            "vertex",
+            &STATIC_VBUF,
+            Some(solid_entry),
+            solid_targets,
+            solid_depth(),
+        );
+        if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        progress.finish_pipeline();
+
         let workers = std::thread::available_parallelism()
             .map_or(2, |n| n.get())
             .clamp(1, 8)
@@ -1542,33 +1701,33 @@ impl StudioPipelines {
         let queue = std::sync::Mutex::new(std::collections::VecDeque::from(jobs));
         let results: std::sync::Mutex<Vec<Option<gpu::RenderPipeline>>> =
             std::sync::Mutex::new((0..N_SLOTS).map(|_| None).collect());
-        if workers <= 1 {
-            while let Some((slot, job)) = queue.lock().unwrap().pop_front() {
-                if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                let pipe = job();
-                results.lock().unwrap()[slot] = Some(pipe);
-                progress.finish_pipeline();
+        let mat_results: std::sync::Mutex<Vec<Option<BuiltMaterial>>> =
+            std::sync::Mutex::new((0..shaders.materials.len()).map(|_| None).collect());
+        let run_worker = || loop {
+            if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
+                break;
             }
+            let next = queue.lock().unwrap().pop_front();
+            let Some(job) = next else { break };
+            match job {
+                CompileJob::Core(slot, f) => {
+                    let pipe = f();
+                    results.lock().unwrap()[slot] = Some(pipe);
+                    progress.finish_pipeline();
+                }
+                CompileJob::Material(mat_idx, f) => {
+                    if let Some(built) = f(progress) {
+                        mat_results.lock().unwrap()[mat_idx] = Some(built);
+                    }
+                }
+            }
+        };
+        if workers <= 1 {
+            run_worker();
         } else {
             std::thread::scope(|s| {
                 for _ in 0..workers {
-                    s.spawn(|| {
-                        loop {
-                            if device_lost.load(Ordering::Acquire)
-                                || progress.cancelled.load(Ordering::Acquire)
-                            {
-                                break;
-                            }
-                            let next = queue.lock().unwrap().pop_front();
-                            let Some((slot, job)) = next else { break };
-                            let pipe = job();
-                            results.lock().unwrap()[slot] = Some(pipe);
-                            progress.finish_pipeline();
-                        }
-                    });
+                    s.spawn(run_worker);
                 }
             });
         }
@@ -1593,114 +1752,18 @@ impl StudioPipelines {
             }
         }
         let mut mat_pipelines = Vec::with_capacity(shaders.materials.len());
-        let mut tier_mats = Vec::with_capacity(shaders.materials.len());
-        for m in &shaders.materials {
-            if device_lost.load(Ordering::Acquire) || progress.cancelled.load(Ordering::Acquire) {
-                return None;
-            }
-            let mat_mod_opt = m.wgsl.as_deref().map(|src| {
-                device.create_shader_module(gpu::ShaderModuleDescriptor {
-                    label: Some(&m.name),
-                    source: gpu::ShaderSource::Wgsl(src.into()),
-                })
-            });
-            let mat_mod = mat_mod_opt.as_ref().unwrap_or(&module);
-            let mat_targets = match m.stage {
-                MaterialStage::Mist => mist_targets,
-                MaterialStage::Solid | MaterialStage::Cutout => solid_targets,
-            };
-            let mat_ds = match m.stage {
-                MaterialStage::Mist => depth_state(false, 0, 0.0),
-                MaterialStage::Cutout => cutout_depth(),
-                MaterialStage::Solid => solid_depth(),
-            };
-            let mat_consts: &[(&str, f64)] = if m.lean { &LEAN_CONST } else { &[] };
-            let vbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
-                &TANGENT_VBUF
-            } else {
-                &STATIC_VBUF
-            };
-            let vs = m.vertex.as_deref().unwrap_or("vertex");
-            let base = device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-                label: Some(&m.name),
-                layout: Some(&world_layout),
-                vertex: gpu::VertexState {
-                    module: mat_mod,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: vbuf,
-                },
-                fragment: Some(gpu::FragmentState {
-                    module: mat_mod,
-                    entry_point: Some(&m.fragment),
-                    compilation_options: gpu::PipelineCompilationOptions {
-                        constants: mat_consts,
-                        ..Default::default()
-                    },
-                    targets: mat_targets,
-                }),
-                primitive: Default::default(),
-                depth_stencil: Some(mat_ds.clone()),
-                multisample: Default::default(),
-                multiview: None,
-                cache: pipeline_cache,
-            });
-            let skin = if skin_layouts.is_some() {
-                m.skin_vertex.as_deref().map(|sv| {
-                    let svbuf: &[gpu::VertexBufferLayout<'static>] = if m.tangent {
-                        &SKIN_TANGENT_VBUF
-                    } else {
-                        &SKIN_VBUF
-                    };
-                    device.create_render_pipeline(&gpu::RenderPipelineDescriptor {
-                        label: Some(&m.name),
-                        layout: Some(&world_layout),
-                        vertex: gpu::VertexState {
-                            module: mat_mod,
-                            entry_point: Some(sv),
-                            compilation_options: Default::default(),
-                            buffers: svbuf,
-                        },
-                        fragment: Some(gpu::FragmentState {
-                            module: mat_mod,
-                            entry_point: Some(&m.fragment),
-                            compilation_options: gpu::PipelineCompilationOptions {
-                                constants: mat_consts,
-                                ..Default::default()
-                            },
-                            targets: mat_targets,
-                        }),
-                        primitive: Default::default(),
-                        depth_stencil: Some(mat_ds),
-                        multisample: Default::default(),
-                        multiview: None,
-                        cache: pipeline_cache,
-                    })
-                })
-            } else {
-                None
-            };
-            mat_pipelines.push(MaterialPipelinePair { base, skin });
-            if shaders.tier_variants || m.tier_variants {
-                tier_mats.push(TierMaterialSpec {
-                    module: mat_mod_opt.unwrap_or_else(|| {
-                        device.create_shader_module(gpu::ShaderModuleDescriptor {
-                            label: Some(&m.name),
-                            source: gpu::ShaderSource::Wgsl(shaders.world.as_str().into()),
-                        })
-                    }),
-                    stage: m.stage,
-                    vertex: vs.to_string(),
-                    skin_vertex: m.skin_vertex.clone(),
-                    fragment: m.fragment.clone(),
-                    lean: m.lean,
-                    tangent: m.tangent,
-                    tier_variants: m.tier_variants,
-                });
+        let mut tier_mats = Vec::with_capacity(if has_tier_variants {
+            shaders.materials.len()
+        } else {
+            0
+        });
+        for item in mat_results.into_inner().unwrap() {
+            let (pair, tier_spec) = item?;
+            mat_pipelines.push(pair);
+            if has_tier_variants {
+                tier_mats.push(tier_spec);
             }
         }
-        let has_tier_variants =
-            shaders.tier_variants || shaders.materials.iter().any(|m| m.tier_variants);
         Some(Self {
             material_layout,
             shadow_scene_layout,
