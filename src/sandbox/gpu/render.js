@@ -14,27 +14,6 @@ import {
 import { Kept, WAITS_MS, mayReopen } from './kept.js'
 import { Studio } from './studio.js'
 
-// Detect non-Apple integrated/fallback GPUs (e.g. Intel Iris Xe / UHD, AMD laptop iGPU)
-// so browser WebGPU uses the same responsive dynamic-resolution budget as native wgpu.
-function isIntegratedWebGpuAdapter(adapter) {
-  if (!adapter) return false
-  if (adapter.isFallbackAdapter) return true
-  const info = adapter.info || {}
-  const vendor = String(info.vendor || '').toLowerCase()
-  const arch = String(info.architecture || '').toLowerCase()
-  const desc = String(info.description || '').toLowerCase()
-  if (vendor.includes('apple') || vendor.includes('nvidia')) return false
-  if (vendor.includes('intel')) {
-    // Discrete Intel Arc (Alchemist / Battlemage) uses xe-hpg / xe2; integrated parts use gen-* / xe-lpg.
-    if (arch.includes('xe-hpg') || arch.includes('xe2') || desc.includes('arc')) return false
-    return true
-  }
-  if (desc.includes('radeon(tm) graphics') || desc.includes('vega ') || desc.includes('renoir') || desc.includes('cezanne') || desc.includes('rembrandt') || desc.includes('phoenix') || desc.includes('radeon 680m') || desc.includes('radeon 780m')) {
-    return true
-  }
-  return false
-}
-
 const NO_ADAPTER = 'No WebGPU adapter'
 const wait = (ms) => new Promise((done) => setTimeout(done, ms))
 const shown = () =>
@@ -205,8 +184,7 @@ class GameRenderer extends Original {
     device.lost.then((info) => failed(`Device lost: ${info?.message || info?.reason || 'no reason given'}`))
     onProgress?.(0.06)
     device.pushErrorScope('validation')
-    const integratedGpu = isIntegratedWebGpuAdapter(adapter)
-    const studio = new Studio(device, this.preview, this.shaders, { integratedGpu })
+    const studio = new Studio(device, this.preview, this.shaders)
     studio.setProfiling(this.profilingEnabled)
     studio.onBgError = failed
     let lastInfo

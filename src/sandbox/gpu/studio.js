@@ -134,11 +134,10 @@ const GPU_PASS_NAMES = [
 const GPU_PASS_COUNT = GPU_PASS_NAMES.length
 
 export class Studio {
-  constructor(device, canvas, shaders, options = {}) {
+  constructor(device, canvas, shaders) {
     this.shaders = shaders
     this.device = device
     this.canvas = canvas
-    this.integratedGpu = Boolean(options?.integratedGpu)
     this.ctx = canvas.getContext('webgpu')
     this.output = navigator.gpu.getPreferredCanvasFormat()
     this.hdrRgb = device.features.has('rg11b10ufloat-renderable') ? 'rg11b10ufloat' : hdr
@@ -207,25 +206,17 @@ export class Studio {
     }
     const mobile = matchMedia('(pointer: coarse)').matches
     this.mobile = mobile
-    this.tierBootLow = Boolean((mobile || this.integratedGpu) && shaders.tierVariants)
+    this.tierBootLow = Boolean(shaders.tierVariants)
     this.textureBudget = (mobile ? 256 : 512) * 1024 * 1024
     this.geometryBudget = (mobile ? 256 : 512) * 1024 * 1024
-    const compactShadows = mobile || this.integratedGpu
-    const shadowSize = compactShadows ? 1024 : 2048
-    this.scale = RenderScale.forDisplay(mobile, this.integratedGpu)
-    this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
-    this.shadowView = this.shadow.createView()
-    const localSize = shaders.localShadow ? shadowSize / 2 : 1
-    this.lampShadow = this.texture(localSize, localSize, depthFormat)
-    this.lampShadowView = this.lampShadow.createView()
+    this.scale = RenderScale.forDisplay(mobile)
     // Each lamp that casts shadows has a quarter of one map, or all of it if there is only one.
     this.lamps = shaders.lampShadow ? (shaders.lamps ?? 1) : 0
-    const spotLampSize = this.lamps > 1 ? (compactShadows ? 1024 : 2048) : this.lamps ? 512 : 1
-    this.spotLamp = this.texture(spotLampSize, spotLampSize, depthFormat)
-    this.spotLampView = this.spotLamp.createView()
-    this.shadowPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.shadowView, 'store') }
-    this.spotPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.lampShadowView, 'store') }
-    this.lampPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.spotLampView, 'store') }
+    this.compactShadows = null
+    this.shadow = null
+    this.lampShadow = null
+    this.spotLamp = null
+    this.ensureShadowTargets(mobile)
     this.lensColorAtt = colorTarget(null)
     this.lensPassDesc = { colorAttachments: [this.lensColorAtt] }
     this.globals = new Float32Array(20 + this.uniformBytes / 4)
@@ -1457,6 +1448,31 @@ export class Studio {
     }
   }
 
+  ensureShadowTargets(compact) {
+    const want = Boolean(compact || this.mobile)
+    if (this.compactShadows === want && this.shadow) return
+    this.compactShadows = want
+    this.shadow?.destroy()
+    this.lampShadow?.destroy()
+    this.spotLamp?.destroy()
+    const shadowSize = want ? 1024 : 2048
+    this.shadow = this.texture(shadowSize, shadowSize, depthFormat)
+    this.shadowView = this.shadow.createView()
+    const localSize = this.shaders.localShadow ? shadowSize / 2 : 1
+    this.lampShadow = this.texture(localSize, localSize, depthFormat)
+    this.lampShadowView = this.lampShadow.createView()
+    const spotLampSize = this.lamps > 1 ? (want ? 1024 : 2048) : this.lamps ? 512 : 1
+    this.spotLamp = this.texture(spotLampSize, spotLampSize, depthFormat)
+    this.spotLampView = this.spotLamp.createView()
+    this.shadowPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.shadowView, 'store') }
+    this.spotPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.lampShadowView, 'store') }
+    this.lampPassDesc = { colorAttachments: [], depthStencilAttachment: zTarget(this.spotLampView, 'store') }
+    this.shadowClear = false
+    this.spotClear = false
+    this.lampClear = false
+    if (this.mirrorFullView) this.bindWorldGroups(this.mirrorFullView)
+  }
+
   bindShadowGroups() {
     const baseEntries = [
       [0, { buffer: this.sceneBuffer }],
@@ -2387,6 +2403,7 @@ export class Studio {
       this.activeTierSince = nowTier
     }
     const tierDwellMs = nowTier - this.activeTierSince
+    this.ensureShadowTargets(tier === 0)
     const resMode = ((scene.flags || 0) >>> SCENE_RES_SHIFT) & 3
     const preferQualityFirst = tier > 0 && count >= 20 && tierDwellMs < 5500
     this.scale.updateSize(nowTier, capW, capH, resMode, preferQualityFirst)

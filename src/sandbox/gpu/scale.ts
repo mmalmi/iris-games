@@ -70,15 +70,12 @@ export class RenderScale {
     this.softPixels = Math.min(pixels, Math.max(this.minPixels, softPixels))
   }
 
-  static forDisplay(coarsePointer: boolean, integratedGpu = false) {
+  static forDisplay(coarsePointer: boolean) {
     if (coarsePointer) return new RenderScale(900000, 900000, 360000)
-    if (integratedGpu) {
-      // Preserve crisp native resolution up to 1080p on integrated GPUs (Intel Iris Xe / UHD,
-      // laptop AMD iGPUs), shedding shader quality tiers before downscaling pixels, while keeping
-      // an 854x480 soft floor and 640x360 crisis floor when native pixels alone cannot hold FPS.
-      return new RenderScale(1920 * 1080, 2560 * 1440, 640 * 360, 854 * 480)
-    }
-    return new RenderScale(2560 * 1440, 3840 * 2160, 1280 * 720, 1600 * 900)
+    // Universal desktop scaling: start native up to 1440p (boost to 4K with headroom),
+    // hold native while shader quality sheds first, step down gently to an 854x480 soft floor
+    // only when pixel-bound after quality cuts, and keep a 640x360 crisis floor for any slow GPU.
+    return new RenderScale(2560 * 1440, 3840 * 2160, 640 * 360, 854 * 480)
   }
 
   get currentScale() {
