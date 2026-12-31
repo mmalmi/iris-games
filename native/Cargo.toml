@@ -55,7 +55,7 @@ semver = "1"
 
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-hashtree-updater = { version = "=0.3.18", features = ["nostr-pubsub"] }
+hashtree-updater = { version = "=0.3.19", features = ["nostr-pubsub"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "=3.6.3", features = ["apple-native"] }
