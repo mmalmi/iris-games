@@ -628,6 +628,12 @@ impl Package {
         Ok(false)
     }
 
+    /// Read just the bounded manifest for an installed game's Library entry.
+    pub fn installed_manifest(root: &Path) -> Result<Manifest> {
+        let dir = Dir::open_ambient_dir(root, ambient_authority())?;
+        manifest(&Self::read_dir_file(&dir, "game.json", MAX_MANIFEST, None)?)
+    }
+
     fn read_dir_file(
         dir: &Dir,
         path: &str,

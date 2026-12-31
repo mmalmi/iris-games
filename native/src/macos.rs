@@ -67,6 +67,37 @@ unsafe extern "C" fn iris_request(
         match action {
             "gallery" => crate::covers::gallery_request(library, input),
             "resolve" => resolve(input, library),
+            "library-play" => {
+                let rows = library
+                    .parent()
+                    .and_then(macos_library_rows)
+                    .unwrap_or_default();
+                let Some(link) = macos_library_link(&rows, input) else {
+                    return Ok(json!({}));
+                };
+                // Older apps could put a reinstalled older build first.
+                // Use the newest local release as the offline fallback.
+                let mut id = input;
+                let mut fallback = None;
+                for row in &rows {
+                    if let Some(candidate) = row["id"].as_str()
+                        && candidate != id
+                        && row["link"]
+                            .as_str()
+                            .and_then(crate::address::library_game_link)
+                            .as_deref()
+                            == Some(&link)
+                        && crate::game_watch::prefer_install(library, &link, candidate, id)
+                        && library.join(candidate).join("game.wasm").is_file()
+                    {
+                        id = candidate;
+                        fallback = Some(row);
+                    }
+                }
+                Ok(crate::app::library_update(library, id, &link, None)?
+                    .or_else(|| fallback.cloned())
+                    .unwrap_or_else(|| json!({})))
+            }
             "inspect" | "import" => {
                 let pkg = Package::open_for_library(Path::new(input), library)?;
                 if action == "import" {
@@ -131,8 +162,8 @@ unsafe extern "C" fn iris_open(
         let game_link = pkg
             .library_root
             .as_deref()
-            .and_then(Path::parent)
-            .and_then(|dir| macos_library_link(dir, &pkg.id));
+            .and_then(macos_library_rows)
+            .and_then(|rows| macos_library_link(&rows, &pkg.id));
         let player = Player::new_with(
             pkg,
             Path::new(saves),
@@ -748,13 +779,16 @@ unsafe extern "C" fn iris_updater_close(handle: *mut AppUpdater) {
     }
 }
 
-fn macos_library_link(root: &Path, id: &str) -> Option<String> {
+fn macos_library_rows(root: &Path) -> Option<Vec<Value>> {
     use std::io::Read;
     let file = std::fs::File::open(root.join("library.json")).ok()?;
     let mut bytes = Vec::new();
     file.take(1024 * 1024).read_to_end(&mut bytes).ok()?;
-    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
-    rows.into_iter().find_map(|row| {
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn macos_library_link(rows: &[Value], id: &str) -> Option<String> {
+    rows.iter().find_map(|row| {
         (row["id"].as_str() == Some(id))
             .then(|| {
                 row["link"]

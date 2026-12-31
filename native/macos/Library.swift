@@ -49,6 +49,15 @@ struct Game: Identifiable, Codable {
   var webLink: URL? {
     canonicalLink.flatMap(URL.init(string:))
   }
+  // Only a Store address follows releases. Imports, built-ins and pins
+  // keep their own Library rows even if their titles match a Store game.
+  var storeLink: String? {
+    guard builtin == nil, let link, !link.contains("?version="),
+      let url = canonicalLink, url.hasPrefix("https://games.iris.to/npub1"),
+      url.hasSuffix("/play")
+    else { return nil }
+    return url
+  }
 }
 struct ListingUpdate: Equatable {
   let path: String
@@ -677,8 +686,13 @@ final class Library: ObservableObject {
   }
   var filtered: [Game] {
     let s = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    return s.isEmpty
-      ? games : games.filter { $0.manifest.title.localizedCaseInsensitiveContains(s) }
+    // Installations are newest first. Keep the older records for saved
+    // sessions, but show one shortcut per publisher and game.
+    var seen = Set<String>()
+    return games.filter { game in
+      if let link = game.storeLink, !seen.insert(link).inserted { return false }
+      return s.isEmpty || game.manifest.title.localizedCaseInsensitiveContains(s)
+    }
   }
   var listings: [Listing] {
     let all = page?.games ?? []
@@ -700,6 +714,11 @@ final class Library: ObservableObject {
     active = game
     onPlay?(game, mode)
   }
+  func playFromLibrary(_ game: Game, mode: String = "") {
+    guard game.storeLink != nil else { return play(game, mode: mode) }
+    load(game.id, action: "library-play", label: "Opening \(game.manifest.title)…",
+      installed: game, mode: mode)
+  }
   func search() {
     let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
     if input.range(
@@ -716,7 +735,7 @@ final class Library: ObservableObject {
     } else if page != nil {
       if let row = listings.first { load(row.path + "/play", label: "Loading \(row.title)…") }
     } else if let game = filtered.first {
-      play(game)
+      playFromLibrary(game)
     }
   }
   func openSession(_ link: String) {
@@ -794,7 +813,7 @@ final class Library: ObservableObject {
   }
   func load(
     _ input: String, action: String = "resolve", label: String? = nil,
-    replaceCurrent: Bool = false
+    replaceCurrent: Bool = false, installed: Game? = nil, mode: String = ""
   ) {
     guard active == nil, action != "import" || !importing,
       input.utf8.count <= (action == "import" ? 4096 : 1024),
@@ -853,6 +872,10 @@ final class Library: ObservableObject {
           self.error = message
           return
         }
+        if let installed, result.id == nil {
+          self.play(installed, mode: mode)
+          return
+        }
         guard let id = result.id, let info = result.manifest else {
           if result.activity != nil {
             self.cachedActivity = result
@@ -879,18 +902,8 @@ final class Library: ObservableObject {
           }
           return
         }
-        let game = Game(id: id, manifest: info, link: result.link, builtin: nil)
-        if !self.games.contains(where: { $0.id == id && $0.builtin != nil }) {
-          self.games.removeAll { $0.id == id }
-          self.games.insert(game, at: 0)
-          do {
-            try JSONEncoder().encode(self.games.filter { $0.builtin == nil })
-              .write(to: Self.index, options: .atomic)
-          } catch {
-            self.error = "Could not save your library."
-            return
-          }
-        }
+        guard let game = self.installResolvedGame(id: id, manifest: info, link: result.link)
+        else { return }
         if action == "import" {
           self.pushEntry(showingStore: false, section: "", page: nil)
         } else {
@@ -905,7 +918,7 @@ final class Library: ObservableObject {
           }
           self.join = (game, invite)
         } else {
-          self.play(game)
+          self.play(game, mode: mode)
         }
       }
     }

@@ -129,6 +129,7 @@ struct ResolveReply {
 enum FileSource {
     Import(PathBuf),
     Installed(String),
+    LibraryGame { id: String, link: String },
 }
 
 struct PendingFiles {
@@ -213,16 +214,7 @@ fn builtin() -> Result<Package> {
 }
 
 fn local_preview(folder: &Path, link: String) -> Result<Item> {
-    let path = folder.join("game.json");
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "Expected a regular file"
-    );
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(iris_games::package::MAX_MANIFEST as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    let spec = iris_games::package::manifest(&bytes)?;
+    let spec = Package::installed_manifest(folder)?;
     let web_link = (!link.is_empty()).then_some(link);
     Ok(Item {
         title: spec.title,
@@ -1727,6 +1719,7 @@ impl Library {
             cover: None,
             images: Vec::new(),
         });
+        let mut shortcuts = HashMap::<String, usize>::new();
         if self.root.is_dir() {
             for entry in std::fs::read_dir(&self.root)?.flatten().take(512) {
                 let name = entry.file_name();
@@ -1738,6 +1731,24 @@ impl Library {
                 {
                     let link = self.link(&id);
                     if let Ok(item) = local_preview(&entry.path(), link) {
+                        if let Some(key) = item
+                            .web_link
+                            .as_deref()
+                            .and_then(iris_games::address::library_game_link)
+                        {
+                            if let Some(&i) = shortcuts.get(&key) {
+                                if iris_games::game_watch::prefer_install(
+                                    &self.root,
+                                    &key,
+                                    &item.path,
+                                    &games[i].path,
+                                ) {
+                                    games[i] = item;
+                                }
+                                continue;
+                            }
+                            shortcuts.insert(key, games.len());
+                        }
                         games.push(item);
                     }
                 }
@@ -1778,6 +1789,7 @@ impl Library {
         let (tx, request) = mpsc::channel();
         std::thread::Builder::new()
             .name("games-files".into())
+            .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let result = match source {
                     FileSource::Import(path) => {
@@ -1790,6 +1802,17 @@ impl Library {
                     }
                     FileSource::Installed(id) => {
                         open_installed_with_progress(&root, &id, Some(&worker))
+                    }
+                    FileSource::LibraryGame { id, link } => {
+                        app::library_update(&root, &id, &link, Some(worker.clone())).and_then(
+                            |update| {
+                                let selected = update
+                                    .as_ref()
+                                    .and_then(|data| data["id"].as_str())
+                                    .unwrap_or(&id);
+                                open_installed_with_progress(&root, selected, Some(&worker))
+                            },
+                        )
                     }
                 };
                 let _ = tx.send(result);
@@ -2002,7 +2025,20 @@ impl Library {
                 self.home()?;
                 String::new()
             } else if let Some(link) = files.resolved_link {
-                self.remember(&package.id, &link)?;
+                if self.link(&package.id) != link {
+                    self.remember(&package.id, &link)?;
+                }
+                // Keep the shortcut usable immediately, even if the next
+                // launch is offline and the Library hasn't been rebuilt.
+                if let Some(row) = self.games.iter_mut().find(|row| {
+                    !row.remote && row.path != package.id && row.web_link.as_ref() == Some(&link)
+                }) {
+                    row.path.clone_from(&package.id);
+                    row.title.clone_from(&package.manifest.title);
+                    row.objective.clone_from(&package.manifest.objective);
+                    row.detail.clone_from(&package.manifest.objective);
+                    row.can_host = package.manifest.multiplayer;
+                }
                 link
             } else {
                 self.link(&package.id)
@@ -2206,6 +2242,22 @@ impl Library {
                 mode: mode.into(),
                 link,
             });
+        }
+        // A direct invitation may require the exact installed build.
+        if matches!(mode, "" | "solo" | "host")
+            && let Some(link) = item
+                .web_link
+                .as_deref()
+                .and_then(iris_games::address::library_game_link)
+        {
+            return self.open_files(
+                FileSource::LibraryGame {
+                    id: item.path,
+                    link: link.clone(),
+                },
+                mode.into(),
+                Some(link),
+            );
         }
         self.open_files(FileSource::Installed(item.path), mode.into(), None)
     }
@@ -2562,6 +2614,53 @@ fn wait_for_files(lib: &mut Library) -> Result<Option<Launch>> {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     Ok(None)
+}
+
+#[test]
+fn library_groups_store_releases_by_game_but_keeps_local_copies() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut lib = Library::new(dir.path().join("library"), true)?;
+    let link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play";
+    let other = link.replace("iris-worlds", "another");
+    let mut ids = Vec::new();
+    for (i, address) in [Some(link), Some(link), Some(&other), None, None]
+        .into_iter()
+        .enumerate()
+    {
+        let package = Package::from_files(
+            [
+                (
+                    "game.json".into(),
+                    format!(
+                        r#"{{"engine":"wasm-v1","title":"Same title","objective":"Build {i}"}}"#
+                    )
+                    .into_bytes(),
+                ),
+                ("game.wasm".into(), b"\0asm\x01\0\0\0".to_vec()),
+            ]
+            .into(),
+        )?;
+        package.install(&lib.root)?;
+        if let Some(address) = address {
+            lib.remember(&package.id, address)?;
+        }
+        ids.push(package.id);
+    }
+    lib.home()?;
+    assert_eq!(
+        lib.games.len(),
+        5,
+        "one built-in, two games, two local imports"
+    );
+    assert_eq!(
+        lib.games
+            .iter()
+            .filter(|g| g.web_link.as_deref() == Some(link))
+            .count(),
+        1
+    );
+    assert!(ids.iter().all(|id| lib.root.join(id).is_dir()));
+    Ok(())
 }
 
 #[test]

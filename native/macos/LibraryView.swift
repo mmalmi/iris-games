@@ -383,12 +383,12 @@ struct LibraryView: View {
                       row(
                         game.manifest.title, game.manifest.objective, number: index,
                         symbol: "gamecontroller.fill",
-                        action: { model.play(game) }
+                        action: { model.playFromLibrary(game) }
                       ) {
                         if game.manifest.multiplayer {
                           Button("Join") { model.localInvite(game) }
                           Button("Host") {
-                            model.play(game, mode: "host")
+                            model.playFromLibrary(game, mode: "host")
                           }
                         }
                         if let url = game.webLink {

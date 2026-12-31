@@ -343,7 +343,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       if model.page != nil {
         model.load(model.listings[i].path + "/play")
       } else {
-        model.play(model.filtered[i])
+        model.playFromLibrary(model.filtered[i])
       }
     }
   }
@@ -1307,6 +1307,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard let starter = model.games.first(where: { $0.builtin == "star-catch" }) else {
       fail("missing builtin star-catch")
     }
+    // Same title, different releases, another publisher, and a local import.
+    let before = model.games
+    let latest = Game(id: "new", manifest: starter.manifest,
+      link: "https://games.iris.to/npub1first/game/play", builtin: nil)
+    let older = Game(id: "old", manifest: starter.manifest,
+      link: "https://games.iris.to/#/npub1first/game/play", builtin: nil)
+    let other = Game(id: "other", manifest: starter.manifest,
+      link: "https://games.iris.to/npub1second/game/play", builtin: nil)
+    let imported = Game(id: "local", manifest: starter.manifest, link: nil, builtin: nil)
+    model.games = [latest, older, other, imported]
+    guard model.filtered.map(\.id) == ["new", "other", "local"] else {
+      fail("Library should show one row per Store game and keep local imports")
+    }
+    model.games = before
     model.play(starter)
     pumpRunLoop(0.3)
     guard isFullscreenPlaying, player != nil, player?.docked == false else {

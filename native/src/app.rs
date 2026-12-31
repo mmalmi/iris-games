@@ -323,6 +323,37 @@ pub fn resolve_with_progress(
     library: &Path,
     control: Option<LoadControl>,
 ) -> Result<Value> {
+    resolve_request(input, library, control, None)
+}
+
+/// A Library shortcut follows a Store game. The existing installation is
+/// the offline fallback, not a second catalog or a second download cache.
+pub fn library_update(
+    library: &Path,
+    id: &str,
+    link: &str,
+    control: Option<LoadControl>,
+) -> Result<Option<Value>> {
+    let cancelled = || control.as_ref().is_some_and(LoadControl::is_cancelled);
+    ensure!(!cancelled(), "Cancelled");
+    let Some(link) = crate::address::library_game_link(link) else {
+        return Ok(None);
+    };
+    let result = resolve_request(&link, library, control.clone(), Some(id));
+    ensure!(!cancelled(), "Cancelled");
+    // The local package still has to pass the usual content-id check when
+    // opened. A failed refresh must never replace it with a partial install.
+    Ok(result
+        .ok()
+        .filter(|data| data["id"].as_str().is_some_and(|new| new != id)))
+}
+
+fn resolve_request(
+    input: &str,
+    library: &Path,
+    control: Option<LoadControl>,
+    installed: Option<&str>,
+) -> Result<Value> {
     let address = if input == "#/activity" {
         None
     } else {
@@ -363,7 +394,16 @@ pub fn resolve_with_progress(
                 ensure!(!c.is_cancelled(), "Cancelled");
             }
             if let Some(address) = address {
-                catalog::resolve(&r, address, library, viewer, &discovery, control.as_ref()).await
+                catalog::resolve(
+                    &r,
+                    address,
+                    library,
+                    viewer,
+                    &discovery,
+                    control.as_ref(),
+                    installed,
+                )
+                .await
             } else {
                 if let Some(c) = control.as_ref() {
                     c.set_fraction(
@@ -409,7 +449,7 @@ pub struct Player {
     cancel: CancelToken,
     engine: Option<Runtime>,
     starting: Option<std::sync::mpsc::Receiver<Result<StartedRuntime>>>,
-    save_path: PathBuf,
+    solo_id: String,
     network: Option<Session>,
     host_lease: Option<HostLease>,
     host_record: Option<StoredHostSession>,
@@ -479,11 +519,6 @@ impl Player {
     ) -> Result<Self> {
         let host_config = join.host_config.take();
         let watch_link = join.game_link.clone();
-        let watch_root = package
-            .library_root
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf);
         let mut seed = rand::random();
         let shaders = crate::runtime::lighting::game_shaders(package.source());
         let package_id = package.id.clone();
@@ -605,9 +640,22 @@ impl Player {
                 Session::join_with(mode, join)?
             })
         };
-        let save_path = saves.join(&package_id);
+        let solo_id = package
+            .library_root
+            .as_deref()
+            .zip(watch_link.as_deref())
+            .and_then(|(root, link)| {
+                crate::game_watch::prior_solo_slot(
+                    root,
+                    saves,
+                    &package_id,
+                    link,
+                    package.manifest.save_format.as_deref()?,
+                )
+            })
+            .unwrap_or_else(|| package_id.clone());
         let game_update = crate::game_watch::GameUpdateWatcher::start_for_installed(
-            watch_root.as_deref(),
+            package.library_root.as_deref(),
             &package_id,
             watch_link.as_deref(),
         );
@@ -637,7 +685,7 @@ impl Player {
             cancel,
             engine: None,
             starting: None,
-            save_path,
+            solo_id,
             network,
             host_lease,
             host_record,
@@ -860,7 +908,7 @@ impl Player {
         }
         let started = Self::build_runtime(
             package,
-            &self.save_path,
+            &self.saves_dir.join(&self.solo_id),
             &self.saves_dir,
             &self.package_id,
             self.host_config.clone(),
@@ -900,7 +948,7 @@ impl Player {
             }
         }
         let package = self.package.take().context("Game already started")?;
-        let save_path = self.save_path.clone();
+        let save_path = self.saves_dir.join(&self.solo_id);
         let saves_dir = self.saves_dir.clone();
         let package_id = self.package_id.clone();
         let host_config = self.host_config.clone();
@@ -1048,7 +1096,12 @@ impl Player {
             let flags = &io_out[off + 6..off + 8];
             let payload = &io_out[off + 12..off + 12 + len];
             off += (12 + len).next_multiple_of(4);
-            let storage_path = self.saves_dir.join("extra").join(&self.package_id);
+            let slot = if self.network.is_some() {
+                &self.package_id
+            } else {
+                &self.solo_id
+            };
+            let storage_path = self.saves_dir.join("extra").join(slot);
             let permitted = match op {
                 IO_OP_STORAGE_READ | IO_OP_RESOLVE => self.permissions.storage_read,
                 IO_OP_STORAGE_WRITE | IO_OP_RETAIN | IO_OP_RELEASE => {
@@ -1074,7 +1127,7 @@ impl Player {
             match op {
                 // The game's own settings, one small record for all its worlds and roles.
                 IO_OP_SETTINGS_READ | IO_OP_SETTINGS_WRITE => {
-                    let path = self.saves_dir.join(format!("{}.settings", self.package_id));
+                    let path = self.saves_dir.join(format!("{}.settings", self.solo_id));
                     let (status, kept) = settings_request(&path, op, flags, payload);
                     push_io_response(&mut responses, cap, req_id, status, op, &kept);
                 }
@@ -1340,7 +1393,7 @@ impl Player {
                     let slot = if self.network.is_some() {
                         format!("{}-host", self.package_id)
                     } else {
-                        self.package_id.clone()
+                        self.solo_id.clone()
                     };
                     let dir = self.saves_dir.join("world-trees").join(slot);
                     let writable = self.network.as_ref().is_none_or(|n| n.status().role != 2);
@@ -1579,7 +1632,7 @@ impl Player {
             return Ok(());
         }
         if let Some(bytes) = data {
-            Self::write_save_file(&self.save_path, &bytes)?;
+            Self::write_save_file(&self.saves_dir.join(&self.solo_id), &bytes)?;
         }
         self.last_save = Instant::now();
         self.dirty = false;
@@ -1615,6 +1668,20 @@ mod tests {
     use super::*;
     use crate::runtime::tests::guest;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn library_refresh_skips_pins_and_honors_cancel() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let library = tmp.path().join("Library");
+        let id = "11".repeat(32);
+        let link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/iris-worlds/play";
+        assert!(library_update(&library, &id, &format!("{link}?version=1.0.0"), None)?.is_none());
+        let control = LoadControl::new("Checking", "");
+        control.cancel();
+        assert!(library_update(&library, &id, link, Some(control)).is_err());
+        assert_eq!(tmp.path().read_dir()?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn a_game_keeps_its_own_settings_for_all_its_worlds() -> Result<()> {

@@ -574,6 +574,7 @@ pub async fn resolve(
     viewer: Option<PublicKey>,
     discovery_dir: &Path,
     control: Option<&crate::app::LoadControl>,
+    installed: Option<&str>,
 ) -> Result<Value> {
     let check_cancel = || -> Result<()> {
         if control.is_some_and(crate::app::LoadControl::is_cancelled) {
@@ -699,6 +700,17 @@ pub async fn resolve(
         let Some(game) = games.pop() else {
             bail!("Game release unavailable")
         };
+        // The signed head can be older than our install when offline or
+        // talking to a lagging relay. Artwork-only changes need no download.
+        if let Some(id) = installed
+            && let Some(root) = library.parent()
+            && let Some(current) =
+                crate::game_watch::load_installed_release(root, id, game.event.pubkey, &game.name)
+            && !crate::game_watch::is_newer_playable_release(&game.release_meta(), &current)
+            && library.join(id).join("game.wasm").is_file()
+        {
+            return Ok(Value::Null);
+        }
         install_listing(r, &game, library, control).await?
     };
     Ok(

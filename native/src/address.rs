@@ -147,6 +147,13 @@ pub fn normalize_stored_link(raw: &str) -> Option<String> {
         .then(|| addr.canonical_play_url())
 }
 
+/// Only publisher/game links follow updates. A standalone content pin,
+/// import or invitation must never become a request for a different build.
+pub fn library_game_link(raw: &str) -> Option<String> {
+    let link = normalize_stored_link(raw)?;
+    link.ends_with("/play").then_some(link)
+}
+
 /// Format a shareable multiplayer invite URL from a canonical play link and `#join=` / `#world=` token.
 /// Clean path URLs append `#join=...` directly; standalone `#/<nhash>` URLs append `?join=...`.
 pub fn format_share_invite(base_link: &str, invite: &str) -> String {

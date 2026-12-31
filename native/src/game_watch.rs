@@ -235,6 +235,81 @@ pub(crate) fn load_installed_release(
     (author == expected_author && name == expected_name).then_some(meta)
 }
 
+/// Two installations with the same normalized Store link share one Library
+/// shortcut. Prefer the newer verified release even if an old build was
+/// downloaded again later. Legacy installs may only have a file timestamp.
+pub fn prefer_install(library: &Path, link: &str, candidate: &str, current: &str) -> bool {
+    if !valid_package_id(candidate) || !valid_package_id(current) {
+        return false;
+    }
+    let meta = |id| {
+        let address = Address::parse(link).ok()?;
+        load_installed_release(library.parent()?, id, address.author?, &address.name?)
+    };
+    match (meta(candidate), meta(current)) {
+        (Some(a), Some(b)) => is_newer_listing(&a, &b),
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        _ => {
+            let installed = |id: &str| {
+                library
+                    .join(id)
+                    .join("game.json")
+                    .metadata()
+                    .ok()?
+                    .modified()
+                    .ok()
+            };
+            installed(candidate) > installed(current)
+        }
+    }
+}
+
+/// An update may continue the solo world of the same published game. Keep
+/// the slot and its world data together without copying or moving any files.
+/// A title, import, content pin or guest-supplied link is never sufficient.
+pub(crate) fn prior_solo_slot(
+    root: &Path,
+    saves: &Path,
+    id: &str,
+    link: &str,
+    format: &str,
+) -> Option<String> {
+    let address = Address::parse(&crate::address::library_game_link(link)?).ok()?;
+    let (author, name) = (address.author?, address.name?);
+    let current = load_installed_release(root, id, author, &name)?;
+    if saves.join(id).exists() {
+        return None;
+    }
+    // The Swift and SDL shells use different capitalization.
+    let library = ["Library", "library"]
+        .map(|name| root.join(name))
+        .into_iter()
+        .find(|dir| dir.join(id).is_dir())?;
+    // Older players used each build's content ID. Only consider earlier
+    // releases and prefer the most recently played one.
+    std::fs::read_dir(saves)
+        .ok()?
+        .take(512)
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let other = entry.file_name().into_string().ok()?;
+            if !valid_package_id(&other) || !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let prior = load_installed_release(root, &other, author, &name)?;
+            if !is_newer_listing(&current, &prior) {
+                return None;
+            }
+            let manifest =
+                crate::package::Package::installed_manifest(&library.join(&other)).ok()?;
+            (manifest.save_format.as_deref() == Some(format))
+                .then_some((entry.metadata().ok()?.modified().ok()?, other))
+        })
+        .max()
+        .map(|(_, slot)| slot)
+}
+
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     match (semver::Version::parse(a), semver::Version::parse(b)) {
         (Ok(va), Ok(vb)) => va.cmp_precedence(&vb),
@@ -947,6 +1022,83 @@ mod tests {
             load_installed_release(dir.path(), &id, keys.public_key(), "other-game"),
             None
         );
+    }
+
+    #[test]
+    fn library_tracks_the_publisher_and_game_across_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let library = root.join("Library");
+        let saves = root.join("Saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        let author = Keys::generate().public_key();
+        let link = format!(
+            "https://games.iris.to/{}/trek/play",
+            author.to_bech32().unwrap()
+        );
+        let old = "aa".repeat(32);
+        let new = "bb".repeat(32);
+        let first = ReleaseMeta {
+            author: author.to_hex(),
+            name: "trek".into(),
+            version: "1.0.0".into(),
+            release_id: "11".repeat(32),
+            payload: "first".into(),
+            head_id: "22".repeat(32),
+            updated_at: 10,
+        };
+        let next = ReleaseMeta {
+            version: "2.0.0".into(),
+            release_id: "33".repeat(32),
+            updated_at: 20,
+            ..first.clone()
+        };
+        save_installed_release(&library, &new, &next).unwrap();
+        std::fs::create_dir_all(library.join(&old)).unwrap();
+        std::fs::create_dir_all(library.join(&new)).unwrap();
+        std::fs::write(
+            library.join(&old).join("game.json"),
+            br#"{"engine":"wasm-v1","title":"Trek","objective":"Go","saveFormat":"trek/v1"}"#,
+        )
+        .unwrap();
+        std::fs::write(saves.join(&old), b"solo").unwrap();
+        let prior = || prior_solo_slot(root, &saves, &new, &link, "trek/v1");
+        assert_eq!(prior(), None, "local import");
+        for other in [
+            ReleaseMeta {
+                author: Keys::generate().public_key().to_hex(),
+                ..first.clone()
+            },
+            ReleaseMeta {
+                name: "elsewhere".into(),
+                ..first.clone()
+            },
+            ReleaseMeta {
+                updated_at: 30,
+                ..first.clone()
+            },
+        ] {
+            save_installed_release(&library, &old, &other).unwrap();
+            assert_eq!(prior(), None);
+        }
+        save_installed_release(&library, &old, &first).unwrap();
+        assert!(prefer_install(&library, &link, &new, &old));
+        assert!(!prefer_install(&library, &link, &old, &new));
+        assert_eq!(prior(), Some(old.clone()));
+        assert_eq!(prior_solo_slot(root, &saves, &new, &link, "trek/v2"), None);
+        assert_eq!(
+            prior_solo_slot(
+                root,
+                &saves,
+                &new,
+                &format!("{link}?version=2.0.0"),
+                "trek/v1"
+            ),
+            None
+        );
+        std::fs::write(saves.join(&new), b"newer progress").unwrap();
+        assert_eq!(prior(), None, "existing save wins");
+        assert_eq!(std::fs::read(saves.join(&old)).unwrap(), b"solo");
     }
 
     #[test]
