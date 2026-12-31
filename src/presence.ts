@@ -109,6 +109,8 @@ export interface OpenedFriendWrap {
 }
 
 export interface PresenceGame {
+  /** Local scheduling hint only. Never included in the encrypted payload. */
+  multiplayer?: boolean
   author: string
   packageName: string
   name: string
@@ -870,6 +872,7 @@ export function createPresenceController(options: {
   relays?: readonly string[]
 }): PresenceController {
   let stopped = false
+  let suspended = false
   let publishedChannel: PresenceChannel | null = null
   let lastKey = ''
   let lastSentAt = 0
@@ -894,15 +897,21 @@ export function createPresenceController(options: {
     }
   }
 
-  function schedule() {
+  function canRun() {
+    // A background multiplayer game keeps running even with game sharing disabled.
+    if (stopped || suspended) return false
+    return typeof document === 'undefined' || !document.hidden || options.game?.()?.multiplayer === true
+  }
+
+  function schedule(delay: number) {
     clearTimer()
-    if (stopped || (typeof document !== 'undefined' && document.hidden)) return
+    if (!canRun()) return
     const settings = readGamesSettings(options.storage)
     if (settings.presenceStatus !== 'online') return
     timer = setTimeout(() => {
       timer = undefined
       void sync()
-    }, PRESENCE_HEARTBEAT_MS)
+    }, delay)
   }
 
   async function clearChannel(ch: PresenceChannel) {
@@ -922,7 +931,7 @@ export function createPresenceController(options: {
   }
 
   async function sync() {
-    if (stopped) return
+    if (stopped || suspended) return
     if (inflight) {
       resyncRequested = true
       return
@@ -933,7 +942,7 @@ export function createPresenceController(options: {
       await clearIfNeeded()
       return
     }
-    if (typeof document !== 'undefined' && document.hidden) {
+    if (!canRun()) {
       clearTimer()
       return
     }
@@ -960,11 +969,17 @@ export function createPresenceController(options: {
         : 'online') +
       (fipsPeer ? `|${fipsPeer}` : '')
     const now = Date.now()
-    if (publishedChannel && key === lastKey && now - lastSentAt < PRESENCE_HEARTBEAT_MS - 5000) {
-      schedule()
+    const elapsed = now - lastSentAt
+    if (publishedChannel && key === lastKey && elapsed >= 0 && elapsed < PRESENCE_HEARTBEAT_MS) {
+      // Opening Friends or refocusing must not postpone the next heartbeat.
+      schedule(PRESENCE_HEARTBEAT_MS - elapsed)
       return
     }
+    clearTimer()
     inflight = true
+    // A pagehide while waiting for relay acknowledgements must clear this event too.
+    publishedChannel = channel
+    lastKey = ''
     try {
       const ok = await publishEncryptedPresence(
         channel,
@@ -972,10 +987,9 @@ export function createPresenceController(options: {
         options.relays,
         options.onSigned,
       )
-      if (ok && !stopped) {
-        publishedChannel = channel
+      if (ok && publishedChannel === channel) {
         lastKey = key
-        lastSentAt = Date.now()
+        lastSentAt = now
       }
     } catch {
       /* Presence publishing is strictly best-effort. */
@@ -985,24 +999,30 @@ export function createPresenceController(options: {
         resyncRequested = false
         void sync()
       } else {
-        schedule()
+        // Retry a failed publish before the previous proof expires.
+        schedule(lastKey ? Math.max(0, PRESENCE_HEARTBEAT_MS - (Date.now() - now)) : 15_000)
       }
     }
   }
 
-  const onVisibility = () => {
-    if (stopped) return
-    if (document.hidden) clearTimer()
-    else void sync()
-  }
-
+  const onVisibility = () => void sync()
   const onPageHide = () => {
+    suspended = true
     clearTimer()
     void clearIfNeeded()
   }
+  const onPageShow = () => {
+    if (!suspended) return
+    suspended = false
+    void sync()
+  }
 
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
-  if (typeof window !== 'undefined') window.addEventListener('pagehide', onPageHide)
+  if (typeof window !== 'undefined') {
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('online', onVisibility)
+  }
 
   return {
     sync,
@@ -1012,7 +1032,11 @@ export function createPresenceController(options: {
       stopped = true
       clearTimer()
       if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
-      if (typeof window !== 'undefined') window.removeEventListener('pagehide', onPageHide)
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', onPageHide)
+        window.removeEventListener('pageshow', onPageShow)
+        window.removeEventListener('online', onVisibility)
+      }
       void clearIfNeeded()
     },
   }

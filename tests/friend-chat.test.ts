@@ -13,7 +13,9 @@ import {
 } from '../src/friend-chat.ts'
 import { encodeJoinToken } from '../src/haps-address.ts'
 import {
+  PRESENCE_HEARTBEAT_MS,
   buildEncryptedPresenceEvent,
+  createPresenceController,
   decryptPresenceEvent,
   generatePresenceChannel,
   parseEncryptedPresenceEvents,
@@ -491,6 +493,36 @@ beforeEach(async () => {
 after(async () => {
   await resetNostrBusForTests()
   useNostrWebSocketImplementation(undefined)
+})
+
+test('checking presence does not postpone the heartbeat and a failed renewal retries before expiry', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() })
+  const channel = generatePresenceChannel()
+  const signed: Event[] = []
+  const controller = createPresenceController({ channel: () => channel, onSigned: (ev) => signed.push(ev) })
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+  try {
+    await controller.sync()
+    await advance(PRESENCE_HEARTBEAT_MS - 10_000)
+    await controller.sync()
+    assert.equal(signed.length, 1)
+    rejectPublish = true
+    await advance(10_000)
+    assert.equal(signed.length, 2)
+    rejectPublish = false
+    await advance(15_000)
+    assert.equal(signed.length, 3)
+    const expiry = signed[0].tags.find(([name]) => name === 'expiration')?.[1]
+    assert.ok(signed[2].created_at < Number(expiry))
+    assert.ok(published.some((event) => event.id === signed[2].id))
+  } finally {
+    controller.stop()
+    await advance(2 * PRESENCE_HEARTBEAT_MS)
+    assert.equal(published.at(-1)?.content, '')
+  }
 })
 
 test('public follow merges safely onto latest kind-3 list, preserves metadata and refuses blind overwrite', async () => {

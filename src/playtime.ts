@@ -905,26 +905,6 @@ export function startPlaySession(
   let remainderMs = 0
   let lastGamepad = ''
   let flushTimer: ReturnType<typeof setTimeout> | undefined
-  let presenceStop: (() => void) | undefined
-
-  // Friends-only encrypted presence & live friend messaging (lazy loaded only when signed in).
-  if (typeof window !== 'undefined') {
-    const slash = meta.key.indexOf('/')
-    const packageName = slash > 0 ? meta.key.slice(slash + 1) : ''
-    const game = packageName && isHexPubkey(meta.author)
-      ? { author: meta.author, packageName, name: meta.name }
-      : null
-    const viewer = getViewer()
-    if (viewer && isHexPubkey(viewer) && storage === defaultStorage()) {
-      void import('./friend-chat.ts')
-        .then(({ startFriendChat, setFriendChatGame }) => {
-          if (stopped) return
-          void startFriendChat(viewer, () => game)
-          presenceStop = () => setFriendChatGame(() => null)
-        })
-        .catch(() => {})
-    }
-  }
 
   function clearTimer() {
     if (flushTimer !== undefined) {
@@ -1047,8 +1027,6 @@ export function startPlaySession(
     stop() {
       if (stopped) return
       stopped = true
-      presenceStop?.()
-      presenceStop = undefined
       clearTimer()
       flush()
       if (typeof document !== 'undefined') {

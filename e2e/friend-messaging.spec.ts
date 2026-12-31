@@ -7,7 +7,9 @@ import { matchFilters, type Filter } from 'nostr-tools/filter'
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from 'nostr-tools/pure'
 import { WebSocket } from 'ws'
 import * as nip44 from 'nostr-tools/nip44'
-import { FRIEND_WRAP_KIND, PRESENCE_KIND } from '../src/presence'
+import { FRIEND_WRAP_KIND, PRESENCE_KIND, generatePresenceChannel } from '../src/presence'
+import { FRIENDS_STORE_PREFIX } from '../src/friends-store'
+import { SETTINGS_STORAGE_KEY } from '../src/playtime'
 import { gameQuery } from '../src/haps-address'
 import { buildSessionEvent } from '../src/sandbox/lobby'
 import { PUBLIC_SOCIAL_ROOT } from '../src/publisher-trust'
@@ -41,6 +43,7 @@ const bridge = `<!doctype html><script type="module">
 class MemoryRelay {
   readonly events: Event[] = []
   readonly published: Event[] = []
+  pauseLivePresence = false
   private readonly clients = new Map<WebSocketRoute, Map<string, Filter[]>>()
 
   seed(event: Event) {
@@ -49,6 +52,7 @@ class MemoryRelay {
 
   broadcast(ev: Event) {
     this.events.push(ev)
+    if (this.pauseLivePresence && ev.kind === PRESENCE_KIND) return
     for (const [client, requests] of this.clients) {
       for (const [id, filters] of requests) {
         if (matchFilters(filters, ev)) client.send(JSON.stringify(['EVENT', id, ev]))
@@ -278,6 +282,107 @@ test.describe('public profile mutes', () => {
     await page.goto('about:blank')
     await page.context().unrouteAll({ behavior: 'wait' })
   })
+})
+
+test('private presence follows a late host sign-in and survives background hosting without a public room', async ({
+  browser,
+  page,
+  baseURL,
+}) => {
+  const seed = await startLocalFipsWebSocketSeed()
+  const hostContext = await browser.newContext({ serviceWorkers: 'block' })
+  try {
+    const host = await hostContext.newPage()
+    const game = await buildPublishedWasmGame({
+      name: 'night-flight', title: 'Night Flight', multiplayer: true, maxPlayers: 4,
+    })
+    const relay = new MemoryRelay()
+    relay.seed(game.listingEvent)
+    const player = () => {
+      const key = generateSecretKey()
+      return { key, pubkey: getPublicKey(key), channel: generatePresenceChannel() }
+    }
+    const alice = player()
+    const bob = player()
+    for (const [tab, self, friend] of [[page, alice, bob], [host, bob, alice]] as const) {
+      await wireOrigin(tab.context(), baseURL!, relay, seed.url)
+      await seedPublicGraphAuthors(tab, [game.author])
+      await installExtensionSigner(tab, self.key, self.pubkey)
+      const { channelPk, readSk, epoch } = friend.channel
+      const doc = {
+        v: 1, channel: self.channel,
+        friends: [{
+          pubkey: friend.pubkey, addedAt: Date.now(), grantedEpoch: self.channel.epoch,
+          grant: { pubkey: friend.pubkey, channelPk, readSk, epoch },
+        }],
+      }
+      await tab.addInitScript(({ key, value }) => {
+        if (location.hostname === 'games.iris.to') localStorage.setItem(key, value)
+      }, { key: FRIENDS_STORE_PREFIX + self.pubkey, value: JSON.stringify(doc) })
+      await tab.clock.install()
+    }
+    await host.route(/^https:\/\/cdn\.iris\.to\//, async (route) => {
+      const hex = new URL(route.request().url()).pathname.slice(1, 65)
+      const data = await game.getBlock(hex)
+      return data ? route.fulfill({ body: Buffer.from(data), headers: { 'access-control-allow-origin': '*' } }) : route.abort()
+    })
+    await page.goto(gamesOrigin + '/?games')
+    await signInWithExtension(page)
+    await page.getByRole('button', { name: 'Friends', exact: true }).click()
+    const row = page.locator(`[data-friend="${bob.pubkey}"]`)
+    await expect(row).toContainText('Offline')
+    await host.goto(gamesOrigin + game.playPath)
+    await expect(host.locator('canvas[data-sandbox]')).toHaveAttribute('data-state', 'ready', { timeout: 15_000 })
+    await host.keyboard.press('Shift+Tab')
+    await host.getByRole('button', { name: 'Multiplayer', exact: true }).click()
+    await host.getByRole('radio', { name: /Invite link/ }).click()
+    await host.getByRole('button', { name: 'Host online', exact: true }).click()
+    await expect(host.getByLabel('Invite link', { exact: true })).toBeVisible({ timeout: 15_000 })
+    await expect(row).toContainText('Playing Night Flight')
+    await expect(row).toContainText('Message')
+    await host.evaluate(() => {
+      Object.defineProperty(document, 'hidden', { value: true, configurable: true })
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true })
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    const latest = () =>
+      relay.published.filter((ev) => ev.pubkey === bob.channel.channelPk && ev.content).at(-1)?.created_at ?? 0
+    for (let i = 0; i < 3; i++) {
+      const previous = latest()
+      await host.clock.fastForward(95_000)
+      await expect.poll(latest).toBeGreaterThan(previous)
+      await page.clock.fastForward(95_000)
+      await expect(row).toContainText('Playing Night Flight')
+    }
+    expect(relay.published.some((ev) => ev.kind === 30078)).toBe(false)
+    if (process.env.CAPTURE_SHOTS) await page.screenshot({ path: process.env.CAPTURE_SHOTS + '/private-presence.png' })
+
+    // Miss the live update. On reconnect the viewer should immediately recover from relay history.
+    relay.pauseLivePresence = true
+    const setPrivacy = (status: 'invisible' | 'online') => host.evaluate(({ key, status }) => {
+      const newValue = JSON.stringify({ presenceStatus: status, showPlaying: false })
+      localStorage.setItem(key, newValue)
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue }))
+    }, { key: SETTINGS_STORAGE_KEY, status })
+    const before = latest()
+    await setPrivacy('online')
+    await expect.poll(latest).toBeGreaterThan(before)
+    await expect(row).toContainText('Playing Night Flight')
+    relay.pauseLivePresence = false
+    await page.evaluate(() => window.dispatchEvent(new Event('online')))
+    await expect(row).toContainText('Online')
+    await expect(row).not.toContainText('Night Flight')
+    await setPrivacy('invisible')
+    await expect(row).toContainText('Offline')
+    await host.clock.fastForward(190_000)
+    await page.clock.fastForward(190_000)
+    await expect(row).toContainText('Offline')
+    await setPrivacy('online')
+    await expect(row).toContainText('Online')
+  } finally {
+    await hostContext.close()
+    await seed.close()
+  }
 })
 
 test('online friends exchange encrypted FIPS messages and live game invites, plus public follow and private favorite via Profile Card', async ({

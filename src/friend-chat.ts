@@ -6,6 +6,7 @@ import {
   FRIEND_WRAP_JITTER_SEC,
   FRIEND_WRAP_TTL_SEC,
   GAMES_ORIGIN,
+  PRESENCE_HEARTBEAT_MS,
   buildFriendWrap,
   createPresenceController,
   decryptPresenceEvent,
@@ -1031,6 +1032,7 @@ interface ActiveSession {
   fipsStarting: boolean
   presenceSub: { close(): void } | null
   presenceSubKey: string
+  presenceSubscribedAt: number
   wrapSub: { close(): void } | null
   wrapsReady: boolean
   expireTimer: ReturnType<typeof setInterval>
@@ -1079,7 +1081,6 @@ export function getFriendCallBridge(): FriendCallBridge | null {
 }
 
 let session: ActiveSession | null = null
-let activeGameGetter: () => PresenceGame | null = () => null
 let startingPromise: Promise<void> | null = null
 let startingViewer: string | null = null
 let startGen = 0
@@ -1140,25 +1141,38 @@ function syncEngineFriends(current: ActiveSession) {
   syncPresenceSubscription(current, grants)
 }
 
-function syncPresenceSubscription(current: ActiveSession, grants: readonly FriendPresenceGrant[]) {
+function reconnectPresence() {
+  if (!session || session.stopped) return
+  syncPresenceSubscription(session, session.friendsStore.getGrants(), true)
+}
+
+function refreshPresenceOnReturn() {
+  if (!session || session.stopped || document.hidden) return
+  session.engine.pruneExpiredPresence()
+  if (Date.now() - session.presenceSubscribedAt >= PRESENCE_HEARTBEAT_MS) reconnectPresence()
+}
+
+function syncPresenceSubscription(current: ActiveSession, grants: readonly FriendPresenceGrant[], refresh = false) {
   if (current.stopped) return
   const key = grants
     .map((g) => `${g.channelPk}:${g.epoch}`)
     .sort()
     .join(',')
-  if (key === current.presenceSubKey) return
+  if (!refresh && key === current.presenceSubKey) return
+  current.presenceSubscribedAt = Date.now()
   current.presenceSub?.close()
   current.presenceSub = null
   current.presenceSubKey = key
   if (!grants.length) return
 
-  current.presenceSub = subscribeEncryptedPresence(grants, (result) => {
-    if (current.stopped) return
+  const sub = subscribeEncryptedPresence(grants, (result) => {
+    if (current.stopped || current.presenceSub !== sub) return
     current.engine.applyPresenceResult(result)
   })
+  current.presenceSub = sub
   void fetchEncryptedPresence(grants, AbortSignal.timeout(4000))
     .then(({ online, cleared }) => {
-      if (current.stopped) return
+      if (current.stopped || current.presenceSub !== sub) return
       for (const [pk, at] of cleared) current.engine.clearPresence(pk, at)
       if (online.size) current.engine.ingestPresence(online.values())
     })
@@ -1231,7 +1245,7 @@ async function handleIncomingWrapEvent(current: ActiveSession, wrap: Event, sign
 async function ensureWrapListener(current: ActiveSession, allowInteractive: boolean) {
   if (current.stopped || current.wrapSub) return
   const signer = await resolveBrowserSigner(current.viewer)
-  if (current.stopped || !signer || !signer.nip44) return
+  if (current.stopped || current.wrapSub || !signer || !signer.nip44) return
   if (signer.interactive && !allowInteractive) return
 
   current.wrapsReady = true
@@ -1408,12 +1422,14 @@ function syncPrivacyFromStorage(event: StorageEvent) {
   syncFriendRequestPolicy(settings.friendRequestPolicy)
 }
 
-export function setFriendChatGame(getter: () => PresenceGame | null) {
-  activeGameGetter = getter
-  if (session && !session.stopped) {
-    session.getGame = getter
-    void session.presence.sync()
+export function leaveFriendGame(getter: () => PresenceGame | null, signOut: boolean) {
+  if (!session || session.getGame !== getter) return
+  if (signOut) {
+    stopFriendChat()
+    return
   }
+  session.getGame = () => null
+  void session.presence.sync()
 }
 
 export function rememberSessionPlayers(viewer: string, pubkeys: Iterable<string>) {
@@ -1473,6 +1489,7 @@ export async function syncFriendWrapsInteractive(viewer: string): Promise<void> 
   if (!isHexPubkey(viewer)) return
   await startFriendChat(viewer, undefined, { allowInteractive: true })
   if (session && !session.stopped && session.viewer === viewer) {
+    refreshPresenceOnReturn()
     await ensureWrapListener(session, true)
   }
 }
@@ -1625,6 +1642,8 @@ export function stopFriendChat() {
   if (prev && !prev.stopped) {
     prev.stopped = true
     window.removeEventListener('storage', syncPrivacyFromStorage)
+    window.removeEventListener('online', reconnectPresence)
+    document.removeEventListener('visibilitychange', refreshPresenceOnReturn)
     clearInterval(prev.expireTimer)
     for (const pk of prev.engine.getThreads().keys()) closeNotificationsByTag('iris-games:dm:' + pk)
     lastBrowserNotifiedDmId = ''
@@ -1648,9 +1667,8 @@ export async function startFriendChat(
   options?: { allowInteractive?: boolean },
 ): Promise<void> {
   if (!isHexPubkey(viewer)) return
-  if (gameGetter) activeGameGetter = gameGetter
   if (session && !session.stopped && session.viewer === viewer) {
-    session.getGame = activeGameGetter
+    if (gameGetter) session.getGame = gameGetter
     const nextStatus = readGamesSettings().presenceStatus
     applyPresenceStatus(session, nextStatus)
     if (options?.allowInteractive) {
@@ -1715,11 +1733,12 @@ export async function startFriendChat(
         friendsStore,
         engine,
         presence,
-        getGame: activeGameGetter,
+        getGame: gameGetter ?? (() => null),
         fips: null,
         fipsStarting: false,
         presenceSub: null,
         presenceSubKey: '',
+        presenceSubscribedAt: 0,
         wrapSub: null,
         wrapsReady: false,
         expireTimer,
@@ -1742,6 +1761,8 @@ export async function startFriendChat(
         Boolean(session && !session.stopped && session.engine.isAllowedFipsPeer(peerId)),
       )
       window.addEventListener('storage', syncPrivacyFromStorage)
+      window.addEventListener('online', reconnectPresence)
+      document.addEventListener('visibilitychange', refreshPresenceOnReturn)
 
       syncEngineFriends(current)
       emitStore()

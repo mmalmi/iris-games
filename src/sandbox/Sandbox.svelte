@@ -46,7 +46,14 @@
     withHashParam,
     withoutHashSessionParams,
   } from '../haps-address'
-  import { addMutualGameFriend, friendChatStore, rememberSessionPlayers } from '../friend-chat'
+  import {
+    addMutualGameFriend,
+    friendChatStore,
+    leaveFriendGame,
+    rememberSessionPlayers,
+    startFriendChat,
+  } from '../friend-chat'
+  import type { PresenceGame } from '../presence'
   import {
     gamePersonal,
     setHudChat,
@@ -428,6 +435,13 @@
     Boolean(activePromptKind) ||
     modalPaused ||
     Boolean(profileCardPubkey)
+  // Hosting or joining can authenticate the player long after the game booted.
+  let gameDetails: PresenceGame | null = null
+  $: playing = gameDetails && { ...gameDetails, multiplayer: inMultiplayer }
+  const getPlaying = () => playing
+  $: if (effectiveViewer && playing) {
+    void startFriendChat(effectiveViewer, getPlaying)
+  }
   let playSession: PlaySessionController | undefined
   $: showSessionIssue = Boolean(joinAuthError || clientClosedReason)
   $: retryJoinTarget = pendingJoinTarget ?? lastJoinTarget
@@ -1037,6 +1051,7 @@
     }
   } else if (hadAccount) {
     hadAccount = false
+    leaveFriendGame(getPlaying, true)
     sessionViewerPubkey = null
     resetSessionFriends()
     setViewer(null)
@@ -4914,6 +4929,11 @@
           location.pathname,
         )
         if (playMeta) {
+          gameDetails = {
+            author: playMeta.author,
+            packageName: playMeta.key.slice(playMeta.author.length + 1),
+            name: playMeta.name,
+          }
           playSession = startPlaySession(playMeta, {
             viewer: () => account?.pubkey ?? readSavedViewer(),
             paused: true,
@@ -5448,6 +5468,7 @@
       cancelled = true
       stopOverlayGamepadPoll()
       gamepad.disconnect()
+      leaveFriendGame(getPlaying, !account)
       playSession?.stop()
       playSession = undefined
       cancelAnimationFrame(raf)
