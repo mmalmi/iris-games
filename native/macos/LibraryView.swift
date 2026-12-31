@@ -387,7 +387,7 @@ struct LibraryView: View {
                       ) {
                         if game.manifest.multiplayer {
                           Button("Join") { model.localInvite(game) }
-                          Button(game.manifest.netMode == "host" ? "Host" : "Start world") {
+                          Button("Host") {
                             model.play(game, mode: "host")
                           }
                         }

@@ -1283,9 +1283,8 @@ impl Layout {
                                 );
                             }
                             if item.can_host {
-                                let host_w = if item.net_mode == "host" { 74. } else { 104. };
-                                bx -= host_w + 8.;
-                                self.push_clipped_hit(Hit::Host(idx), [bx, y + 32., host_w, 34.]);
+                                bx -= 74. + 8.;
+                                self.push_clipped_hit(Hit::Host(idx), [bx, y + 32., 74., 34.]);
                                 bx -= 68.;
                                 self.push_clipped_hit(
                                     Hit::LocalInvite(idx),
@@ -2801,14 +2800,8 @@ impl Layout {
             p.text_centered(wr, 13., TEXT_SUB, "Web", false);
         }
         if item.can_host {
-            let host_label = if item.net_mode == "host" {
-                "Host"
-            } else {
-                "Start world"
-            };
-            let host_w = if item.net_mode == "host" { 74. } else { 104. };
-            bx -= host_w + 8.;
-            let hr = [bx, y + 32., host_w, 34.];
+            bx -= 74. + 8.;
+            let hr = [bx, y + 32., 74., 34.];
             p.pill(
                 hr,
                 if hover == Some(Hit::Host(idx)) {
@@ -3478,11 +3471,7 @@ impl Layout {
         let field = [cx + 24., cy + 92., card_w - 48., 44.];
         p.card(field, SURFACE, 12);
         p.round_outline(field, BORDER, 12);
-        let placeholder = if prompt.net_mode == "host" {
-            "Invite link or #join=…"
-        } else {
-            "World link or #world=…"
-        };
+        let placeholder = "Invite link, world link, or room code";
         let shown = if prompt.draft.is_empty() {
             placeholder
         } else {

@@ -725,7 +725,7 @@ final class Library: ObservableObject {
     // the most recently installed matching copy, even with no store access.
     if let fragment = link.firstIndex(of: "#"), link[fragment...].hasPrefix("#join="),
       let game = games.first(where: {
-        $0.manifest.multiplayer && $0.manifest.netMode == "host"
+        $0.manifest.multiplayer
           && $0.canonicalLink == String(link[..<fragment])
       }),
       case .token(let token, sameGame: true) = parseInvite(link, currentLink: game.canonicalLink)
@@ -741,7 +741,7 @@ final class Library: ObservableObject {
     prompt.messageText = "Join " + game.manifest.title
     prompt.informativeText = "Paste an invite link or room code from another player."
     let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-    field.placeholderString = game.manifest.netMode == "host" ? "Invite link or #join=…" : "World link or #world=…"
+    field.placeholderString = "Invite link, world link, or room code"
     prompt.accessoryView = field
     prompt.window.initialFirstResponder = field
     prompt.addButton(withTitle: "Continue")

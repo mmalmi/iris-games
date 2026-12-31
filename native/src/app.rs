@@ -417,7 +417,6 @@ pub struct Player {
     host_config: Option<Vec<u8>>,
     seed: u32,
     multiplayer: bool,
-    net_mode: String,
     max_players: u16,
     pending: Vec<Texture>,
     last_save: Instant,
@@ -505,7 +504,6 @@ impl Player {
             None
         } else if mode.is_empty() {
             if multiplayer
-                && net_mode == "host"
                 && let Some(saved) = host_session::load(saves, &package_id, host_session::now_ms())
                 && let Some(access) = saved.parsed_access()
                 && (!access.requires_auth() || join.keys.is_some())
@@ -551,9 +549,6 @@ impl Player {
             } else if mode.starts_with("#join=") {
                 host_session::set_autostart(saves, &package_id, false);
                 Session::join_with(mode, join)?
-            } else if net_mode != "host" {
-                host_session::set_autostart(saves, &package_id, false);
-                Session::world_with((mode != "host").then_some(mode), elected, join)?
             } else if mode == "host" || mode == "host-open" {
                 let lease = HostLease::try_acquire(saves, &package_id);
                 let saved = lease
@@ -650,7 +645,6 @@ impl Player {
             host_config,
             seed,
             multiplayer,
-            net_mode,
             max_players,
             pending: vec![],
             last_save: Instant::now(),
@@ -682,10 +676,6 @@ impl Player {
     }
     pub fn host_live_with(&mut self, mut options: HostOptions) -> Result<()> {
         ensure!(self.multiplayer, "This game is single player");
-        ensure!(
-            self.net_mode == "host",
-            "Shared worlds restart in multiplayer mode"
-        );
         ensure!(self.network.is_none(), "Multiplayer is already active");
         options.max_players = options.max_players.clamp(2, self.max_players);
         self.save()?;
@@ -2387,6 +2377,81 @@ mod tests {
             (1, 2, 2),
             "decoded lazy texture must upload after the same step's eviction"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn elected_and_mesh_games_support_host_live_host_launch_world_and_resume() -> Result<()> {
+        let module = guest(
+            "",
+            r#"(i32.store (i32.const 256) (i32.load (i32.const 192)))"#,
+            "",
+        );
+        for (net_mode, expected_cap, expected_world_mode) in
+            [("elected", 64u16, "elected"), ("mesh", 9u16, "mesh")]
+        {
+            let files = BTreeMap::from([
+                (
+                    "game.json".into(),
+                    format!(
+                        r#"{{"engine":"wasm-v1","title":"Planet B","objective":"Explore","multiplayer":true,"netMode":"{net_mode}","maxPlayers":64}}"#
+                    )
+                    .into_bytes(),
+                ),
+                ("game.wasm".into(), module.clone()),
+            ]);
+            let saves = tempfile::tempdir()?;
+
+            // 1. Live solo -> host upgrade works in place with full options and resumes on restart.
+            let mut live = Player::new(Package::from_files(files.clone())?, saves.path(), "")?;
+            live.host_live_with(HostOptions {
+                access: Access::Open,
+                max_players: expected_cap,
+                title: "Planet B".into(),
+                ..HostOptions::default()
+            })?;
+            let st = live.status().expect("live host status");
+            assert!(
+                !st.world,
+                "{net_mode} live host must not start a shared world"
+            );
+            assert_eq!(st.role, 1);
+            assert_eq!(st.access, "open");
+            assert_eq!(st.max_players, expected_cap);
+            let invite = st.invite.clone();
+            drop(live);
+
+            // Reopening normally auto-resumes the saved host session for elected/mesh too.
+            let mut resumed = Player::new(Package::from_files(files.clone())?, saves.path(), "")?;
+            let st_resumed = resumed.status().expect("auto-resumed host");
+            assert!(!st_resumed.world);
+            assert_eq!(st_resumed.role, 1);
+            assert_eq!(st_resumed.invite, invite);
+            resumed.stop_host()?;
+            drop(resumed);
+
+            // 2. Explicit mode == "host" and "host-open" start a host session, not a shared world.
+            let hosted = Player::new(
+                Package::from_files(files.clone())?,
+                saves.path(),
+                "host-open",
+            )?;
+            let st_open = hosted.status().expect("host-open status");
+            assert!(
+                !st_open.world,
+                "{net_mode} host-open must host instead of starting a world"
+            );
+            assert_eq!(st_open.role, 1);
+            assert_eq!(st_open.access, "open");
+            assert_eq!(st_open.max_players, expected_cap);
+            drop(hosted);
+
+            // 3. Explicit mode == "world" still starts a shared world with the right world_mode.
+            let world = Player::new(Package::from_files(files)?, saves.path(), "world")?;
+            let st_world = world.status().expect("world status");
+            assert!(st_world.world);
+            assert_eq!(st_world.world_mode, expected_world_mode);
+        }
         Ok(())
     }
 }

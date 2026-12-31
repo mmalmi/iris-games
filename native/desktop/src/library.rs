@@ -30,7 +30,6 @@ pub struct Item {
     pub updated_at: u64,
     pub updated_label: Option<String>,
     pub path: String,
-    pub net_mode: String,
     pub web_link: Option<String>,
     pub builtin: bool,
     pub can_host: bool,
@@ -78,7 +77,6 @@ pub struct LocalInvitePrompt {
     pub game_index: usize,
     pub game_path: String,
     pub title: String,
-    pub net_mode: String,
     pub web_link: Option<String>,
     pub draft: String,
     pub error: Option<String>,
@@ -235,7 +233,6 @@ fn local_preview(folder: &Path, link: String) -> Result<Item> {
         updated_at: 0,
         updated_label: None,
         can_host: spec.multiplayer,
-        net_mode: spec.net_mode,
         web_link,
         builtin: false,
         path: folder.file_name().unwrap().to_string_lossy().into(),
@@ -1417,7 +1414,6 @@ impl Library {
                         && let Ok(package) = Package::open_installed(&entry.path())
                         && package.id == id
                         && package.manifest.multiplayer
-                        && package.manifest.net_mode == "host"
                     {
                         return self.prepare(Launch {
                             package,
@@ -1451,7 +1447,6 @@ impl Library {
             game_index: index,
             game_path: item.path.clone(),
             title: item.title.clone(),
-            net_mode: item.net_mode.clone(),
             web_link: item.web_link.clone(),
             draft: String::new(),
             error: None,
@@ -1725,7 +1720,6 @@ impl Library {
             updated_at: 0,
             updated_label: None,
             path: String::new(),
-            net_mode: demo.manifest.net_mode,
             web_link: None,
             builtin: true,
             remote: false,
@@ -2107,7 +2101,6 @@ impl Library {
                 updated_at,
                 updated_label,
                 path: path.to_owned(),
-                net_mode: String::new(),
                 web_link: Some(web_url_for_path(path)),
                 builtin: false,
                 remote: true,
@@ -2597,5 +2590,31 @@ fn import_large_manifest_and_cancel_reopen() -> Result<()> {
     let reopened = wait_for_files(&mut lib)?.context("missing launch")?;
     assert_eq!(reopened.package.id, imported.package.id);
     assert_eq!(reopened.mode, "solo");
+    Ok(())
+}
+
+#[test]
+fn open_session_matches_installed_elected_game_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("planet-b");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(
+        folder.join("game.json"),
+        br#"{"engine":"wasm-v1","title":"Planet B","objective":"Explore","multiplayer":true,"netMode":"elected","maxPlayers":64}"#,
+    )?;
+    std::fs::write(folder.join("game.wasm"), b"\0asm\x01\0\0\0")?;
+    let mut lib = Library::new(dir.path().join("library"), true)?;
+    assert!(lib.import(&folder)?.is_none());
+    let imported = wait_for_files(&mut lib)?.context("missing import")?;
+    let link = "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/planet-b/play";
+    lib.remember(&imported.package.id, link)?;
+    let token =
+        "#join=AhERERERERERERERERERERERERERERERERERERERERERIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIi";
+    assert!(lib.open_session_link(&format!("{link}{token}"))?.is_none());
+    let invite = lib
+        .join()
+        .context("expected offline join invitation for elected game")?;
+    assert_eq!(invite.package.id, imported.package.id);
+    assert_eq!(invite.mode, token);
     Ok(())
 }

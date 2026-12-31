@@ -168,7 +168,6 @@ pub struct Overlay {
     pub access: Access,
     pub limit: u16,
     pub max: u16,
-    pub host: bool,
     controls: Vec<Control>,
     selected: Action,
     hits: Vec<(Action, [f32; 4])>,
@@ -230,7 +229,12 @@ fn binding(key: &str) -> &str {
 
 impl Overlay {
     pub fn new(manifest: &iris_games::package::Manifest) -> Self {
-        let max = manifest.max_players.unwrap_or(64).clamp(2, 64);
+        let ceiling = if manifest.net_mode == "mesh" { 9 } else { 64 };
+        let max = manifest
+            .max_players
+            .unwrap_or(ceiling)
+            .min(ceiling)
+            .clamp(2, 64);
         Self {
             page: Page::Hidden,
             pinned: false,
@@ -253,7 +257,6 @@ impl Overlay {
             access: Access::Link,
             limit: max,
             max,
-            host: manifest.net_mode == "host",
             controls: manifest.controls.clone(),
             selected: Action::Resume,
             hits: Vec::new(),
@@ -1568,12 +1571,42 @@ impl Painter<'_, '_> {
                 "",
                 self.ui.pinned,
             );
+            let mode_note = if status.world {
+                "Shared world"
+            } else if status.role == 1 {
+                match status.access.as_str() {
+                    "open" => {
+                        if status.listed {
+                            "Open · Listed"
+                        } else {
+                            "Open"
+                        }
+                    }
+                    "follows" => {
+                        if status.listed {
+                            "Follows · Listed"
+                        } else {
+                            "Follows"
+                        }
+                    }
+                    "fof" => {
+                        if status.listed {
+                            "Friends of friends · Listed"
+                        } else {
+                            "Friends of friends"
+                        }
+                    }
+                    _ => "Invite link",
+                }
+            } else {
+                "Connected"
+            };
             self.p.text(
                 x,
                 top,
                 14.,
                 MUTED,
-                "Play continues while the overlay is open.",
+                &format!("{mode_note}  ·  Play continues while the overlay is open."),
                 w,
             );
             top += 30.;
@@ -1723,57 +1756,51 @@ impl Painter<'_, '_> {
             }
             return;
         }
-        if self.ui.host {
-            let access = match self.ui.access {
-                iris_games::net::Access::Link => "Invite link",
-                iris_games::net::Access::Open => "Open · Listed",
-                iris_games::net::Access::Follows => "People you follow",
-                iris_games::net::Access::Fof => "Friends of friends",
-            };
-            self.setting_row(Access, row(top), "Access", access);
-            top += stride;
-            if self.ui.max > 2 {
-                let step_h = if compact_panel { 32. } else { 34. };
-                self.p.text(
-                    x + 14.,
-                    self.p.text_top(top + step_h * 0.5, 14.5),
-                    14.5,
-                    WHITE,
-                    "Max players",
-                    w - 176.,
-                );
-                self.button(Limit(-1), [right - 160., top, 36., step_h], "-", "", false);
-                self.p.text_centered(
-                    [right - 120., top, 80., step_h],
-                    14.5,
-                    WHITE,
-                    &format!("{} / {}", self.ui.limit, self.ui.max),
-                    true,
-                );
-                self.button(Limit(1), [right - 36., top, 36., step_h], "+", "", false);
-                top += step_h + if compact_panel { 8. } else { 10. };
-            }
-            self.panel_button(
-                Host,
-                row(top),
-                "Host online",
-                "",
-                Some(Icon::People),
-                ButtonTone::Primary,
+        let access = match self.ui.access {
+            iris_games::net::Access::Link => "Invite link",
+            iris_games::net::Access::Open => "Open · Listed",
+            iris_games::net::Access::Follows => "People you follow",
+            iris_games::net::Access::Fof => "Friends of friends",
+        };
+        self.setting_row(Access, row(top), "Access", access);
+        top += stride;
+        if self.ui.max > 2 {
+            let step_h = if compact_panel { 32. } else { 34. };
+            self.p.text(
+                x + 14.,
+                self.p.text_top(top + step_h * 0.5, 14.5),
+                14.5,
+                WHITE,
+                "Max players",
+                w - 176.,
             );
-            top += stride;
+            self.button(Limit(-1), [right - 160., top, 36., step_h], "-", "", false);
+            self.p.text_centered(
+                [right - 120., top, 80., step_h],
+                14.5,
+                WHITE,
+                &format!("{} / {}", self.ui.limit, self.ui.max),
+                true,
+            );
+            self.button(Limit(1), [right - 36., top, 36., step_h], "+", "", false);
+            top += step_h + if compact_panel { 8. } else { 10. };
         }
+        self.panel_button(
+            Host,
+            row(top),
+            "Host online",
+            "",
+            Some(Icon::People),
+            ButtonTone::Primary,
+        );
+        top += stride;
         self.panel_button(
             World,
             row(top),
             "Create shared world",
             "",
             Some(Icon::Globe),
-            if self.ui.host {
-                ButtonTone::Normal
-            } else {
-                ButtonTone::Primary
-            },
+            ButtonTone::Normal,
         );
         top += stride;
         self.panel_button(
@@ -2135,8 +2162,8 @@ pub fn draw(game: &mut Game, lib: &Library, size: (u32, u32), font: &Font, ctx: 
                 Page::Sessions => 340.,
                 _ => match status {
                     Some(s) => (228. + count(s) as f32 * 32.).max(260.),
-                    None if painter.ui.host => 372.,
-                    _ => 260.,
+                    None if painter.ui.max > 2 => 372.,
+                    None => 328.,
                 },
             }
             .min((h - content_top - if compact { 14. } else { 62. }).max(180.));
@@ -2888,10 +2915,6 @@ impl Game {
             }
             Action::Host => {
                 let access = self.ui.access;
-                ensure!(
-                    access != Access::Open || !self.link.is_empty(),
-                    "Only store games can be listed. Use an invite link."
-                );
                 let keys = if access.requires_auth() {
                     lib.settings.signing_keys()?
                 } else {
@@ -2899,7 +2922,7 @@ impl Game {
                 };
                 ensure!(
                     !access.requires_auth() || keys.is_some(),
-                    "Sign in from Settings first."
+                    "Sign in from Profile or Settings first."
                 );
                 self.player.host_live_with(iris_games::net::HostOptions {
                     access,
@@ -3581,6 +3604,118 @@ mod tests {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn elected_and_mesh_multiplayer_overlays_expose_full_host_options() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let mut lib = Library::new(home.path().join("library"), true)?;
+        let font = Font::from_bytes(crate::font()?, Default::default()).unwrap();
+
+        for (net_mode, expected_max) in [("elected", 64u16), ("mesh", 9u16)] {
+            let mut pkg = lib.play(0, "")?.unwrap().package;
+            let pkg_id = pkg.id.clone();
+            pkg.manifest.multiplayer = true;
+            pkg.manifest.net_mode = net_mode.into();
+            pkg.manifest.max_players = Some(64);
+            let ui = Overlay::new(&pkg.manifest);
+            assert_eq!(ui.max, expected_max);
+            assert_eq!(ui.limit, expected_max);
+
+            let mut game = Game {
+                id: pkg_id,
+                title: "Planet B".into(),
+                link: String::new(),
+                mode: String::new(),
+                player: Player::new(pkg, home.path(), "")?,
+                audio: None,
+                _sleep_guard: None,
+                start_audio: false,
+                capture: true,
+                multiplayer: true,
+                input: Default::default(),
+                frame: Frame::default(),
+                step_frame: Frame::default(),
+                step_flags: 0,
+                ui,
+                observed_at: None,
+                last_notice: None,
+                last_count: None,
+                last_voice_state: None,
+                last: Instant::now(),
+                elapsed: 0.,
+                fps_start: None,
+                fps_frames: 0,
+                fps: 0,
+                available_update: None,
+                dismissed_update_key: String::new(),
+                update_install: None,
+            };
+
+            for size in [(680, 460), (950, 510), (1024, 680), (1920, 1080)] {
+                game.overlay(Page::Multiplayer);
+                game.frame.clear();
+                draw(
+                    &mut game,
+                    &lib,
+                    size,
+                    &font,
+                    HudContext {
+                        status: None,
+                        fullscreen: false,
+                        focused: true,
+                        locked: false,
+                        slow_banner: false,
+                        voice: VoiceSnapshot::default(),
+                        voice_error: None,
+                        update: None,
+                        show_floating_update: false,
+                        updating: false,
+                        avatars: &HashMap::new(),
+                    },
+                );
+                for required in [
+                    Action::Access,
+                    Action::Limit(-1),
+                    Action::Limit(1),
+                    Action::Host,
+                    Action::World,
+                    Action::Join,
+                    Action::Page(Page::Sessions),
+                ] {
+                    assert!(
+                        game.ui.hits.iter().any(|(id, _)| *id == required),
+                        "{net_mode} missing {required:?} at {size:?}"
+                    );
+                }
+                for (i, &(id, [x, y, w, h])) in game.ui.hits.iter().enumerate() {
+                    assert!(
+                        x >= 0. && y >= 0. && x + w <= size.0 as f32 && y + h <= size.1 as f32,
+                        "{net_mode} {id:?} outside {size:?}"
+                    );
+                    for &(other, [a, b, c, d]) in &game.ui.hits[..i] {
+                        assert!(
+                            x >= a + c || y >= b + d || x + w <= a || y + h <= b,
+                            "{net_mode} {id:?} overlaps {other:?} at {size:?}"
+                        );
+                    }
+                }
+            }
+
+            // Live hosting directly from solo works in place for elected/mesh games too.
+            game.player.host_live_with(iris_games::net::HostOptions {
+                access: Access::Link,
+                max_players: game.ui.limit,
+                title: game.title.clone(),
+                ..iris_games::net::HostOptions::default()
+            })?;
+            let status = game.player.status().expect("hosted live");
+            assert!(!status.world);
+            assert_eq!(status.role, 1);
+            assert_eq!(status.max_players, expected_max);
+            game.player.stop_host()?;
         }
         Ok(())
     }

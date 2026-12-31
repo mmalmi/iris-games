@@ -491,13 +491,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       game: game, settings: settings, session: session,
       onHost: { [weak self, weak player] access, maxPlayers in
         guard let self, let player else { return "Game is not running." }
-        if game.manifest.netMode == "host" {
-          return player.hostLive(settings: self.settings, access: access, maxPlayers: maxPlayers)
-        }
-        self.switchMode(game, mode: "host")
-        return nil
+        return player.hostLive(settings: self.settings, access: access, maxPlayers: maxPlayers)
       },
       onCreateWorld: { [weak self] in self?.switchMode(game, mode: "world") },
+      onCopyInvite: { [weak self] in self?.copyInvite() },
       onSetMaxPlayers: { [weak player] limit in player?.setMaxPlayers(limit) },
       onKickPeer: { [weak player] peerId in player?.kickPeer(peerId) },
       onJoinToken: { [weak self] in self?.switchMode(game, mode: $0) },
@@ -1061,18 +1058,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       },
       onHostOpen: { [weak self] in
         afterClose = {
-          guard let self else { return }
-          if game.manifest.netMode == "host" {
-            self.model.play(game, mode: "")
-            if let failure = self.player?.hostLive(
-              settings: self.settings, access: "open",
-              maxPlayers: game.manifest.effectiveMaxPlayers)
-            {
-              self.model.error = failure
-            }
-          } else {
-            self.model.play(game, mode: "world")
-          }
+          self?.model.play(game, mode: "host-open")
         }
         closeSheet()
       },
@@ -1424,6 +1410,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
       model.active == nil else {
       fail("Open sessions did not offer to join the installed game offline")
     }
+    model.join = nil
+    let electedManifest = Manifest(
+      title: "Planet B", objective: "Explore", pointerLock: true, multiplayer: true,
+      netMode: "elected", maxPlayers: 64, controls: [])
+    model.games = [
+      Game(id: "planet-b", manifest: electedManifest, link: link, builtin: nil)
+    ]
+    model.openSession(link + token)
+    guard model.join?.0.id == "planet-b", model.join?.1 == token, model.busy == nil,
+      model.active == nil else {
+      fail("Open sessions did not offer to join an elected-mode installed game offline")
+    }
+    model.join = nil
     // 4. Verify update & startup preferences toggle/persist and update banner renders cleanly.
     guard settings.prefs.auto_check_updates == true, settings.prefs.auto_install_updates == false,
       settings.prefs.launch_on_startup == false, settings.prefs.start_minimized == true

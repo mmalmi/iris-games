@@ -258,10 +258,6 @@ unsafe extern "C" fn ig_host(game: *mut Game, action: *const c_char, limit: u16)
             "limit" => game.player.set_max_players(limit),
             action => {
                 let access = Access::parse(action)?;
-                ensure!(
-                    access == Access::Link || game.link.is_some(),
-                    "No catalog listing for this game"
-                );
                 game.player.host_live_with(HostOptions {
                     access,
                     max_players: limit,

@@ -658,26 +658,21 @@ final class GameOverlay extends FrameLayout {
             box.addView(roster,MATCH,WRAP);
             updatePlayers(session);
         } else {
-            boolean host = "host".equals(spec.optString("netMode","host"));
-            if (host) {
-                if (game.getIntent().getBooleanExtra("listedGame",false)) {
-                    String[] accessModes = {"link","open","follows","fof"};
-                    String[] labels = {"Private invite link","Open listing","People you follow","Friends of friends"};
-                    Spinner spinner = new Spinner(game);
-                    spinner.setAdapter(new ArrayAdapter<>(game,android.R.layout.simple_spinner_dropdown_item,labels));
-                    spinner.setContentDescription("Who can join");
-                    spinner.setSelection(java.util.Arrays.asList(accessModes).indexOf(access));
-                    spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                        public void onItemSelected(AdapterView<?> v, View item, int i, long id) { access = accessModes[i]; }
-                        public void onNothingSelected(AdapterView<?> v) {}
-                    });
-                    box.addView(spinner,MATCH,ui.dp(48));
-                }
-                if (limit > 2) slider(box,"Max players",players,2,limit,false,n -> players = n);
-                box.addView(ui.button("Host online", true, () -> game.host(access,players)),MATCH,WRAP);
-                ui.gap(box, 8);
-            }
-            box.addView(ui.button("Create shared world",!host,game::createWorld),MATCH,WRAP);
+            String[] accessModes = {"link","open","follows","fof"};
+            String[] labels = {"Private invite link","Open listing","People you follow","Friends of friends"};
+            Spinner spinner = new Spinner(game);
+            spinner.setAdapter(new ArrayAdapter<>(game,android.R.layout.simple_spinner_dropdown_item,labels));
+            spinner.setContentDescription("Who can join");
+            spinner.setSelection(java.util.Arrays.asList(accessModes).indexOf(access));
+            spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                public void onItemSelected(AdapterView<?> v, View item, int i, long id) { access = accessModes[i]; }
+                public void onNothingSelected(AdapterView<?> v) {}
+            });
+            box.addView(spinner,MATCH,ui.dp(48));
+            if (limit > 2) slider(box,"Max players",players,2,limit,false,n -> players = n);
+            box.addView(ui.button("Host online", true, () -> game.host(access,players)),MATCH,WRAP);
+            ui.gap(box, 8);
+            box.addView(ui.button("Create shared world",false,game::createWorld),MATCH,WRAP);
             ui.gap(box,8);
             LinearLayout sessions = ui.box(false);
             box.addView(ui.button("Find open sessions",false,() -> game.loadSessions(sessions,null)),MATCH,WRAP);

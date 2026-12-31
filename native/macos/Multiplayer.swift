@@ -77,6 +77,7 @@ struct MultiplayerView: View {
   @ObservedObject var session: GameSession
   let onHost: (String, Int) -> String?
   let onCreateWorld: () -> Void
+  let onCopyInvite: () -> Void
   let onSetMaxPlayers: (Int) -> String?
   let onKickPeer: (Int) -> String?
   let onJoinToken: (String) -> Void
@@ -320,7 +321,23 @@ struct MultiplayerView: View {
             )
             .font(.callout).foregroundStyle(.secondary)
           }
-          leaveButton("Play solo", restartSolo: true)
+          HStack(spacing: 10) {
+            if current.canInvite {
+              Button {
+                onCopyInvite()
+              } label: {
+                Label(
+                  current.world ? "Copy world link" : "Copy invite",
+                  systemImage: "link"
+                )
+                .font(.callout.weight(.semibold))
+                .padding(.horizontal, 14).padding(.vertical, 7)
+              }
+              .buttonStyle(OverlayButton(emphasized: true, round: true))
+            }
+            Spacer()
+            leaveButton("Play solo", restartSolo: true)
+          }
         }
       } else {
         HStack(spacing: 4) {
@@ -368,7 +385,7 @@ struct MultiplayerView: View {
       SettingsView(settings: settings, onDone: { showSettings = false })
     }
     .onAppear {
-      tab = game.manifest.netMode == "host" ? .host : .world
+      tab = .host
       hostMaxPlayers = gameMaxPlayers
       liveMaxPlayers = session.status?.maxPlayers ?? gameMaxPlayers
     }
@@ -420,6 +437,16 @@ struct MultiplayerView: View {
       }
       .padding(10)
       .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+    }
+    if current.canInvite {
+      Button {
+        onCopyInvite()
+      } label: {
+        Label("Copy invite", systemImage: "link")
+          .font(.callout.weight(.semibold))
+          .frame(maxWidth: .infinity, minHeight: 36)
+      }
+      .buttonStyle(OverlayButton(emphasized: true))
     }
     HStack {
       leaveButton("Stop hosting", restartSolo: false)
