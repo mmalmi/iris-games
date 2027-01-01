@@ -228,33 +228,14 @@ pub struct ProfileMeta {
     pub picture: Option<String>,
 }
 
-pub async fn profile_metas(
-    reader: &Reader,
-    authors: Vec<PublicKey>,
+fn apply_profile_events(
+    mut out: HashMap<PublicKey, ProfileMeta>,
+    events: Vec<nostr::Event>,
 ) -> HashMap<PublicKey, ProfileMeta> {
-    let mut out: HashMap<PublicKey, ProfileMeta> = authors
-        .into_iter()
-        .map(|key| {
-            (
-                key,
-                ProfileMeta {
-                    name: fallback(key),
-                    picture: None,
-                },
-            )
-        })
-        .collect();
-    if out.is_empty() {
-        return out;
-    }
     let now = nostr::Timestamp::now().as_secs();
-    let filter = Filter::new()
-        .kind(Kind::Metadata)
-        .authors(out.keys().copied())
-        .limit((out.len() * 4).clamp(4, 128));
     let mut latest: HashMap<PublicKey, (nostr::Timestamp, std::cmp::Reverse<nostr::EventId>)> =
         HashMap::new();
-    for event in reader.query(filter).await {
+    for event in events {
         if !out.contains_key(&event.pubkey)
             || event.content.len() > 65_536
             || event.created_at.as_secs() > now.saturating_add(300)
@@ -285,9 +266,64 @@ pub async fn profile_metas(
     out
 }
 
+pub async fn profile_metas(
+    reader: &Reader,
+    authors: Vec<PublicKey>,
+) -> HashMap<PublicKey, ProfileMeta> {
+    let out: HashMap<PublicKey, ProfileMeta> = authors
+        .into_iter()
+        .map(|key| {
+            (
+                key,
+                ProfileMeta {
+                    name: fallback(key),
+                    picture: None,
+                },
+            )
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let filter = Filter::new()
+        .kind(Kind::Metadata)
+        .authors(out.keys().copied())
+        .limit((out.len() * 4).clamp(4, 128));
+    apply_profile_events(out, reader.query(filter).await)
+}
+
 pub async fn profiles(reader: &Reader, authors: Vec<PublicKey>) -> HashMap<PublicKey, String> {
     profile_metas(reader, authors)
         .await
+        .into_iter()
+        .map(|(key, meta)| (key, meta.name))
+        .collect()
+}
+
+pub async fn profiles_cached(
+    reader: &Reader,
+    authors: Vec<PublicKey>,
+) -> HashMap<PublicKey, String> {
+    let out: HashMap<PublicKey, ProfileMeta> = authors
+        .into_iter()
+        .map(|key| {
+            (
+                key,
+                ProfileMeta {
+                    name: fallback(key),
+                    picture: None,
+                },
+            )
+        })
+        .collect();
+    if out.is_empty() {
+        return HashMap::new();
+    }
+    let filter = Filter::new()
+        .kind(Kind::Metadata)
+        .authors(out.keys().copied())
+        .limit((out.len() * 4).clamp(4, 128));
+    apply_profile_events(out, reader.query_cached(filter).await)
         .into_iter()
         .map(|(key, meta)| (key, meta.name))
         .collect()

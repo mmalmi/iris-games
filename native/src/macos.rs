@@ -67,6 +67,9 @@ unsafe extern "C" fn iris_request(
         match action {
             "gallery" => crate::covers::gallery_request(library, input),
             "resolve" => resolve(input, library),
+            "resolve-cached" => {
+                Ok(crate::app::resolve_cached(input, library)?.unwrap_or_else(|| json!({})))
+            }
             "library-play" => {
                 let rows = library
                     .parent()

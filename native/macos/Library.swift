@@ -222,6 +222,7 @@ final class Library: ObservableObject {
   @Published var games: [Game] = []
   @Published var page: Response?
   @Published private(set) var cachedStore: Response?
+  @Published private(set) var refreshingStore = false
   @Published var busy: String?
   @Published var error: String?
   @Published var join: (Game, String)?
@@ -242,8 +243,12 @@ final class Library: ObservableObject {
   private var cachedPages: [String: Response] = [:]
   private var cachedListingSessions: [String: [Activity]] = [:]
   private var listingRefreshGeneration = 0
+  private var storeRefreshGeneration = 0
+  private var publisherRefreshGeneration = 0
   private static let listingRefresher = DispatchQueue(
     label: "to.iris.games.listing-refresh", qos: .utility)
+  private static let storeRefresher = DispatchQueue(
+    label: "to.iris.games.store-refresh", qos: .utility)
   private let maxHistory = 40
 
   private func syncListingWatch() {
@@ -461,6 +466,94 @@ final class Library: ObservableObject {
     cachedListingSessions[path] = items
   }
 
+  private static func mergingCachedCovers(from existing: Response?, into fresh: Response) -> Response {
+    guard let prevGames = existing?.games, let freshGames = fresh.games, !prevGames.isEmpty else {
+      return fresh
+    }
+    var byPath: [String: Listing] = [:]
+    for item in prevGames { byPath[item.path] = item }
+    let merged = freshGames.map { item -> Listing in
+      if item.coverImage != nil { return item }
+      guard let prev = byPath[item.path], let prevCover = prev.coverImage,
+        prev.images.first == item.images.first
+      else { return item }
+      return Listing(
+        title: item.title, objective: item.objective, publisher: item.publisher,
+        path: item.path, version: item.version, updatedAt: item.updatedAt,
+        coverImage: prevCover, images: item.images)
+    }
+    return Response(
+      activity: fresh.activity, error: fresh.error, title: fresh.title, id: fresh.id,
+      link: fresh.link, path: fresh.path, session: fresh.session, games: merged,
+      featured: fresh.featured, manifest: fresh.manifest, peerBlocks: fresh.peerBlocks)
+  }
+
+  private func applyRefreshedStore(_ fresh: Response) {
+    guard let freshGames = fresh.games, !freshGames.isEmpty else { return }
+    let merged = Self.mergingCachedCovers(from: cachedStore, into: fresh)
+    cachedStore = merged
+    for idx in history.indices {
+      if history[idx].showingStore && history[idx].page?.activity == nil
+        && (history[idx].page?.path ?? "").isEmpty
+      {
+        history[idx].page = merged
+      }
+    }
+    if showingStore && page?.activity == nil && (page?.path ?? "").isEmpty {
+      page = merged
+      syncListingWatch()
+    }
+    for item in freshGames {
+      if cachedPages[item.path] != nil || page?.path == item.path {
+        applyListing(item)
+      }
+    }
+  }
+
+  private func refreshStoreInBackground() {
+    guard ProcessInfo.processInfo.environment["IRIS_GAMES_TEST_HOME"] == nil else { return }
+    storeRefreshGeneration &+= 1
+    let gen = storeRefreshGeneration
+    refreshingStore = true
+    Self.storeRefresher.async { [weak self] in
+      let fresh = try? Self.request("resolve", "")
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.storeRefreshGeneration == gen else { return }
+        self.refreshingStore = false
+        if let fresh, fresh.error == nil {
+          self.applyRefreshedStore(fresh)
+        }
+      }
+    }
+  }
+
+  private func refreshPublisherInBackground(_ npub: String) {
+    guard ProcessInfo.processInfo.environment["IRIS_GAMES_TEST_HOME"] == nil else { return }
+    publisherRefreshGeneration &+= 1
+    let gen = publisherRefreshGeneration
+    Self.storeRefresher.async { [weak self] in
+      guard let fresh = try? Self.request("resolve", npub), fresh.error == nil,
+        let freshGames = fresh.games, !freshGames.isEmpty
+      else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.publisherRefreshGeneration == gen else { return }
+        let merged = Self.mergingCachedCovers(from: self.cachedPages[npub], into: fresh)
+        self.cachedPages[npub] = merged
+        for idx in self.history.indices where self.history[idx].page?.path == npub {
+          self.history[idx].page = merged
+        }
+        if self.page?.path == npub {
+          self.page = merged
+        }
+        for item in freshGames {
+          if self.cachedPages[item.path] != nil || self.page?.path == item.path {
+            self.applyListing(item)
+          }
+        }
+      }
+    }
+  }
+
   func openPublisher(_ npub: String, name: String) {
     guard active == nil else { return }
     if let cached = cachedPages[npub] {
@@ -468,6 +561,17 @@ final class Library: ObservableObject {
       busy = nil
       error = nil
       pushEntry(showingStore: true, section: "", page: cached)
+      return
+    }
+    if let disk = try? Self.request("resolve-cached", npub), disk.error == nil,
+      let items = disk.games, !items.isEmpty
+    {
+      requestID = UUID()
+      busy = nil
+      error = nil
+      cachedPages[npub] = disk
+      pushEntry(showingStore: true, section: "", page: disk)
+      refreshPublisherInBackground(npub)
       return
     }
     load(npub, label: "Loading \(name)…")
@@ -653,6 +757,24 @@ final class Library: ObservableObject {
     if showingStore && busy != nil && !refresh { return }
     if !refresh, let cached = cachedStore {
       pushEntry(showingStore: true, section: "", page: cached, scrollToTop: scrollToTop)
+      return
+    }
+    if !refresh, let disk = try? Self.request("resolve-cached", ""), disk.error == nil,
+      let items = disk.games, !items.isEmpty
+    {
+      requestID = UUID()
+      busy = nil
+      error = nil
+      cachedStore = disk
+      pushEntry(showingStore: true, section: "", page: disk, scrollToTop: scrollToTop)
+      refreshStoreInBackground()
+      return
+    }
+    if refresh, let cached = cachedStore {
+      if !isStoreRoot {
+        pushEntry(showingStore: true, section: "", page: cached, scrollToTop: scrollToTop)
+      }
+      refreshStoreInBackground()
       return
     }
     saveCurrentEntry()

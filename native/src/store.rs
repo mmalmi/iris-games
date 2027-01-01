@@ -332,6 +332,13 @@ impl Reader {
         Self::start(events::open(root).await.ok(), blocks_dir, use_peers).await
     }
 
+    /// Open only the local verified Nostr event cache and Hashtree block store
+    /// without starting FIPS peers or contacting any network endpoint.
+    pub async fn open_cached(root: &Path) -> Result<Self> {
+        let blocks_dir = root.parent().map(|parent| parent.join("Blocks"));
+        Self::start(events::open(root).await.ok(), blocks_dir, false).await
+    }
+
     async fn start(
         cache: Option<Arc<FileEventBus>>,
         blocks_dir: Option<PathBuf>,
@@ -392,6 +399,34 @@ impl Reader {
             self.write_cached_block(hash, &storage.get(&hash).await?.unwrap());
         }
         Ok(())
+    }
+
+    pub(crate) fn covers_cache_dir(&self) -> Option<PathBuf> {
+        self.blocks_dir
+            .as_ref()?
+            .parent()
+            .map(|parent| parent.join("Discovery").join("Covers"))
+    }
+
+    pub(crate) fn get_cached(&self, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {
+        if limit > 64 * 1024 * 1024 + 64 {
+            return None;
+        }
+        self.read_cached_block(hash, limit)
+    }
+
+    pub async fn query_cached(&self, filter: Filter) -> Vec<Event> {
+        if !events::allowed_filter(&filter) {
+            return Vec::new();
+        }
+        events::query_cached(self.cache.as_deref(), filter).await
+    }
+
+    pub(crate) async fn cache_events(&self, filter: Filter, items: Vec<Event>) {
+        if items.is_empty() || !events::allowed_filter(&filter) {
+            return;
+        }
+        let _ = events::merge(self.cache.as_deref(), filter, items).await;
     }
 
     fn read_cached_block(&self, hash: [u8; 32], limit: usize) -> Option<Vec<u8>> {

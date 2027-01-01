@@ -289,7 +289,7 @@ impl Listing {
     }
 }
 
-async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
+fn discover_filter(a: &Address) -> (Filter, bool, usize) {
     let untargeted = a.author.is_none() && a.name.is_none();
     let limit = if untargeted { 80 } else { 40 };
     let mut filter = Filter::new().kind(Kind::from(32267)).limit(limit);
@@ -300,6 +300,11 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
         Some(name) => filter.identifier(name),
         None => filter.hashtag("iris-game"),
     };
+    (filter, untargeted, limit)
+}
+
+async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
+    let (filter, untargeted, limit) = discover_filter(a);
     let mut events = r.query(filter).await;
     if !untargeted {
         events.extend(crate::game_watch::cached_verified_heads(
@@ -318,6 +323,18 @@ async fn discover(r: &Reader, a: &Address) -> Vec<Listing> {
         }
     }
     listings
+}
+
+async fn discover_cached(r: &Reader, a: &Address) -> Vec<Listing> {
+    let (filter, untargeted, limit) = discover_filter(a);
+    let mut events = r.query_cached(filter).await;
+    if !untargeted {
+        events.extend(crate::game_watch::cached_verified_heads(
+            a.author,
+            a.name.as_deref(),
+        ));
+    }
+    select_latest_listings(events, a.version.as_deref(), limit)
 }
 
 #[test]
@@ -567,6 +584,95 @@ async fn discover_liked_games(
         .collect()
 }
 
+/// Resolve a Store, publisher, or listing page purely from local verified Nostr
+/// events (`Discovery/public-v1.json`), cached social graph, and cached Hashtree
+/// covers (`Blocks/` + `Discovery/Covers/`), with zero network or peer I/O.
+pub async fn resolve_cached(
+    r: &Reader,
+    a: Address,
+    viewer: Option<PublicKey>,
+    discovery_dir: &Path,
+) -> Result<Option<Value>> {
+    if a.play || a.pin.is_some() {
+        return Ok(None);
+    }
+    let untargeted_store = a.author.is_none() && a.name.is_none();
+    let now = Timestamp::now().as_secs();
+    let games = if untargeted_store {
+        let (mut found, social_filter) = tokio::join!(
+            discover_cached(r, &a),
+            social::load_cached_store_filter(r, discovery_dir, viewer)
+        );
+        found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
+        let mut ranked = social::diversify_by_publisher(
+            found,
+            |g| g.event.pubkey.to_hex(),
+            |g| g.title().to_owned(),
+            |g| {
+                let author_hex = g.event.pubkey.to_hex();
+                social_filter.hot_score_with_likes(
+                    &author_hex,
+                    g.event.created_at.as_secs(),
+                    cover(&g.event.tags).is_some(),
+                    now,
+                    0.0,
+                )
+            },
+            |g| {
+                let author_hex = g.event.pubkey.to_hex();
+                social_filter.hot_endorsement(&author_hex, 0.0)
+            },
+            |g| g.event.created_at.as_secs(),
+        );
+        ranked.truncate(40);
+        ranked
+    } else {
+        discover_cached(r, &a).await
+    };
+    if games.is_empty() {
+        return Ok(None);
+    }
+    let art: Vec<_> = games.iter().map(|g| cover(&g.event.tags)).collect();
+    let featured = if untargeted_store {
+        social::featured_indices(
+            games
+                .iter()
+                .zip(&art)
+                .map(|(g, img)| (g.title(), img.is_some())),
+            now,
+        )
+    } else {
+        Vec::new()
+    };
+    let names = crate::names::profiles_cached(
+        r,
+        games
+            .iter()
+            .map(|g| g.event.pubkey)
+            .chain(a.author)
+            .collect(),
+    )
+    .await;
+    let covers = crate::covers::load_cached(r, (512, 320), art, &featured);
+    let title = if a.name.is_some() {
+        "Game details"
+    } else if let Some(key) = a.author {
+        &names[&key]
+    } else {
+        "Store"
+    };
+    Ok(Some(json!({
+        "title": title,
+        "path": a.path(),
+        "featured": featured,
+        "games": games
+            .iter()
+            .zip(covers)
+            .map(|(g, c)| g.card(&names[&g.event.pubkey], c))
+            .collect::<Vec<_>>()
+    })))
+}
+
 pub async fn resolve(
     r: &Reader,
     a: Address,
@@ -599,7 +705,7 @@ pub async fn resolve(
     } else if untargeted_store {
         let (mut found, social_filter, recent) = tokio::join!(
             discover(r, &a),
-            social::load_store_filter(discovery_dir, viewer),
+            social::load_store_filter(discovery_dir, viewer, Some(r)),
             r.query(recent_game_likes())
         );
         found.retain(|g| social_filter.is_store_author_allowed(g.event.pubkey));
@@ -780,4 +886,133 @@ pub(crate) async fn install_listing(
         game.name
     );
     Ok((pkg, link))
+}
+
+#[test]
+fn resolve_cached_serves_verified_nostr_listings_profiles_and_hashtree_covers_offline() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let library = dir.path().join("Library");
+    let discovery = dir.path().join("Discovery");
+    std::fs::create_dir_all(&library)?;
+    std::fs::create_dir_all(&discovery)?;
+
+    // Empty cache returns None so first-ever launch falls back to live load.
+    assert!(crate::app::resolve_cached("", &library)?.is_none());
+
+    // Seed verified Nostr listing + publisher profile + viewer kind-3 follow list + Hashtree cover block on disk.
+    let viewer = nostr::Keys::generate();
+    let keys = nostr::Keys::generate();
+    let stranger = nostr::Keys::generate();
+    let viewer_npub = viewer.public_key().to_bech32()?;
+    let mut prefs = crate::settings::Preferences::default();
+    prefs.profiles.push(crate::settings::Profile {
+        npub: viewer_npub.clone(),
+        name: "Viewer".into(),
+        picture: String::new(),
+    });
+    prefs.selected = Some(viewer_npub);
+    std::fs::write(dir.path().join("settings.json"), serde_json::to_vec(&prefs)?)?;
+    let cover_png = include_bytes!("../../public/icon-192.png");
+    let cover_hash = hashtree_core::sha256(cover_png);
+    crate::store::write_cached_block_to(&dir.path().join("Blocks"), cover_hash, cover_png);
+    let cover_url = format!("https://cdn.iris.to/{}.png", hex::encode(cover_hash));
+
+    let head = json!({
+        "schema": "haps.package-head.v1",
+        "description": "Explore a full-size world.",
+        "payload": "htree://nhash1abc",
+        "releases": [{
+            "version": "2.0.0",
+            "id": "aa".repeat(32),
+            "cid": "bb".repeat(32),
+            "target": TARGET,
+        }]
+    });
+    let now = Timestamp::now();
+    let listing_ev = nostr::EventBuilder::new(Kind::from(32267), head.to_string())
+        .tags([
+            nostr::Tag::parse(["d", "planet-b"]).unwrap(),
+            nostr::Tag::parse(["name", "Planet B"]).unwrap(),
+            nostr::Tag::parse(["t", "iris-game"]).unwrap(),
+            nostr::Tag::parse(["haps_head", "1"]).unwrap(),
+            nostr::Tag::parse(["image", &cover_url]).unwrap(),
+        ])
+        .custom_created_at(now)
+        .sign_with_keys(&keys)?;
+    let stranger_ev = nostr::EventBuilder::new(Kind::from(32267), head.to_string())
+        .tags([
+            nostr::Tag::parse(["d", "spam-game"]).unwrap(),
+            nostr::Tag::parse(["name", "Spam Game"]).unwrap(),
+            nostr::Tag::parse(["t", "iris-game"]).unwrap(),
+            nostr::Tag::parse(["haps_head", "1"]).unwrap(),
+        ])
+        .custom_created_at(now)
+        .sign_with_keys(&stranger)?;
+    let follow_ev = nostr::EventBuilder::new(Kind::from(3), "")
+        .tags([nostr::Tag::parse(["p", &keys.public_key().to_hex()]).unwrap()])
+        .custom_created_at(now)
+        .sign_with_keys(&viewer)?;
+    let profile_ev =
+        nostr::EventBuilder::new(Kind::Metadata, json!({"display_name": "Iris Studio"}).to_string())
+            .custom_created_at(now)
+            .sign_with_keys(&keys)?;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let reader = Reader::open_cached(&discovery).await.unwrap();
+        reader
+            .cache_events(
+                Filter::new().kind(Kind::from(32267)).hashtag("iris-game"),
+                vec![listing_ev, stranger_ev],
+            )
+            .await;
+        reader
+            .cache_events(
+                Filter::new().kind(Kind::from(3)).author(viewer.public_key()),
+                vec![follow_ev],
+            )
+            .await;
+        reader
+            .cache_events(
+                Filter::new().kind(Kind::Metadata).author(keys.public_key()),
+                vec![profile_ev],
+            )
+            .await;
+        reader.close().await;
+    });
+
+    // Cold cached resolve must return immediately with listing, publisher name, and cover.
+    let store = crate::app::resolve_cached("", &library)?
+        .context("expected cached store response")?;
+    assert_eq!(store["title"], "Store");
+    let games = store["games"].as_array().context("games array")?;
+    assert_eq!(games.len(), 1);
+    assert_eq!(games[0]["title"], "Planet B");
+    assert_eq!(games[0]["publisher"], "Iris Studio");
+    assert_eq!(games[0]["version"], "2.0.0");
+    let cover_b64 = games[0]["cover"].as_str().context("expected cached cover")?;
+    assert!(!cover_b64.is_empty());
+
+    // Pre-sized thumbnail should now be persisted in Discovery/Covers for instant reuse.
+    let thumb = discovery
+        .join("Covers")
+        .join(format!("{}-512x320.png", hex::encode(cover_hash)));
+    assert!(thumb.is_file(), "expected cached thumbnail at {}", thumb.display());
+
+    // Even if raw Blocks entry is evicted, Discovery/Covers still serves the thumbnail instantly.
+    std::fs::remove_dir_all(dir.path().join("Blocks"))?;
+    let store2 = crate::app::resolve_cached("", &library)?
+        .context("expected second cached store response")?;
+    assert_eq!(store2["games"][0]["cover"].as_str(), Some(cover_b64));
+
+    // Publisher route also resolves cleanly from disk cache.
+    let npub = keys.public_key().to_bech32()?;
+    let pub_page = crate::app::resolve_cached(&npub, &library)?
+        .context("expected cached publisher page")?;
+    assert_eq!(pub_page["title"], "Iris Studio");
+    assert_eq!(pub_page["games"].as_array().map(Vec::len), Some(1));
+    Ok(())
 }

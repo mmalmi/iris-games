@@ -191,6 +191,8 @@ pub struct Library {
     cached_pages: HashMap<String, (ViewKind, String, Vec<Item>)>,
     cached_activity: Option<Vec<ActivityItem>>,
     cached_listing_sessions: HashMap<String, Vec<ActivityItem>>,
+    store_refresh_rx: Option<Receiver<Result<ResolveReply>>>,
+    page_refresh_rx: Option<(String, Receiver<Result<ResolveReply>>)>,
     cover_gen: u64,
     pub screenshots: Vec<CoverImage>,
     pub preview: Option<usize>,
@@ -502,6 +504,8 @@ impl Library {
             cached_pages: HashMap::new(),
             cached_activity: None,
             cached_listing_sessions: HashMap::new(),
+            store_refresh_rx: None,
+            page_refresh_rx: None,
             cover_gen: 0,
             screenshots: Vec::new(),
             preview: None,
@@ -1115,6 +1119,247 @@ impl Library {
         self.can_go_forward() && self.apply_history_index(self.history_index + 1)
     }
 
+    fn build_browse_page(
+        data: &Value,
+        covers: &mut [Option<CoverImage>],
+        search: &str,
+    ) -> Result<(ViewKind, String, Vec<Item>, Vec<usize>)> {
+        let title = data["title"].as_str().unwrap_or("Store").to_owned();
+        let page_path = data["path"].as_str().unwrap_or_default().to_owned();
+        let single_listing = page_path.contains('/');
+        let now_sec = now_unix_sec();
+        let mut games = Vec::new();
+        for (idx, row) in data["games"]
+            .as_array()
+            .context("Missing game list")?
+            .iter()
+            .enumerate()
+        {
+            let cover = covers.get_mut(idx).and_then(Option::take);
+            let item_title = row["title"].as_str().unwrap_or_default();
+            if !search.is_empty() && !item_title.to_lowercase().contains(search) {
+                continue;
+            }
+            let path = row["path"].as_str().context("Invalid game address")?;
+            let author = row["publisher"].as_str().unwrap_or("Publisher");
+            let objective = row["objective"].as_str().unwrap_or_default();
+            let version = row["version"].as_str().unwrap_or_default().to_owned();
+            let updated_at = row["updatedAt"].as_u64().unwrap_or(0);
+            let updated_label = (updated_at > 0)
+                .then(|| format_updated_date(updated_at, now_sec))
+                .flatten();
+            let detail = Self::format_item_detail(
+                author,
+                &version,
+                updated_label.as_deref(),
+                objective,
+                single_listing,
+            );
+            games.push(Item {
+                title: item_title.into(),
+                objective: objective.to_owned(),
+                detail,
+                publisher: author.to_owned(),
+                version,
+                updated_at,
+                updated_label,
+                path: path.to_owned(),
+                web_link: Some(web_url_for_path(path)),
+                builtin: false,
+                remote: true,
+                can_host: false,
+                cover,
+                images: row["images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect(),
+            });
+        }
+        let featured: Vec<usize> = if search.is_empty() && page_path.is_empty() {
+            data["featured"]
+                .as_array()
+                .map(|arr| {
+                    let mut out = Vec::new();
+                    for v in arr {
+                        if let Some(idx) = v.as_u64().and_then(|n| usize::try_from(n).ok())
+                            && idx < games.len()
+                            && !out.contains(&idx)
+                        {
+                            out.push(idx);
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let next_view = if page_path.is_empty() {
+            ViewKind::Store
+        } else if single_listing {
+            ViewKind::Listing(page_path)
+        } else {
+            ViewKind::Publisher(page_path)
+        };
+        Ok((next_view, title, games, featured))
+    }
+
+    fn merge_cached_covers(prev: &[Item], fresh: &mut [Item]) {
+        if prev.is_empty() {
+            return;
+        }
+        let by_path: HashMap<&str, &Item> = prev.iter().map(|g| (g.path.as_str(), g)).collect();
+        for item in fresh.iter_mut() {
+            if item.cover.is_none()
+                && let Some(old) = by_path.get(item.path.as_str())
+                && old.images.first() == item.images.first()
+                && old.cover.is_some()
+            {
+                item.cover = old.cover.clone();
+            }
+        }
+    }
+
+    fn start_store_refresh(&mut self) {
+        if self.isolated || self.store_refresh_rx.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("games-store-refresh".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let res = app::resolve("", &root).map(|data| {
+                    let covers = decode_covers_off_thread(&data, None);
+                    ResolveReply { data, covers }
+                });
+                let _ = tx.send(res);
+            })
+            .is_ok()
+        {
+            self.store_refresh_rx = Some(rx);
+        }
+    }
+
+    fn start_page_refresh(&mut self, address: &str) {
+        if self.isolated {
+            return;
+        }
+        let root = self.root.clone();
+        let req_address = address.to_owned();
+        let (tx, rx) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("games-page-refresh".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let res = app::resolve(&req_address, &root).map(|data| {
+                    let covers = decode_covers_off_thread(&data, None);
+                    ResolveReply { data, covers }
+                });
+                let _ = tx.send(res);
+            })
+            .is_ok()
+        {
+            self.page_refresh_rx = Some((address.to_owned(), rx));
+        }
+    }
+
+    pub fn background_refreshing(&self) -> bool {
+        self.store_refresh_rx.is_some() || self.page_refresh_rx.is_some()
+    }
+
+    pub fn poll_background_refresh(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.store_refresh_rx.as_ref() {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.store_refresh_rx = None;
+                }
+                Ok(res) => {
+                    self.store_refresh_rx = None;
+                    if let Ok(ResolveReply { data, mut covers }) = res
+                        && let Ok((ViewKind::Store, title, mut games, featured)) =
+                            Self::build_browse_page(&data, &mut covers, "")
+                        && !games.is_empty()
+                    {
+                        if let Some((_, prev, _)) = self.cached_explore.as_ref() {
+                            Self::merge_cached_covers(prev, &mut games);
+                        }
+                        self.cached_explore =
+                            Some((title.clone(), games.clone(), featured.clone()));
+                        for entry in &mut self.history {
+                            if entry.view == ViewKind::Store && entry.query.is_empty() {
+                                entry.title = title.clone();
+                                entry.games = games.clone();
+                                entry.featured = featured.clone();
+                                entry.featured_index = entry
+                                    .featured_index
+                                    .min(entry.featured.len().saturating_sub(1));
+                                entry.selected =
+                                    entry.selected.min(entry.games.len().saturating_sub(1));
+                            }
+                        }
+                        if self.view == ViewKind::Store && self.query.is_empty() {
+                            self.title = title;
+                            self.games = games;
+                            self.featured = featured;
+                            self.featured_index = self
+                                .featured_index
+                                .min(self.featured.len().saturating_sub(1));
+                            self.selected = self.selected.min(self.games.len().saturating_sub(1));
+                            self.cover_gen = self.cover_gen.wrapping_add(1);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((_, rx)) = self.page_refresh_rx.as_ref() {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.page_refresh_rx = None;
+                }
+                Ok(res) => {
+                    let (address, _) = self.page_refresh_rx.take().unwrap();
+                    if let Ok(ResolveReply { data, mut covers }) = res
+                        && let Ok((next_view, title, mut games, _)) =
+                            Self::build_browse_page(&data, &mut covers, "")
+                        && !games.is_empty()
+                    {
+                        if let Some((_, _, prev)) = self.cached_pages.get(&address) {
+                            Self::merge_cached_covers(prev, &mut games);
+                        }
+                        self.cached_pages.insert(
+                            address.clone(),
+                            (next_view.clone(), title.clone(), games.clone()),
+                        );
+                        for entry in &mut self.history {
+                            if entry.view == next_view {
+                                entry.title = title.clone();
+                                entry.games = games.clone();
+                                entry.selected =
+                                    entry.selected.min(entry.games.len().saturating_sub(1));
+                            }
+                        }
+                        if self.view == next_view {
+                            self.title = title;
+                            self.games = games;
+                            self.selected = self.selected.min(self.games.len().saturating_sub(1));
+                            self.cover_gen = self.cover_gen.wrapping_add(1);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub fn open_store(&mut self, refresh: bool, scroll_to_top: bool) -> Result<()> {
         self.options = false;
         self.lobby = None;
@@ -1135,6 +1380,51 @@ impl Library {
                 scroll_to_top,
                 false,
             );
+            return Ok(());
+        }
+        if !refresh
+            && self.cached_explore.is_none()
+            && let Ok(Some(data)) = app::resolve_cached("", &self.root)
+        {
+            let mut covers = decode_covers_off_thread(&data, None);
+            if let Ok((ViewKind::Store, title, games, featured)) =
+                Self::build_browse_page(&data, &mut covers, "")
+                && !games.is_empty()
+            {
+                self.cancel_load();
+                self.notice.clear();
+                self.cached_explore = Some((title.clone(), games.clone(), featured.clone()));
+                self.push_entry(
+                    ViewKind::Store,
+                    title,
+                    games,
+                    Vec::new(),
+                    featured,
+                    String::new(),
+                    scroll_to_top,
+                    false,
+                );
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+                self.start_store_refresh();
+                return Ok(());
+            }
+        }
+        if refresh && let Some((title, games, featured)) = self.cached_explore.clone() {
+            self.cancel_load();
+            self.notice.clear();
+            if self.view != ViewKind::Store {
+                self.push_entry(
+                    ViewKind::Store,
+                    title,
+                    games,
+                    Vec::new(),
+                    featured,
+                    String::new(),
+                    scroll_to_top,
+                    false,
+                );
+            }
+            self.start_store_refresh();
             return Ok(());
         }
         let replace = refresh && matches!(self.view, ViewKind::Store);
@@ -1212,6 +1502,32 @@ impl Library {
                 false,
             );
             return Ok(());
+        }
+        if let Ok(Some(data)) = app::resolve_cached(npub, &self.root) {
+            let mut covers = decode_covers_off_thread(&data, None);
+            if let Ok((view, title, games, _)) = Self::build_browse_page(&data, &mut covers, "")
+                && !games.is_empty()
+            {
+                self.notice.clear();
+                if self.cached_pages.len() >= 40 {
+                    self.cached_pages.clear();
+                }
+                self.cached_pages
+                    .insert(npub.to_owned(), (view.clone(), title.clone(), games.clone()));
+                self.push_entry(
+                    view,
+                    title,
+                    games,
+                    Vec::new(),
+                    Vec::new(),
+                    String::new(),
+                    true,
+                    false,
+                );
+                self.cover_gen = self.cover_gen.wrapping_add(1);
+                self.start_page_refresh(npub);
+                return Ok(());
+            }
         }
         self.resolve_labeled(
             npub.to_owned(),
@@ -2126,85 +2442,10 @@ impl Library {
             );
             return Ok(None);
         }
-        let title = data["title"].as_str().unwrap_or("Store").to_owned();
         let page_path = data["path"].as_str().unwrap_or_default().to_owned();
         let single_listing = page_path.contains('/');
-        let now_sec = now_unix_sec();
-        let mut games = Vec::new();
-        for (idx, row) in data["games"]
-            .as_array()
-            .context("Missing game list")?
-            .iter()
-            .enumerate()
-        {
-            let cover = covers.get_mut(idx).and_then(Option::take);
-            let item_title = row["title"].as_str().unwrap_or_default();
-            if !item_title.to_lowercase().contains(&pending.search) {
-                continue;
-            }
-            let path = row["path"].as_str().context("Invalid game address")?;
-            let author = row["publisher"].as_str().unwrap_or("Publisher");
-            let objective = row["objective"].as_str().unwrap_or_default();
-            let version = row["version"].as_str().unwrap_or_default().to_owned();
-            let updated_at = row["updatedAt"].as_u64().unwrap_or(0);
-            let updated_label = (updated_at > 0)
-                .then(|| format_updated_date(updated_at, now_sec))
-                .flatten();
-            let detail = Self::format_item_detail(
-                author,
-                &version,
-                updated_label.as_deref(),
-                objective,
-                single_listing,
-            );
-            games.push(Item {
-                title: item_title.into(),
-                objective: objective.to_owned(),
-                detail,
-                publisher: author.to_owned(),
-                version,
-                updated_at,
-                updated_label,
-                path: path.to_owned(),
-                web_link: Some(web_url_for_path(path)),
-                builtin: false,
-                remote: true,
-                can_host: false,
-                cover,
-                images: row["images"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect(),
-            });
-        }
-        let featured: Vec<usize> = if pending.search.is_empty() && page_path.is_empty() {
-            data["featured"]
-                .as_array()
-                .map(|arr| {
-                    let mut out = Vec::new();
-                    for v in arr {
-                        if let Some(idx) = v.as_u64().and_then(|n| usize::try_from(n).ok())
-                            && idx < games.len()
-                            && !out.contains(&idx)
-                        {
-                            out.push(idx);
-                        }
-                    }
-                    out
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let next_view = if page_path.is_empty() {
-            ViewKind::Store
-        } else if single_listing {
-            ViewKind::Listing(page_path.clone())
-        } else {
-            ViewKind::Publisher(page_path.clone())
-        };
+        let (next_view, title, games, featured) =
+            Self::build_browse_page(&data, &mut covers, &pending.search)?;
         if pending.search.is_empty() && page_path.is_empty() {
             self.cached_explore = Some((title.clone(), games.clone(), featured.clone()));
         } else if !pending.address.is_empty()
@@ -2744,5 +2985,76 @@ fn open_session_matches_installed_elected_game_offline() -> Result<()> {
         .context("expected offline join invitation for elected game")?;
     assert_eq!(invite.package.id, imported.package.id);
     assert_eq!(invite.mode, token);
+    Ok(())
+}
+
+#[test]
+fn open_store_and_background_refresh_keep_view_visible_without_loading_screen() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut lib = Library::new(dir.path().join("library"), true)?;
+    let cover = CoverImage {
+        key: "cached-cover".into(),
+        width: 2,
+        height: 2,
+        rgba: Arc::new(vec![255; 16]),
+    };
+    let initial = Item {
+        title: "Planet B".into(),
+        objective: "Explore".into(),
+        detail: "Iris Games  ·  Explore".into(),
+        publisher: "Iris Games".into(),
+        version: "1.0.0".into(),
+        updated_at: 100,
+        updated_label: None,
+        path: "npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/planet-b".into(),
+        web_link: Some(
+            "https://games.iris.to/npub1585q0hkkqts2k3xkgq9jqys0zg9y4kc6taxdlsj7kkjhdhpezg6stfe8ag/planet-b"
+                .into(),
+        ),
+        builtin: false,
+        remote: true,
+        can_host: false,
+        cover: Some(cover),
+        images: vec!["https://cdn.iris.to/aa.png".into()],
+    };
+    lib.cached_explore = Some(("Store".into(), vec![initial.clone()], vec![0]));
+    lib.open_store(false, false)?;
+    assert!(!lib.busy());
+    assert_eq!(lib.view, ViewKind::Store);
+    assert_eq!(lib.games.len(), 1);
+    lib.scroll_y = 240.0;
+
+    // Manual refresh keeps Store visible without entering busy/loading state.
+    lib.open_store(true, false)?;
+    assert!(!lib.busy());
+    assert_eq!(lib.view, ViewKind::Store);
+
+    // Background refresh updates listing metadata while preserving scroll position & cached cover.
+    let (tx, rx) = mpsc::channel();
+    lib.store_refresh_rx = Some(rx);
+    assert!(lib.background_refreshing());
+    tx.send(Ok(ResolveReply {
+        data: serde_json::json!({
+            "title": "Store",
+            "path": "",
+            "featured": [0],
+            "games": [{
+                "title": "Planet B",
+                "objective": "Explore further",
+                "publisher": "Iris Games",
+                "path": initial.path,
+                "version": "1.1.0",
+                "updatedAt": 200,
+                "images": ["https://cdn.iris.to/aa.png"]
+            }]
+        }),
+        covers: vec![None],
+    }))?;
+    assert!(lib.poll_background_refresh());
+    assert!(!lib.background_refreshing());
+    assert!(!lib.busy());
+    assert_eq!(lib.games[0].version, "1.1.0");
+    assert!(lib.games[0].cover.is_some(), "cached cover must be preserved when refresh omits it");
+    assert_eq!(lib.scroll_y, 240.0, "background refresh must not jump scroll position");
     Ok(())
 }

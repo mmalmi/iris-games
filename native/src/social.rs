@@ -803,12 +803,45 @@ impl Drop for SyncRunningGuard {
     }
 }
 
+/// Load the social filter purely from local disk caches (`social-graph.bin` + cached
+/// kind 3/10000 events in `FileEventBus`) without touching the network.
+pub async fn load_cached_store_filter(
+    reader: &crate::store::Reader,
+    cache_dir: &Path,
+    viewer: Option<PublicKey>,
+) -> Arc<StoreSocialFilter> {
+    let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
+    let graph = read_cached_snapshot(&cache_path)
+        .map(|(g, _)| g)
+        .unwrap_or_else(|| SocialGraph::new(PUBLIC_SOCIAL_ROOT));
+    let public_root = PublicKey::from_hex(PUBLIC_SOCIAL_ROOT).expect("valid public social root");
+    let mut social_authors = vec![public_root];
+    if let Some(v) = viewer
+        && v != public_root
+    {
+        social_authors.push(v);
+    }
+    let filter = nostr::Filter::new()
+        .kinds([nostr::Kind::from(3), nostr::Kind::from(10000)])
+        .authors(social_authors)
+        .limit(8);
+    let cached_events = reader.query_cached(filter).await;
+    let out = Arc::new(StoreSocialFilter::from_graph(graph, viewer, &cached_events));
+    if let Ok(mut guard) = overmute_cache().write()
+        && guard.is_none()
+    {
+        *guard = Some(Arc::clone(&out));
+    }
+    out
+}
+
 /// Load the cached/bootstrapped public social graph + live kind 3/10000 overlay for store filtering.
 /// Serves warm cached graphs immediately without blocking on network snapshot checks (stale-while-revalidate),
 /// parses the snapshot binary once, and runs bounded background Hashtree/NIP-77 maintenance when due.
 pub async fn load_store_filter(
     cache_dir: &Path,
     viewer: Option<PublicKey>,
+    cache_reader: Option<&crate::store::Reader>,
 ) -> Arc<StoreSocialFilter> {
     let cache_path = cache_dir.join(SNAPSHOT_CACHE_FILE);
     let meta_path = cache_dir.join(SNAPSHOT_META_FILE);
@@ -827,6 +860,15 @@ pub async fn load_store_filter(
     let (graph, spawn_bg) = if let Some((cached_graph, file_fresh)) = cached {
         let live_events =
             crate::net::announce::query_social_lists(&social_authors, &[3, 10000]).await;
+        if let Some(reader) = cache_reader
+            && !live_events.is_empty()
+        {
+            let filter = nostr::Filter::new()
+                .kinds([nostr::Kind::from(3), nostr::Kind::from(10000)])
+                .authors(social_authors.clone())
+                .limit(8);
+            reader.cache_events(filter, live_events.clone()).await;
+        }
         let filter = Arc::new(StoreSocialFilter::from_graph(
             cached_graph,
             viewer,
@@ -879,6 +921,15 @@ pub async fn load_store_filter(
             fetch_public_snapshot_if_newer(PUBLIC_SOCIAL_ROOT, 0, ""),
             crate::net::announce::query_social_lists(&social_authors, &[3, 10000]),
         );
+        if let Some(reader) = cache_reader
+            && !live_events.is_empty()
+        {
+            let filter = nostr::Filter::new()
+                .kinds([nostr::Kind::from(3), nostr::Kind::from(10000)])
+                .authors(social_authors.clone())
+                .limit(8);
+            reader.cache_events(filter, live_events.clone()).await;
+        }
         let graph = match fetched {
             Ok(SnapshotFetchOutcome::Updated {
                 graph,

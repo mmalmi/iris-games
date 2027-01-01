@@ -108,14 +108,19 @@ pub(crate) fn artwork_cid(url: &str) -> Option<Cid> {
 }
 
 // Reader verifies the digest before handing us the object, including cached and peer reads.
-fn cover_thumbnail(cid: &Cid, data: &[u8], size: (u32, u32)) -> Option<String> {
+fn cover_thumbnail_bytes(cid: &Cid, data: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
     match cid.key {
-        Some(key) => thumbnail(&decrypt_object(data, &key).ok()?, size),
-        None => thumbnail(data, size),
+        Some(key) => thumbnail_bytes(&decrypt_object(data, &key).ok()?, size),
+        None => thumbnail_bytes(data, size),
     }
 }
 
-fn thumbnail(data: &[u8], size: (u32, u32)) -> Option<String> {
+#[cfg(test)]
+fn cover_thumbnail(cid: &Cid, data: &[u8], size: (u32, u32)) -> Option<String> {
+    cover_thumbnail_bytes(cid, data, size).map(|png| STANDARD.encode(png))
+}
+
+fn thumbnail_bytes(data: &[u8], size: (u32, u32)) -> Option<Vec<u8>> {
     let mut decoder = ImageReader::new(Cursor::new(data))
         .with_guessed_format()
         .ok()?;
@@ -127,7 +132,111 @@ fn thumbnail(data: &[u8], size: (u32, u32)) -> Option<String> {
     let image = decoder.decode().ok()?.thumbnail(size.0, size.1);
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).ok()?;
-    Some(STANDARD.encode(png.into_inner()))
+    Some(png.into_inner())
+}
+
+#[cfg(test)]
+fn thumbnail(data: &[u8], size: (u32, u32)) -> Option<String> {
+    thumbnail_bytes(data, size).map(|png| STANDARD.encode(png))
+}
+
+const MAX_THUMB_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHED_THUMBS: usize = 256;
+const MAX_CACHED_THUMBS_BYTES: u64 = 32 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn thumb_path(dir: &std::path::Path, hash: [u8; 32], size: (u32, u32)) -> std::path::PathBuf {
+    dir.join(format!("{}-{}x{}.png", hex::encode(hash), size.0, size.1))
+}
+
+fn read_cached_thumb(dir: &std::path::Path, hash: [u8; 32], size: (u32, u32)) -> Option<String> {
+    let path = thumb_path(dir, hash, size);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = usize::try_from(meta.len()).ok()?;
+    if len < PNG_MAGIC.len() || len > MAX_THUMB_BYTES {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(len);
+    std::fs::File::open(&path)
+        .ok()?
+        .take(len as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() == len && bytes.starts_with(PNG_MAGIC) {
+        Some(STANDARD.encode(bytes))
+    } else {
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+}
+
+fn write_cached_thumb(dir: &std::path::Path, hash: [u8; 32], size: (u32, u32), png: &[u8]) {
+    if png.len() < PNG_MAGIC.len() || png.len() > MAX_THUMB_BYTES || !png.starts_with(PNG_MAGIC) {
+        return;
+    }
+    let target = thumb_path(dir, hash, size);
+    if target.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir)
+        && std::io::Write::write_all(&mut tmp, png).is_ok()
+    {
+        let _ = tmp.persist(&target);
+    }
+    prune_thumb_cache(dir);
+}
+
+fn prune_thumb_cache(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<(std::time::SystemTime, u64, std::path::PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total = total.saturating_add(len);
+            items.push((modified, len, entry.path()));
+        }
+    }
+    if items.len() <= MAX_CACHED_THUMBS && total <= MAX_CACHED_THUMBS_BYTES {
+        return;
+    }
+    items.sort_by_key(|(modified, _, _)| *modified);
+    let mut remaining = items.len();
+    for (_, len, path) in items {
+        if remaining <= MAX_CACHED_THUMBS * 3 / 4 && total <= MAX_CACHED_THUMBS_BYTES * 3 / 4 {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn decode_and_cache_thumb(
+    cache_dir: Option<&std::path::Path>,
+    cid: &Cid,
+    raw: &[u8],
+    size: (u32, u32),
+) -> Option<String> {
+    let png = cover_thumbnail_bytes(cid, raw, size)?;
+    if let Some(dir) = cache_dir {
+        write_cached_thumb(dir, cid.hash, size, &png);
+    }
+    Some(STANDARD.encode(png))
 }
 
 pub(crate) const MAX_IMAGES: usize = 16;
@@ -174,6 +283,34 @@ fn cover_order(count: usize, featured: &[usize]) -> impl Iterator<Item = usize> 
         .take(MAX_COVERS)
 }
 
+/// Load cover thumbnails purely from local disk caches (pre-sized thumbnails or
+/// verified Hashtree blocks in `Blocks/`), with zero network requests.
+pub(crate) fn load_cached(
+    reader: &Reader,
+    size: (u32, u32),
+    covers: Vec<Option<Cid>>,
+    featured: &[usize],
+) -> Vec<Option<String>> {
+    let mut results = vec![None; covers.len()];
+    let cache_dir = reader.covers_cache_dir();
+    for i in cover_order(covers.len(), featured) {
+        let Some(cid) = covers[i].as_ref() else {
+            continue;
+        };
+        if let Some(dir) = cache_dir.as_deref()
+            && let Some(cached) = read_cached_thumb(dir, cid.hash, size)
+        {
+            results[i] = Some(cached);
+            continue;
+        }
+        let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
+        if let Some(raw) = reader.get_cached(cid.hash, limit) {
+            results[i] = decode_and_cache_thumb(cache_dir.as_deref(), cid, &raw, size);
+        }
+    }
+    results
+}
+
 pub(crate) async fn load_with_progress(
     reader: &Reader,
     size: (u32, u32),
@@ -182,21 +319,30 @@ pub(crate) async fn load_with_progress(
     control: Option<&crate::app::LoadControl>,
 ) -> Vec<Option<String>> {
     let mut results = vec![None; covers.len()];
+    let cache_dir = reader.covers_cache_dir();
     let ordered: Vec<(usize, Option<Cid>)> = cover_order(covers.len(), featured)
         .map(|i| (i, covers[i].clone()))
         .collect();
     let total = ordered.iter().filter(|(_, cid)| cid.is_some()).count();
     let mut done = 0usize;
     let mut requests = stream::iter(ordered)
-        .map(|(i, cid)| async move {
-            let cid = cid?;
-            let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
-            let data = reader
-                .get(cid.hash, limit)
-                .await
-                .ok()
-                .and_then(|bytes| cover_thumbnail(&cid, &bytes, size));
-            Some((i, data))
+        .map(|(i, cid)| {
+            let cache_dir = cache_dir.clone();
+            async move {
+                let cid = cid?;
+                if let Some(dir) = cache_dir.as_deref()
+                    && let Some(cached) = read_cached_thumb(dir, cid.hash, size)
+                {
+                    return Some((i, Some(cached)));
+                }
+                let limit = 2 * 1024 * 1024 + if cid.key.is_some() { 16 } else { 0 };
+                let data = reader
+                    .get(cid.hash, limit)
+                    .await
+                    .ok()
+                    .and_then(|bytes| decode_and_cache_thumb(cache_dir.as_deref(), &cid, &bytes, size));
+                Some((i, data))
+            }
         })
         .buffer_unordered(8);
     let _ = tokio::time::timeout(Duration::from_secs(6), async {

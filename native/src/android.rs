@@ -130,6 +130,9 @@ unsafe extern "C" fn ig_request(
                 Ok(json!({"id": id}))
             }
             "gallery" => crate::covers::gallery_request(&root.join("Library"), input),
+            "resolve-cached" => {
+                Ok(crate::app::resolve_cached(input, &root.join("Library"))?.unwrap_or_else(|| json!({})))
+            }
             "resolve" => {
                 let result = resolve(input, &root.join("Library"))?;
                 if let Some(id) = result["id"].as_str().filter(|id| valid_id(id))

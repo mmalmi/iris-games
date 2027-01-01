@@ -246,6 +246,34 @@ impl PubsubPolicy for PublicGames {
     }
 }
 
+pub(super) async fn query_cached(bus: Option<&FileEventBus>, filter: Filter) -> Vec<Event> {
+    let Some(bus) = bus else {
+        return Vec::new();
+    };
+    let opts = QueryOptions {
+        limit: Some(MAX_RESULTS),
+    };
+    let Ok(cached) = bus.query(vec![filter.clone()], opts).await else {
+        return Vec::new();
+    };
+    let now = Timestamp::now().as_secs();
+    let mut merged =
+        RetainedEvents::new(EventRetentionPolicy::new(MAX_RESULTS, vec![filter.clone()])).unwrap();
+    merged.restore(
+        cached
+            .events
+            .into_iter()
+            .map(|e| e.event.into_event())
+            .filter(|e| admissible(e, now)),
+        now,
+    );
+    merged
+        .query(&[filter], opts, now)
+        .into_iter()
+        .map(|verified| verified.into_event())
+        .collect()
+}
+
 pub(super) async fn merge(
     bus: Option<&FileEventBus>,
     filter: Filter,

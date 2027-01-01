@@ -478,11 +478,46 @@ public final class Library extends Activity {
         }
         loadLibrary();
     }
+    private void refreshStoreInBackground() {
+        final int job = generation;
+        try {
+            NETWORK.execute(() -> {
+                try {
+                    JSONObject fresh = Imports.request(this, "resolve", "");
+                    JSONArray games = fresh.optJSONArray("games");
+                    if (games == null || games.length() == 0) return;
+                    runOnUiThread(() -> {
+                        if (isDestroyed() || isFinishing()) return;
+                        cachedStore = fresh;
+                        for (NavEntry entry : history) {
+                            if (entry.browse && entry.data.optString("path", "").isEmpty()) {
+                                entry.data = fresh;
+                            }
+                        }
+                        if (job == generation && store && historyIndex >= 0 && historyIndex < history.size()
+                                && history.get(historyIndex).data == fresh) {
+                            try { renderEntry(history.get(historyIndex)); } catch (Exception ignored) {}
+                        }
+                    });
+                } catch (Exception | LinkageError ignored) {}
+            });
+        } catch (RejectedExecutionException ignored) {}
+    }
     private void openStore() {
         if (cachedStore != null) {
             pushNav(true, cachedStore);
             return;
         }
+        try {
+            JSONObject disk = Imports.request(this, "resolve-cached", "");
+            JSONArray games = disk.optJSONArray("games");
+            if (games != null && games.length() > 0) {
+                cachedStore = disk;
+                pushNav(true, disk);
+                refreshStoreInBackground();
+                return;
+            }
+        } catch (Exception | LinkageError ignored) {}
         lookup("");
     }
     private void loadLibrary() {

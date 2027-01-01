@@ -1848,6 +1848,7 @@ fn main() -> Result<()> {
                 } else if lib.issue.as_ref().is_some_and(|i| i.loading)
                     || lib.listing_sessions_loading
                     || lib.gallery_loading()
+                    || lib.background_refreshing()
                     || folder_rx.is_some()
                     || watch_game_updating
                 {
@@ -2815,7 +2816,7 @@ fn main() -> Result<()> {
         if lib.poll_issue() {
             redraw = true;
         }
-        if lib.poll_listing_sessions() | lib.poll_gallery() {
+        if lib.poll_listing_sessions() | lib.poll_gallery() | lib.poll_background_refresh() {
             redraw = true;
         }
         if lib.busy() {

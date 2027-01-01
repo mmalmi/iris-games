@@ -1219,6 +1219,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     guard model.storeFeaturedListings.count == 3,
       model.storeFeaturedListings[0].path == listings[0].path
     else { fail("expected 3 featured store listings") }
+    // Refreshing an already-populated Store must not blank the view with a loading spinner.
+    model.openStore(refresh: true)
+    guard model.busy == nil, model.isStoreRoot, (model.page?.games?.count ?? 0) == 25 else {
+      fail("openStore(refresh: true) blanked cached store")
+    }
     pumpRunLoop(0.25)
     guard let storeSV = findScrollViews(in: library).first else {
       fail("Store NSScrollView not found in LibraryView")

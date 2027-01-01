@@ -348,6 +348,34 @@ pub fn resolve(input: &str, library: &Path) -> Result<Value> {
     resolve_with_progress(input, library, None)
 }
 
+/// Resolve a Store, publisher, or listing view solely from local verified
+/// Nostr + Hashtree caches so native launchers open straight to cached content
+/// with zero network wait. Returns `Ok(None)` when no cached listings exist.
+pub fn resolve_cached(input: &str, library: &Path) -> Result<Option<Value>> {
+    if input == "#/activity" {
+        return Ok(None);
+    }
+    let address = Address::parse(input)?;
+    if address.play || address.pin.is_some() {
+        return Ok(None);
+    }
+    let root = library.parent().context("Missing data folder")?;
+    let prefs = crate::settings::Preferences::load(root)?;
+    let discovery = root.join("Discovery");
+    let viewer = prefs
+        .account()
+        .and_then(|profile| PublicKey::from_bech32(&profile.npub).ok());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let r = Reader::open_cached(&discovery).await?;
+        let response = catalog::resolve_cached(&r, address, viewer, &discovery).await;
+        r.close().await;
+        response
+    })
+}
+
 pub fn resolve_with_progress(
     input: &str,
     library: &Path,

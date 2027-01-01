@@ -309,7 +309,7 @@ struct LibraryView: View {
             model.openStore(refresh: true)
           } label: {
             Image(systemName: "arrow.clockwise")
-          }.help("Refresh store")
+          }.help("Refresh store").disabled(model.refreshingStore)
         }
       }
       .padding(.horizontal, 28).padding(.top, 14)
