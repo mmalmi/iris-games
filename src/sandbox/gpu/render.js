@@ -56,6 +56,7 @@ class GameRenderer extends Original {
     // What to send again when the device is lost, and whether the simple renderer has yet to hear of it.
     this.kept = new Kept()
     this.untold = false
+    this.inPlain = false
     this.losses = []
     this.reopening = false
     this.profilingEnabled = false
@@ -71,6 +72,7 @@ class GameRenderer extends Original {
     if (show !== this.lastShow) {
       this.preview.style.display = show ? 'block' : 'none'
       this.lastShow = show
+      if (!show && this.studio) this.studio.emptyClearColor = -1
     }
     if (attr !== undefined && attr !== this.lastStudioAttr) {
       this.preview.dataset.studio = attr
@@ -105,8 +107,8 @@ class GameRenderer extends Original {
     if (this.studio && this.enabled && this.lastStudioAttr === 'on') {
       return {
         backend: 'WebGPU',
-        width: this.studio.w || 0,
-        height: this.studio.h || 0,
+        width: this.studio.w || this.studio.dispW || 0,
+        height: this.studio.h || this.studio.dispH || 0,
         draws: this.studio.lastDraws,
         drawCalls: this.studio.lastDrawCalls,
         renderScale: this.studio.scale.currentScale,
@@ -246,8 +248,8 @@ class GameRenderer extends Original {
   // The page keeps the decoded pictures of the game's files, for the HUD and for a new device.
   hold(slot, bitmap) {
     this.kept.dropPicture(slot)
-    // While F8 keeps WebGL live, upload just this picture instead of replaying every mesh.
-    if (!this.enabled && !this.untold) return super.uploadAssetBitmap(slot, bitmap)
+    // While F8 or fallback keeps WebGL live, upload just this picture instead of replaying every mesh.
+    if ((!this.enabled || this.lastStudioAttr === 'off') && !this.untold) return super.uploadAssetBitmap(slot, bitmap)
     this.hudLayer.setImage(slot, bitmap)
     this.untold = true
   }
@@ -283,7 +285,7 @@ class GameRenderer extends Original {
 
     // Fast path: when WebGPU Studio is active, skip initializing/mirroring WebGL2
     // altogether (saves ~2x VRAM, double uploads, hidden 4K backbuffer, and gl.flush).
-    this.untold = true
+    const hasUploads = frame.meshOps.length > 0 || frame.texOps.length > 0
     const hudUnchanged = Boolean(frame.hudUnchanged)
     const effectiveHudOps = hudUnchanged ? this.hudLayer.currentOps : frame.hudOps
     const hudSpriteIds =
@@ -319,6 +321,7 @@ class GameRenderer extends Original {
       }
     }
     if (!this.enabled) return this.plain(frame, width, height, dpr, names, spare)
+    if (hasUploads) this.untold = true
     if (frame.draws) spare.push(frame.draws)
     if (frame.scene) {
       const uBuf = frame.scene.uniforms?.buffer
@@ -343,7 +346,13 @@ class GameRenderer extends Original {
       frame = { ...frame, meshOps: this.kept.meshOps(), texOps: this.kept.pictureOps() }
       this.untold = false
     }
-    const read = super.render(frame, width, height, dpr, names)
+    this.inPlain = true
+    let read
+    try {
+      read = super.render(frame, width, height, dpr, names)
+    } finally {
+      this.inPlain = false
+    }
     // What is kept must not go back to the worker, but per-frame draws and uniforms can be recycled.
     if (this.studio || this.reopening) {
       if (frame.draws) spare.push(frame.draws)
@@ -356,7 +365,7 @@ class GameRenderer extends Original {
   }
   drawScene(scene, buf, count) {
     let show = false
-    if (this.studio && this.enabled) {
+    if (!this.inPlain && this.studio && this.enabled) {
       try {
         show = this.studio.render(scene, buf, count, this.glCanvas.width, this.glCanvas.height)
       } catch (e) {

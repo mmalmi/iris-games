@@ -257,6 +257,7 @@ export class Studio {
     this.lampList = []
     this.lastDraws = 0
     this.lastDrawCalls = 0
+    this.emptyClearColor = -1
     this.inFlight = 0
     this.lastSubmitAt = 0
     this.backpressureMax = 2
@@ -1828,6 +1829,7 @@ export class Studio {
     if (dispW !== this.dispW || dispH !== this.dispH) {
       this.dispW = this.canvas.width = dispW
       this.dispH = this.canvas.height = dispH
+      this.emptyClearColor = -1
     }
     if (w === this.w && h === this.h) return
     this.w = w
@@ -2163,8 +2165,60 @@ export class Studio {
     return slot
   }
 
+  clear(scene, w, h) {
+    const maxDim = Math.max(1, this.device.limits?.maxTextureDimension2D || 8192)
+    const capW = Math.min(maxDim, Math.max(1, w | 0))
+    const capH = Math.min(maxDim, Math.max(1, h | 0))
+    const resMode = ((scene.flags || 0) >>> SCENE_RES_SHIFT) & 3
+    const dispPixels = this.mobile ? 2560 * 1440 : 3840 * 2160
+    const dispFit = resMode === RES_MODE_NATIVE ? 1 : Math.min(1, Math.sqrt(dispPixels / Math.max(1, capW * capH)))
+    const dispW = Math.min(maxDim, Math.max(1, Math.round(capW * dispFit)))
+    const dispH = Math.min(maxDim, Math.max(1, Math.round(capH * dispFit)))
+    const resized = dispW !== this.dispW || dispH !== this.dispH
+    if (resized) {
+      this.dispW = this.canvas.width = dispW
+      this.dispH = this.canvas.height = dispH
+    }
+    if (this.lastDraws > 0) {
+      for (let k = 0; k < this.lastDraws; k++) this.pool[k].mesh = null
+    }
+    const sh = scene.skyHorizon >>> 0
+    const alpha = ((sh >>> 24) & 0xff) * INV255
+    this.scale.pause()
+    this.lastDraws = 0
+    this.lastDrawCalls = 0
+    // Keep the presented WebGPU swapchain buffer intact while consecutive 0-draw frames
+    // (such as full-screen opaque menus) keep the same size and clear color.
+    if (!resized && this.emptyClearColor === sh) return
+    this.emptyClearColor = sh
+    const encoder = this.device.createCommandEncoder()
+    encoder
+      .beginRenderPass({
+        colorAttachments: [
+          {
+            view: this.ctx.getCurrentTexture().createView(),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: {
+              r: (sh & 0xff) * INV255,
+              g: ((sh >>> 8) & 0xff) * INV255,
+              b: ((sh >>> 16) & 0xff) * INV255,
+              a: alpha || 1,
+            },
+          },
+        ],
+      })
+      .end()
+    this.device.queue.submit([encoder.finish()])
+  }
+
   render(scene, buffer, count, w, h) {
-    if (!scene.uniforms || !buffer || !count || count > MAX_DRAWS) return false
+    if (!scene.uniforms || count > MAX_DRAWS) return false
+    if (!count) {
+      this.clear(scene, w, h)
+      return true
+    }
+    if (!buffer) return false
     this.ensureDrawCapacity(count)
     const u = new Uint32Array(buffer, 0, count * 20)
     const f = new Float32Array(buffer, 0, count * 20)
@@ -2542,6 +2596,7 @@ export class Studio {
     if (slot > 0) this.device.queue.writeBuffer(this.drawBuffer, 0, this.draws, 0, slot * 96)
     this.lastDraws = slot
     this.lastDrawCalls = 0
+    this.emptyClearColor = -1
     this.tsUsedMask = 0
     const encoder = this.device.createCommandEncoder()
     if (indActive.length) {

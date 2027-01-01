@@ -2376,3 +2376,233 @@ test('WebGL reads moving bones past custom uniforms and lights even without a We
     else Reflect.deleteProperty(globalThis, 'WebGL2RenderingContext')
   }
 })
+
+test('WebGPU Studio handles zero-draw menu frames without WebGL2 fallback and syncs real fallbacks once', async () => {
+  let submits = 0
+  let glContextRequests = 0
+  let hudClears = 0
+  const fakeDevice = {
+    features: new Set(['rg11b10ufloat-renderable']),
+    lost: new Promise(() => {}),
+    pushErrorScope() {},
+    popErrorScope: async () => null,
+    destroy() {},
+    createSampler: () => ({}),
+    createShaderModule: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: ({ size }: { size: number }) => ({ size, destroy() {} }),
+    createTexture: ({ size }: { size: [number, number] }) => ({
+      width: size[0],
+      height: size[1],
+      createView: () => ({}),
+      destroy() {},
+    }),
+    createBindGroup: () => ({}),
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({
+        setPipeline() {},
+        setBindGroup() {},
+        setVertexBuffer() {},
+        setIndexBuffer() {},
+        setViewport() {},
+        draw() {},
+        drawIndexed() {},
+        end() {},
+      }),
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      copyExternalImageToTexture() {},
+      submit() { submits++ },
+    },
+  }
+  const fakePreview = {
+    width: 0,
+    height: 0,
+    dataset: {} as Record<string, string>,
+    style: { cssText: '', display: '' },
+    getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    remove() {},
+  }
+  const fakeGlCanvas = {
+    width: 640,
+    height: 360,
+    style: { imageRendering: '' },
+    getContext: () => {
+      glContextRequests++
+      return null
+    },
+    after() {},
+  } as unknown as HTMLCanvasElement
+  const fakeHudCanvas = {
+    width: 640,
+    height: 360,
+    style: { display: '' },
+    getContext: () => ({
+      canvas: { width: 640, height: 360, style: { display: '' } },
+      fillText() {},
+      clearRect() { hudClears++ },
+      setTransform() {},
+      fillRect() {},
+      drawImage() {},
+    }),
+  } as unknown as HTMLCanvasElement
+
+  const saved = {
+    WebGL2RenderingContext: (globalThis as Record<string, unknown>).WebGL2RenderingContext,
+    GPUBufferUsage: (globalThis as Record<string, unknown>).GPUBufferUsage,
+    GPUTextureUsage: (globalThis as Record<string, unknown>).GPUTextureUsage,
+    GPUShaderStage: (globalThis as Record<string, unknown>).GPUShaderStage,
+    matchMedia: (globalThis as Record<string, unknown>).matchMedia,
+    window: (globalThis as Record<string, unknown>).window,
+    document: (globalThis as Record<string, unknown>).document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = class {}
+  ;(globalThis as Record<string, unknown>).GPUBufferUsage = { UNIFORM: 1, STORAGE: 2, VERTEX: 4, INDEX: 8, COPY_DST: 16 }
+  ;(globalThis as Record<string, unknown>).GPUTextureUsage = { COPY_DST: 1, TEXTURE_BINDING: 2, RENDER_ATTACHMENT: 4 }
+  ;(globalThis as Record<string, unknown>).GPUShaderStage = { VERTEX: 1, FRAGMENT: 2 }
+  ;(globalThis as Record<string, unknown>).matchMedia = () => ({ matches: false })
+  ;(globalThis as Record<string, unknown>).window = { addEventListener() {}, removeEventListener() {} }
+  ;(globalThis as Record<string, unknown>).document = { hidden: false, createElement: () => fakePreview }
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+        requestAdapter: async () => ({
+          features: new Set(['rg11b10ufloat-renderable']),
+          limits: { maxStorageBufferBindingSize: 64 << 20 },
+          requestDevice: async () => fakeDevice,
+        }),
+      },
+    },
+  })
+  try {
+    const Cls = gameRenderer({
+      world: '', lens: '', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: false,
+    })
+    const renderer = new Cls(fakeGlCanvas, fakeHudCanvas) as unknown as {
+      ready: Promise<void>
+      untold: boolean
+      studio: { render: (...args: unknown[]) => boolean }
+      getStats: () => { backend: string; draws: number; width: number; height: number }
+      uploadAssetBitmap: (slot: number, bitmap: { width: number; height: number; close: () => void }) => void
+      render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
+      dispose: () => void
+    }
+    await renderer.ready
+    const base = {
+      viewProj: new Float32Array(16),
+      cameraPos: [0, 0, 0] as [number, number, number],
+      flags: 256,
+      sunDir: [0, 1, 0] as [number, number, number],
+      fogNear: 10,
+      fogFar: 100,
+      skyTop: 0xff223344,
+      skyHorizon: 0xff112233,
+      fogColor: 0xffffffff,
+      sunColor: 0xffffffff,
+      ambientColor: 0xffffffff,
+      uniforms: new Uint8Array(64),
+    }
+    const drawBuf = new ArrayBuffer(DRAW_BYTES)
+    const du = new Uint32Array(drawBuf)
+    du[0] = 1
+    du[1] = 0
+    du[2] = 0xffffffff
+    du[3] = 0
+
+    // Render one 3D frame with mesh + texture + bitmap so `kept` and `hudLayer` are populated.
+    renderer.uploadAssetBitmap(17, { width: 64, height: 64, close() {} })
+    renderer.render({
+      meshOps: [{ op: MESH_OP_UPLOAD, meshId: 1, texId: 0, flags: 0, vertexCount: 3, indexCount: 3, vertices: new Float32Array(30).buffer, indices: new Uint32Array([0, 1, 2]).buffer }],
+      texOps: [{ texId: 2, width: 2, height: 2, flags: 0, rgba: new Uint8Array(16).buffer }],
+      hudOps: [{ op: 1, x: 0, y: 0, w: 640, h: 360, rgba: 0xff000000 }],
+      draws: drawBuf.slice(0),
+      drawsCount: 1,
+      scene: base,
+    }, 640, 360, 1)
+    assert.equal(fakePreview.dataset.studio, 'on')
+    assert.equal(glContextRequests, 0, 'WebGPU active path must not create WebGL2 context')
+
+    // Transition to 0-draw opaque game menu: stays on WebGPU, clears once, skips idle GPU & HUD work.
+    submits = 0
+    hudClears = 0
+    for (let i = 0; i < 5; i++) {
+      renderer.render({
+        meshOps: [],
+        texOps: [],
+        hudOps: [{ op: 1, x: 0, y: 0, w: 640, h: 360, rgba: 0xff000000 }],
+        hudUnchanged: i > 0,
+        draws: undefined,
+        drawsCount: 0,
+        scene: base,
+      }, 640, 360, 1)
+    }
+    assert.equal(fakePreview.dataset.studio, 'on', '0-draw menu frame must keep WebGPU active')
+    assert.equal(glContextRequests, 0, '0-draw menu frame must not fall back to WebGL2')
+    assert.equal(submits, 1, 'consecutive identical 0-draw menu frames clear the swapchain once')
+    assert.equal(hudClears, 0, 'unchanged menu HUD must not repaint every frame')
+    assert.equal(renderer.getStats().backend, 'WebGPU')
+    assert.equal(renderer.getStats().draws, 0)
+
+    // When Studio genuinely declines consecutive frames, `plain()` must sync `kept` ONCE (not every frame).
+    const proto = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf(renderer)))
+    const origSuperRender = proto.render
+    const origSuperBitmap = proto.uploadAssetBitmap
+    const origSuperDrawScene = proto.drawScene
+    let plainMeshReplays = 0
+    let plainBitmapReplays = 0
+    proto.uploadAssetBitmap = () => { plainBitmapReplays++ }
+    proto.drawScene = () => {}
+    proto.render = function (frame: { meshOps: unknown[]; scene?: unknown; draws?: unknown; drawsCount?: number }) {
+      plainMeshReplays += frame.meshOps.length
+      if (frame.scene) this.drawScene(frame.scene, frame.draws, frame.drawsCount ?? 0)
+      return []
+    }
+    try {
+      let studioCalls = 0
+      renderer.studio.render = () => {
+        studioCalls++
+        return false
+      }
+      for (let i = 0; i < 4; i++) {
+        renderer.render({
+          meshOps: [],
+          texOps: [],
+          hudOps: [],
+          hudUnchanged: true,
+          draws: drawBuf.slice(0),
+          drawsCount: 1,
+          scene: base,
+        }, 640, 360, 1)
+      }
+      assert.equal(studioCalls, 4, 'fallback frame must not invoke studio.render twice via drawScene')
+      assert.equal(plainMeshReplays, 1, 'kept meshes must sync to WebGL2 once across consecutive fallback frames')
+      assert.equal(plainBitmapReplays, 1, 'kept bitmaps must sync to WebGL2 once across consecutive fallback frames')
+      assert.equal(renderer.untold, false, 'WebGL2 remains synced while fallback frames carry no skipped uploads')
+    } finally {
+      proto.render = origSuperRender
+      proto.uploadAssetBitmap = origSuperBitmap
+      proto.drawScene = origSuperDrawScene
+    }
+    renderer.dispose()
+  } finally {
+    ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
+    ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage
+    ;(globalThis as Record<string, unknown>).GPUTextureUsage = saved.GPUTextureUsage
+    ;(globalThis as Record<string, unknown>).GPUShaderStage = saved.GPUShaderStage
+    ;(globalThis as Record<string, unknown>).matchMedia = saved.matchMedia
+    ;(globalThis as Record<string, unknown>).window = saved.window
+    ;(globalThis as Record<string, unknown>).document = saved.document
+    if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+  }
+})
