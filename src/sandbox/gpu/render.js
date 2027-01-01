@@ -60,6 +60,7 @@ class GameRenderer extends Original {
     this.losses = []
     this.reopening = false
     this.profilingEnabled = false
+    this.onGpuReadyCallback = null
     this.lastShow = false
     this.lastStudioAttr = 'waiting'
     this.toggle = (e) => {
@@ -84,6 +85,10 @@ class GameRenderer extends Original {
   }
   get gpuBusy() {
     return Boolean(this.studio && this.enabled && this.studio.isBackpressured)
+  }
+  setOnGpuReady(cb) {
+    this.onGpuReadyCallback = typeof cb === 'function' ? cb : null
+    if (this.studio) this.studio.onQueueSpace = this.onGpuReadyCallback
   }
   get gpuInputFlags() {
     // The new device after a loss can do the same, so the game need not notice.
@@ -195,6 +200,7 @@ class GameRenderer extends Original {
     device.pushErrorScope('validation')
     const studio = new Studio(device, this.preview, this.shaders)
     studio.setProfiling(this.profilingEnabled)
+    studio.onQueueSpace = this.onGpuReadyCallback
     studio.onBgError = failed
     let lastInfo
     try {

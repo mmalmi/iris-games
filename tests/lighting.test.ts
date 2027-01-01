@@ -1802,6 +1802,7 @@ test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails 
     const renderer = new Cls(fakeGlCanvas, fakeHudCanvas) as unknown as {
       ready: Promise<void>
       gpuBusy: boolean
+      setOnGpuReady: (cb: (() => void) | null) => void
       studio: { inFlight: number; lastSubmitAt: number; backpressureFailOpenMs: number }
       render: (frame: unknown, w: number, h: number, dpr: number) => unknown[]
       dispose: () => void
@@ -1846,20 +1847,35 @@ test('WebGPU Studio caps in-flight GPU frames via onSubmittedWorkDone and fails 
     assert.equal(renderer.studio.inFlight, 2)
     assert.equal(renderer.gpuBusy, true, '2 frames in flight must backpressure to prevent multi-second queue lag')
 
-    // Completing one GPU frame immediately clears backpressure.
+    let gpuReadyCount = 0
+    renderer.setOnGpuReady(() => {
+      gpuReadyCount++
+    })
+
+    // Completing one GPU frame immediately clears backpressure and wakes pending GPU-ready listeners.
     resolvers.shift()!()
     await Promise.resolve()
     assert.equal(renderer.studio.inFlight, 1)
     assert.equal(renderer.gpuBusy, false)
+    assert.equal(gpuReadyCount, 1, 'onGpuReady must fire when inFlight drops below backpressureMax')
+
+    // Completing a non-backpressured frame (1 -> 0) must not emit spurious wakeups.
+    resolvers.shift()!()
+    await Promise.resolve()
+    assert.equal(renderer.studio.inFlight, 0)
+    assert.equal(gpuReadyCount, 1)
 
     // Reaching 2 in-flight again fails open after 250 ms so a stalled driver never deadlocks.
+    renderer.render(makeFrame(false), 640, 360, 1)
     renderer.render(makeFrame(false), 640, 360, 1)
     assert.equal(renderer.gpuBusy, true)
     renderer.studio.lastSubmitAt = performance.now() - renderer.studio.backpressureFailOpenMs - 5
     assert.equal(renderer.gpuBusy, false, 'fail-open timeout must prevent deadlocks on hung drivers')
+    renderer.dispose()
+    // Disposing must suppress late onSubmittedWorkDone wakeups.
     while (resolvers.length) resolvers.shift()!()
     await Promise.resolve()
-    renderer.dispose()
+    assert.equal(gpuReadyCount, 1)
   } finally {
     ;(globalThis as Record<string, unknown>).WebGL2RenderingContext = saved.WebGL2RenderingContext
     ;(globalThis as Record<string, unknown>).GPUBufferUsage = saved.GPUBufferUsage

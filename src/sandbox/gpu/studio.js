@@ -262,6 +262,7 @@ export class Studio {
     this.lastSubmitAt = 0
     this.backpressureMax = 2
     this.backpressureFailOpenMs = 250
+    this.onQueueSpace = null
     this.depth = null
     this.spot = null
     this.lampDepth = []
@@ -2978,14 +2979,14 @@ export class Studio {
     if (typeof onDone === 'function') {
       this.inFlight++
       this.lastSubmitAt = performance.now()
-      Promise.resolve(onDone.call(this.device.queue)).then(
-        () => {
-          this.inFlight = Math.max(0, this.inFlight - 1)
-        },
-        () => {
-          this.inFlight = Math.max(0, this.inFlight - 1)
-        },
-      )
+      const finish = () => {
+        const wasBusy = this.inFlight >= this.backpressureMax
+        this.inFlight = Math.max(0, this.inFlight - 1)
+        if (wasBusy && this.inFlight < this.backpressureMax && !this.disposed) {
+          this.onQueueSpace?.()
+        }
+      }
+      Promise.resolve(onDone.call(this.device.queue)).then(finish, finish)
     }
     return true
   }

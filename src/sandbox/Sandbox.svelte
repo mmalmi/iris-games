@@ -1,6 +1,15 @@
 <script lang="ts">
   import '../styles.css'
   import { CanvasGestures } from './gestures'
+  import {
+    DEFAULT_RAF_PERIOD_MS,
+    GPU_BUSY_AUDIO_CADENCE_MS,
+    OVERLAP_STEP_MIN_MS,
+    canKickGpuStep,
+    extractRawPointerDelta,
+    requestRawPointerLock,
+    updateRafPeriod,
+  } from './frame-pacing'
   import { onDestroy, onMount, tick } from 'svelte'
   import { get } from 'svelte/store'
   import { getP2PBandwidthSnapshot, p2pActivity, peerClassLabel } from '../p2p-policy'
@@ -1233,7 +1242,16 @@
   let ensureRenderLoop: (() => void) | undefined
   let syncBackgroundLoop: (() => void) | undefined
   let kickMissedStep: (() => void) | undefined
+  let kickGpuStep: (() => void) | undefined
   let missedRaf = false
+  let missedGpu = false
+  let rafEpoch = 0
+  let renderedRafEpoch = -1
+  let lastRafTime = 0
+  let lastRafSkew = 0
+  let rafPeriodMs = DEFAULT_RAF_PERIOD_MS
+  let pendingVisual: { game: SandboxRuntime; frame: FramePacket } | undefined
+  let pointerRawActive = false
   $: {
     void freezeGame
     void muted
@@ -3715,8 +3733,6 @@
   function createRuntime() {
     const game = new SandboxRuntime({
       frame(frame: FramePacket) {
-        const { w, h } = currentCanvasSize()
-        const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
         // The manifest allows capture. The game decides when it needs it.
         const usePoints = touchMode && Boolean(frame.stepFlags & STEP_TOUCH_POINTS)
         const useGestures = touchMode && !usePoints && Boolean(frame.stepFlags & STEP_TOUCH_GESTURES)
@@ -3755,103 +3771,56 @@
         } else if (frame.pcm) {
           game.recycleBuffers([frame.pcm])
         }
-        const gpuBusyNow =
-          document.visibilityState !== 'hidden' &&
-          Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
         const wantVisual =
           document.visibilityState !== 'hidden' &&
-          Boolean(frame.stepFlags & STEP_RENDER) &&
-          !(gpuBusyNow && frame.meshOps.length === 0 && frame.texOps.length === 0)
-        // If a rAF fired while the worker was finishing this step, kick the next step now so
-        // the WASM worker runs in parallel with main-thread GPU encoding/uploads instead of
-        // waiting an entire vsync interval and snapping to 30 fps.
-        const canOverlapNextStep =
-          wantVisual &&
-          missedRaf &&
-          !gpuBusyNow &&
-          !paused &&
-          !minimized &&
-          !anyModalOpen &&
-          !quitting &&
-          !(frame.stepFlags & (STEP_QUIT | STEP_OPEN_MULTIPLAYER))
-        if (canOverlapNextStep) {
-          if (frame.netOut?.byteLength && gamePermissions.networking) {
-            actTxBytes += frame.netOut.byteLength
-            net?.sendOutbox(frame.netOut)
-          }
-          if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
-          kickMissedStep?.()
+          Boolean(frame.stepFlags & STEP_RENDER)
+        if (frame.netOut?.byteLength && gamePermissions.networking) {
+          actTxBytes += frame.netOut.byteLength
+          net?.sendOutbox(frame.netOut)
         }
+        if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
         if (wantVisual) {
-          try {
-            if (minimized || paused || anyModalOpen) {
-              ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
+          if (renderedRafEpoch !== rafEpoch) {
+            if (!presentVisualFrame(frame, game)) return
+          } else {
+            // Already presented a visual frame in this vsync: hold the latest
+            // frame until the start of the next rAF so we never overwrite the
+            // swapchain texture twice in one vsync or double-spike GPU inFlight.
+            if (pendingVisual) {
+              if (!discardVisualFrame(pendingVisual.frame, pendingVisual.game)) return
             }
-            let renderFrame = frame
-            if (pendingHudOps !== undefined) {
-              if (frame.hudUnchanged) {
-                renderFrame = { ...frame, hudOps: pendingHudOps, hudUnchanged: false }
-              }
-              pendingHudOps = undefined
-            }
-            const recyclable = renderer?.render(renderFrame, w, h, dpr, hudNames)
-            if (minimized || paused || anyModalOpen) {
-              ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
-            }
-            if (recyclable?.length) game.recycleBuffers(recyclable)
-          } catch (err) {
-            if (game === runtime) {
-              failure = err instanceof Error ? err.message : 'Renderer failed.'
-              game.stop()
-            }
-            return
+            pendingVisual = { game, frame }
+          }
+          const gpuBusyAfter = Boolean((renderer as { gpuBusy?: boolean } | undefined)?.gpuBusy)
+          // Only overlap the next WASM step mid-vsync when WASM itself ran long
+          // enough to risk missing the next refresh; fast (<6 ms) steps stay
+          // rAF-aligned for uniform mouse/keyboard sampling and minimal latency.
+          const canOverlapNextStep =
+            missedRaf &&
+            !pendingVisual &&
+            !gpuBusyAfter &&
+            !paused &&
+            !minimized &&
+            !anyModalOpen &&
+            !quitting &&
+            typeof frame.stepMs === 'number' &&
+            frame.stepMs >= OVERLAP_STEP_MIN_MS &&
+            !(frame.stepFlags & (STEP_QUIT | STEP_OPEN_MULTIPLAYER))
+          if (canOverlapNextStep) {
+            kickMissedStep?.()
           }
         } else {
-          if ((frame.stepFlags & STEP_RENDER) && !frame.hudUnchanged) {
-            pendingHudOps = frame.hudOps
-          }
-          const hiddenRecycle: ArrayBuffer[] = []
-          // Still apply mesh/texture ops while skipping a visual render so uploads are never lost or leaked.
-          if (renderer && (frame.meshOps.length || frame.texOps.length)) {
-            try {
-              const rec = renderer.render(
-                { ...frame, scene: undefined, draws: undefined, drawsCount: 0, hudOps: [] },
-                w,
-                h,
-                dpr,
-                hudNames,
-              )
-              if (rec.length) hiddenRecycle.push(...rec)
-            } catch (err) {
-              if (game === runtime) {
-                failure = err instanceof Error ? err.message : 'Renderer failed.'
-                game.stop()
-              }
-              return
-            }
-          }
-          if (frame.draws) hiddenRecycle.push(frame.draws)
-          const uBuf = frame.scene?.uniforms?.buffer
-          if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) hiddenRecycle.push(uBuf)
-          if (hiddenRecycle.length) game.recycleBuffers(hiddenRecycle)
+          if (!discardVisualFrame(frame, game)) return
         }
         if (!ready) ready = true
         frameCount++
         if (glCanvas) glCanvas.dataset.frames = String(frameCount)
-        if (showFps && wantVisual && !minimized) sampleFps(performance.now())
         if (typeof frame.stepMs === 'number') {
           actLastStepMs = frame.stepMs
           if (showActivity && !minimized) {
             actStepSum += frame.stepMs
             actFrames++
           }
-        }
-        if (!canOverlapNextStep) {
-          if (frame.netOut?.byteLength && gamePermissions.networking) {
-            actTxBytes += frame.netOut.byteLength
-            net?.sendOutbox(frame.netOut)
-          }
-          if (frame.ioOut?.byteLength) hostIo?.handleIoOut(frame.ioOut, frame.freshInput)
         }
         if (showActivity && !minimized) syncActivitySnapshot(performance.now())
         if (frame.stepFlags & STEP_SAVE_DIRTY) scheduleSave()
@@ -3886,6 +3855,77 @@
       },
     })
     return game
+  }
+
+  function presentVisualFrame(frame: FramePacket, game: SandboxRuntime): boolean {
+    const { w, h } = currentCanvasSize()
+    const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    try {
+      if (minimized || paused || anyModalOpen) {
+        ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
+      }
+      let renderFrame = frame
+      if (pendingHudOps !== undefined) {
+        if (frame.hudUnchanged) {
+          renderFrame = { ...frame, hudOps: pendingHudOps, hudUnchanged: false }
+        }
+        pendingHudOps = undefined
+      }
+      const recyclable = renderer?.render(renderFrame, w, h, dpr, hudNames)
+      if (minimized || paused || anyModalOpen) {
+        ;(renderer as { pauseScale?: () => void } | undefined)?.pauseScale?.()
+      }
+      if (recyclable?.length) game.recycleBuffers(recyclable)
+      renderedRafEpoch = rafEpoch
+      if (showFps && !minimized) sampleFps(performance.now())
+      return true
+    } catch (err) {
+      if (game === runtime) {
+        failure = err instanceof Error ? err.message : 'Renderer failed.'
+        game.stop()
+      }
+      return false
+    }
+  }
+
+  function discardVisualFrame(frame: FramePacket, game: SandboxRuntime): boolean {
+    const { w, h } = currentCanvasSize()
+    const dpr = minimized ? 1 : Math.min(window.devicePixelRatio || 1, 2)
+    if ((frame.stepFlags & STEP_RENDER) && !frame.hudUnchanged) {
+      pendingHudOps = frame.hudOps
+    }
+    const hiddenRecycle: ArrayBuffer[] = []
+    // Still apply mesh/texture ops while skipping a visual render so uploads are never lost or leaked.
+    if (renderer && (frame.meshOps.length || frame.texOps.length)) {
+      try {
+        const rec = renderer.render(
+          { ...frame, scene: undefined, draws: undefined, drawsCount: 0, hudOps: [] },
+          w,
+          h,
+          dpr,
+          hudNames,
+        )
+        if (rec.length) hiddenRecycle.push(...rec)
+      } catch (err) {
+        if (game === runtime) {
+          failure = err instanceof Error ? err.message : 'Renderer failed.'
+          game.stop()
+        }
+        return false
+      }
+    }
+    if (frame.draws) hiddenRecycle.push(frame.draws)
+    const uBuf = frame.scene?.uniforms?.buffer
+    if (uBuf instanceof ArrayBuffer && uBuf.byteLength > 0) hiddenRecycle.push(uBuf)
+    if (hiddenRecycle.length) game.recycleBuffers(hiddenRecycle)
+    return true
+  }
+
+  function clearPendingVisual() {
+    const queued = pendingVisual
+    if (!queued) return
+    pendingVisual = undefined
+    discardVisualFrame(queued.frame, queued.game)
   }
 
   function clearSlowBanner() {
@@ -3984,6 +4024,9 @@
 
   function stopRuntime() {
     clearSlowBanner()
+    clearPendingVisual()
+    missedRaf = false
+    missedGpu = false
     pendingRestore?.stop()
     pendingRestore = undefined
     runtime?.stop()
@@ -4538,7 +4581,7 @@
       typeof glCanvas.requestPointerLock === 'function'
     ) {
       // Capture is asynchronous. Neither the press nor its held state belongs to the game.
-      void glCanvas.requestPointerLock()?.catch(() => {})
+      requestRawPointerLock(glCanvas)
       return
     }
     if (bit) {
@@ -4557,6 +4600,15 @@
     mouseHeld &= ~bit
   }
 
+  function onPointerRawUpdate(e: PointerEvent) {
+    if (!pointerLocked || paused || minimized || netModalOpen || showSessionIssue) return
+    const { dx, dy } = extractRawPointerDelta(e)
+    if (dx === 0 && dy === 0) return
+    pointerRawActive = true
+    mouseDx += dx
+    mouseDy += dy
+  }
+
   function onMouseMove(e: MouseEvent) {
     if (paused || minimized || netModalOpen || showSessionIssue) return
     reconcileModifiers(e)
@@ -4565,7 +4617,12 @@
       mouseX = e.clientX - rect.left
       mouseY = e.clientY - rect.top
     }
-    if (pointerLocked || mouseHeld & 1) {
+    if (pointerLocked) {
+      if (!pointerRawActive) {
+        mouseDx += e.movementX
+        mouseDy += e.movementY
+      }
+    } else if (mouseHeld & 1) {
       mouseDx += e.movementX
       mouseDy += e.movementY
     }
@@ -4579,6 +4636,7 @@
   function onPointerLockChange() {
     const wasLocked = pointerLocked
     pointerLocked = document.pointerLockElement === glCanvas
+    pointerRawActive = false
     if (pointerLocked && noticeText === pointerUnlockHint({ escapeAlias, keyboardLockSupported })) {
       clearTimeout(noticeTimer)
       noticeText = ''
@@ -5084,9 +5142,14 @@
           // synthesis never starves while visuals catch up.
           const skipVisual = audioOnly || hidden || gpuBusy
           const cadenceOk = skipVisual
-            ? hidden || now - lastTime >= (audioOnly ? (preview ? 56 : 16) : 24)
+            ? hidden || now - lastTime >= (audioOnly ? (preview ? 56 : 16) : GPU_BUSY_AUDIO_CADENCE_MS)
             : !preview || now - lastTime >= 49
+          if (gpuBusy && !audioOnly && !hidden && !quitting) {
+            missedGpu = true
+          }
           if (!runtime.busy && !quitting && cadenceOk) {
+            // Never queue more than one visual frame ahead of vsync presentation.
+            if (!skipVisual && pendingVisual) return
             // Match the worker's 160 ms ceiling (inside Planet B's 185 ms PCM buffer) so even
             // long main-thread/GPU hitches refill the AudioWorklet without dropping audio time.
             const dt = Math.min(160, Math.max(1, now - lastTime))
@@ -5187,13 +5250,36 @@
             }
             const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
             missedRaf = false
+            if (!skipVisual) missedGpu = false
             runtime.step(dt, inputPacket, inbox, ioIn)
           }
         }
         kickMissedStep = () => {
-          if (!missedRaf || cancelled || freezeGame || quitting || !runtime || runtime.busy) return
+          if (!missedRaf || cancelled || freezeGame || quitting || !runtime || runtime.busy || pendingVisual) return
           missedRaf = false
-          stepOnce(performance.now())
+          const now = Math.max(lastTime + 1, lastRafTime > 0 ? lastRafTime : performance.now() - lastRafSkew)
+          stepOnce(now)
+        }
+        kickGpuStep = () => {
+          if (
+            !missedGpu ||
+            cancelled ||
+            freezeGame ||
+            quitting ||
+            !runtime ||
+            runtime.busy ||
+            pendingVisual ||
+            document.visibilityState === 'hidden' ||
+            renderedRafEpoch === rafEpoch
+          ) {
+            return
+          }
+          const now = Math.max(lastTime + 1, performance.now() - lastRafSkew)
+          if (lastRafTime > 0 && !canKickGpuStep(now - lastRafTime, rafPeriodMs)) {
+            return
+          }
+          missedGpu = false
+          stepOnce(now)
         }
         const loop = (now: number) => {
           raf = 0
@@ -5201,7 +5287,23 @@
           if (freezeGame) {
             suspendedAt ??= now
             missedRaf = false
+            missedGpu = false
             return
+          }
+          rafEpoch++
+          if (lastRafTime > 0) {
+            rafPeriodMs = updateRafPeriod(rafPeriodMs, now - lastRafTime)
+          }
+          lastRafTime = now
+          lastRafSkew = performance.now() - now
+          if (pendingVisual) {
+            const queued = pendingVisual
+            pendingVisual = undefined
+            if (queued.game === runtime && document.visibilityState !== 'hidden') {
+              if (!presentVisualFrame(queued.frame, queued.game)) return
+            } else {
+              discardVisualFrame(queued.frame, queued.game)
+            }
           }
           if (runtime.busy && !quitting) missedRaf = true
           stepOnce(now)
@@ -5223,15 +5325,15 @@
                   syncBackgroundLoop?.()
                   return
                 }
+                const now = Math.max(lastTime + 1, performance.now() - lastRafSkew)
                 if (document.visibilityState === 'hidden') {
-                  stepOnce(performance.now(), true)
+                  stepOnce(now, true)
                   return
                 }
                 // Foreground audio stall guard: if rAF is delayed by compositor/GPU load,
                 // step audio-only inside the 64 ms worklet cushion without stealing 30-50 fps
                 // visual frames (33 ms cadence). Respect the ~20 fps docked mini-player preview.
                 const preview = minimized && !streaming && netRole === ROLE_SOLO && !net
-                const now = performance.now()
                 if (!muted && now - lastTime >= (preview ? 56 : 42)) {
                   stepOnce(now, true)
                 }
@@ -5245,7 +5347,7 @@
         ensureRenderLoop = () => {
           syncBackgroundLoop?.()
           if (cancelled || raf || !runtime || !renderReady || failure) return
-          lastTime = performance.now() - 1000 / 60
+          lastTime = Math.max(0, performance.now() - lastRafSkew - 1000 / 60)
           raf = requestAnimationFrame(loop)
         }
 
@@ -5316,6 +5418,7 @@
             }
           }
           renderer = new Renderer(glCanvas, hudCanvas, layout)
+          ;(renderer as { setOnGpuReady?: (cb: () => void) => void }).setOnGpuReady?.(() => kickGpuStep?.())
           if (layout && Renderer === SandboxRenderer) {
             renderer.webgpuIssue = !window.isSecureContext
               ? 'WebGPU needs HTTPS'
@@ -5519,6 +5622,9 @@
         if (!minimized && social?.isChatOpen()) clearChatUnread()
         return
       }
+      if (document.visibilityState === 'hidden') {
+        clearPendingVisual()
+      }
       if (document.visibilityState === 'hidden' && !pendingRestore) {
         setPttHeld(false)
         persistCurrentHostSession()
@@ -5573,6 +5679,7 @@
     window.addEventListener('pagehide', onPageHide)
     window.addEventListener('resize', invalidateCanvasRect, { passive: true })
     window.addEventListener('scroll', invalidateCanvasRect, { capture: true, passive: true })
+    glCanvas?.addEventListener('pointerrawupdate', onPointerRawUpdate as EventListener)
     document.addEventListener('pointerlockchange', onPointerLockChange)
     document.addEventListener('fullscreenchange', onFullscreenChange)
     document.addEventListener('visibilitychange', onHide)
@@ -5620,6 +5727,7 @@
       window.removeEventListener('pagehide', onPageHide)
       window.removeEventListener('resize', invalidateCanvasRect)
       window.removeEventListener('scroll', invalidateCanvasRect, { capture: true })
+      glCanvas?.removeEventListener('pointerrawupdate', onPointerRawUpdate as EventListener)
       document.removeEventListener('pointerlockchange', onPointerLockChange)
       document.removeEventListener('fullscreenchange', onFullscreenChange)
       document.removeEventListener('visibilitychange', onHide)
@@ -5627,9 +5735,11 @@
       closeSessionVoice()
       setPttHeld(false)
       net?.close(unloading ? { sendLeave: false } : undefined)
+      clearPendingVisual()
       pendingRestore?.stop()
       runtime?.stop()
       canvasResizeObserver?.disconnect()
+      ;(renderer as { setOnGpuReady?: (cb: (() => void) | null) => void } | undefined)?.setOnGpuReady?.(null)
       renderer?.dispose()
       audio?.dispose()
     }

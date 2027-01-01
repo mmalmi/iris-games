@@ -2643,3 +2643,78 @@ describe('HudLayer sprite filtering', () => {
     }
   })
 })
+
+describe('high-refresh frame pacing and raw pointer input', () => {
+  it('tracks refresh intervals and avoids late mid-vsync GPU wakeups that create stub-dt frames', async () => {
+    const {
+      GPU_BUSY_AUDIO_CADENCE_MS,
+      OVERLAP_STEP_MIN_MS,
+      canKickGpuStep,
+      extractRawPointerDelta,
+      requestRawPointerLock,
+      updateRafPeriod,
+    } = await import('../src/sandbox/frame-pacing.ts')
+
+    assert.ok(GPU_BUSY_AUDIO_CADENCE_MS >= 36 && GPU_BUSY_AUDIO_CADENCE_MS < 50)
+    assert.ok(OVERLAP_STEP_MIN_MS >= 4)
+
+    // Converges cleanly to 144 Hz (6.94 ms) while ignoring pause/hitch outliers.
+    let period = 1000 / 60
+    for (let i = 0; i < 30; i++) period = updateRafPeriod(period, 1000 / 144)
+    assert.ok(Math.abs(period - 1000 / 144) < 0.05, `expected ~6.94ms, got ${period}`)
+    assert.equal(updateRafPeriod(period, 120), period, 'hitch outlier must not distort smoothed rAF period')
+    assert.equal(updateRafPeriod(period, 0.5), period, 'tiny outlier must not distort smoothed rAF period')
+
+    // At 60 Hz (16.67 ms), waking 2 ms after rAF keeps 60 fps, while 11 ms after rAF waits for the upcoming rAF.
+    assert.equal(canKickGpuStep(2.0, 1000 / 60), true)
+    assert.equal(canKickGpuStep(11.0, 1000 / 60), false)
+
+    // At 144 Hz (6.94 ms), waking 4 ms after rAF (only 2.9 ms left) must wait for rAF instead of causing a 2.9 ms stub step.
+    assert.equal(canKickGpuStep(1.5, 1000 / 144), true)
+    assert.equal(canKickGpuStep(4.0, 1000 / 144), false)
+
+    // At 240 Hz (4.17 ms), always wait for the next rAF (< 4.2 ms away).
+    assert.equal(canKickGpuStep(0.5, 1000 / 240), false)
+
+    // Raw pointer delta extraction sums coalesced samples and falls back to parent event when coalesced deltas are zero.
+    assert.deepEqual(
+      extractRawPointerDelta({
+        movementX: 1,
+        movementY: 2,
+        getCoalescedEvents: () => [{ movementX: 3, movementY: -1 }, { movementX: 2, movementY: 4 }],
+      }),
+      { dx: 5, dy: 3 },
+    )
+    assert.deepEqual(
+      extractRawPointerDelta({
+        movementX: -6,
+        movementY: 2,
+        getCoalescedEvents: () => [{ movementX: 0, movementY: 0 }],
+      }),
+      { dx: -6, dy: 2 },
+    )
+    assert.deepEqual(extractRawPointerDelta({ movementX: 0, movementY: 0 }), { dx: 0, dy: 0 })
+
+    // Pointer lock prefers unadjustedMovement and falls back cleanly on rejection or synchronous throw.
+    const asyncCalls: Array<unknown> = []
+    requestRawPointerLock({
+      requestPointerLock(opts) {
+        asyncCalls.push(opts)
+        if (opts?.unadjustedMovement) return Promise.reject(new DOMException('unsupported', 'NotSupportedError'))
+        return Promise.resolve()
+      },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.deepEqual(asyncCalls, [{ unadjustedMovement: true }, undefined])
+
+    const syncCalls: Array<unknown> = []
+    requestRawPointerLock({
+      requestPointerLock(opts) {
+        syncCalls.push(opts)
+        if (opts?.unadjustedMovement) throw new TypeError('unsupported options')
+      },
+    })
+    assert.deepEqual(syncCalls, [{ unadjustedMovement: true }, undefined])
+  })
+})
