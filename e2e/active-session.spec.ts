@@ -225,7 +225,11 @@ test('Resume dock preserves shared world links, can be dismissed, and clears aut
       await page.evaluate((key) => localStorage.getItem(key), ACTIVE_SESSION_STORAGE_KEY),
     ).toBeNull()
 
-    // Short remaining lifetime expires live while sitting on the store.
+    // Stop the clock across reload. A slow store startup can use up the entire
+    // remaining lifetime before the test gets a chance to observe the dock.
+    const now = Date.now()
+    await page.clock.install({ time: now })
+    await page.clock.pauseAt(now + 1000)
     await page.evaluate(
       ({ key, url }) => {
         const now = Date.now()
@@ -245,6 +249,9 @@ test('Resume dock preserves shared world links, can be dismissed, and clears aut
     await page.reload()
     await expect(page.getByRole('heading', { name: 'Iris Games' })).toBeVisible()
     await expect(dock).toBeVisible()
+    await page.clock.fastForward(799)
+    await expect(dock).toBeVisible()
+    await page.clock.fastForward(1)
     await expect(dock).toHaveCount(0, { timeout: 3000 })
     expect(
       await page.evaluate((key) => localStorage.getItem(key), ACTIVE_SESSION_STORAGE_KEY),

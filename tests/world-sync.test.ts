@@ -590,25 +590,29 @@ describe('sharded Iris-Drive-compatible Hashtree saves and Merkle diff sync', ()
     const combined = new Uint8Array(f1.length + f2.length)
     combined.set(f1, 0)
     combined.set(f2, f1.length)
-    hostIo.handleIoOut(combined.buffer, false)
-    // Wait for async world-tree handlers to enqueue both responses.
-    for (let i = 0; i < 40; i++) {
-      await new Promise((r) => setTimeout(r, 5))
-      const drained = hostIo.drainIoIn(64)
-      if (drained) {
-        const dv = new DataView(drained)
-        assert.equal(dv.getUint32(0, true), 10)
-        assert.equal(dv.getUint16(4, true), IO_STATUS_QUOTA)
-        assert.equal(dv.getUint32(8, true), 0)
-        assert.equal(dv.getUint32(12, true), 11)
-        assert.equal(dv.getUint16(16, true), IO_STATUS_NOT_FOUND)
-        break
+    // A drain consumes whatever is already queued. Both reads must have finished to
+    // test that a single drain can return the second response past the oversized one.
+    const waitForReads = async () => {
+      for (let i = 0; i < 40; i++) {
+        if (hostIo['inFlight'] === 0) return
+        await new Promise((r) => setTimeout(r, 5))
       }
-      if (i === 39) assert.fail('Timed out waiting for drained QUOTA + NOT_FOUND responses')
+      assert.equal(hostIo['inFlight'], 0, 'Timed out waiting for the world reads')
     }
+    hostIo.handleIoOut(combined.buffer, false)
+    await waitForReads()
+    const drained = hostIo.drainIoIn(64)
+    assert.ok(drained)
+    assert.equal(drained.byteLength, 24)
+    const dv = new DataView(drained)
+    assert.equal(dv.getUint32(0, true), 10)
+    assert.equal(dv.getUint16(4, true), IO_STATUS_QUOTA)
+    assert.equal(dv.getUint32(8, true), 0)
+    assert.equal(dv.getUint32(12, true), 11)
+    assert.equal(dv.getUint16(16, true), IO_STATUS_NOT_FOUND)
     // Reset clears queued responses cleanly.
     hostIo.handleIoOut(f2.buffer.slice(0), false)
-    await new Promise((r) => setTimeout(r, 15))
+    await waitForReads()
     hostIo.reset()
     assert.equal(hostIo.drainIoIn(64), undefined)
     hostIo.dispose()
