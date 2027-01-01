@@ -35,6 +35,20 @@ import { Bc7Compressor } from './bc7.js'
 import { IndirectCuller, MAX_INDIRECT_GROUPS_PER_FRAME } from './indirect.js'
 import { RES_MODE_NATIVE, RenderScale } from './scale.ts'
 
+// A lean material may be a separate reduced module. Prefer the same module. For the
+// alternate solid entry, a unique full implementation can also stand in across modules:
+// the ordinary world fragment may interpret the same vertex data as a different material.
+function materialFallback(specs, spec) {
+  if (!spec.lean) return -1
+  const matches = (s) =>
+    !s.lean && s.stage === spec.stage && s.fragment === spec.fragment &&
+    Boolean(s.tangent) === Boolean(spec.tangent) && (s.vertex || 'vertex') === (spec.vertex || 'vertex')
+  const same = specs.findIndex((s) => matches(s) && s.wgsl === spec.wgsl)
+  if (same >= 0 || spec.stage !== 'solid' || spec.fragment !== 'altSolidFragment') return same
+  const full = specs.findIndex(matches)
+  return full === specs.findLastIndex(matches) ? full : -1
+}
+
 const hdr = 'rgba16float'
 const depthFormat = 'depth24plus'
 const format = 'rgba8unorm'
@@ -313,7 +327,7 @@ export class Studio {
     this.warmup = Promise.resolve()
     this.onBgError = null
     this.matSpecs = Array.isArray(shaders.materials) ? shaders.materials : []
-    this.matPipes = this.matSpecs.map(() => ({ base: null, skin: null }))
+    this.matPipes = this.matSpecs.map((spec) => ({ base: null, skin: null, fallback: materialFallback(this.matSpecs, spec) }))
     this.hasTierVariants = Boolean(shaders.tierVariants || this.matSpecs.some((m) => m.tierVariants))
     this.hasBc = device.features.has('texture-compression-bc')
     this.hasAstc = device.features.has('texture-compression-astc')
@@ -1004,27 +1018,34 @@ export class Studio {
         true,
       )
     }
+    // Named cutouts route straight to the cutout list. Until both passes exist the
+    // entire list disappears, so include its shared fallback in the first frame.
+    const namedCutouts = this.matSpecs.some((s) => s.stage === 'cutout')
+    const queueCutout = (desc, weight, assign) =>
+      namedCutouts ? queuePipe(desc, weight, assign) : queueBg(desc, assign)
     if (useCutoutPrepass) {
-      queueBg(
+      queueCutout(
         {
           layout,
           vertex: { ...vertex, module: prepassCutMod },
           fragment: { module: prepassCutMod, entryPoint: 'cutoutPrepassFragment', targets: [] },
           depthStencil: prepassDepth,
         },
+        0.5,
         (p) => {
           this.cutoutPrepass = p
         },
       )
     }
     if (this.shaders.cutoutSolid) {
-      queueBg(
+      queueCutout(
         regTier('solidCutout', {
           layout,
           vertex,
           fragment: { module, entryPoint: 'cutoutSolidFragment', targets: solidTargets },
           depthStencil: cutoutDepthStencil,
         }),
+        2 + 1.5 * worldScale,
         assignTier('solidCutout', (p) => {
           this.solidCutout = p
         }),
@@ -2820,21 +2841,9 @@ export class Studio {
       ? this.matPipes.map((mp, idx) => {
           const inUse = (usedMatMask & (1 << idx)) !== 0
           let base = mp.base ? this.tierPipe(`mat:${idx}`, tier, mp.base, inUse, allowTierCompile) : null
-          if (!base && this.matSpecs[idx]?.lean) {
-            const spec = this.matSpecs[idx]
-            const fbIdx = this.matSpecs.findIndex(
-              (s, j) =>
-                j !== idx &&
-                !s.lean &&
-                s.fragment === spec.fragment &&
-                s.stage === spec.stage &&
-                s.tangent === spec.tangent &&
-                s.wgsl === spec.wgsl &&
-                s.vertex === spec.vertex,
-            )
-            if (fbIdx >= 0 && this.matPipes[fbIdx]?.base) {
-              base = this.tierPipe(`mat:${fbIdx}`, tier, this.matPipes[fbIdx].base, inUse, allowTierCompile)
-            }
+          if (!base && mp.fallback >= 0) {
+            const full = this.matPipes[mp.fallback].base
+            if (full) base = this.tierPipe(`mat:${mp.fallback}`, tier, full, inUse, allowTierCompile)
           }
           return {
             base,

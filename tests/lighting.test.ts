@@ -1267,6 +1267,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
   }
   const pendingResolvers: Array<{ entry: string; resolve: (p: unknown) => void; reject: (err: Error) => void }> = []
+  const bound: string[] = []
   let encoderCount = 0
   let submitCount = 0
   let glUploads = 0
@@ -1304,7 +1305,7 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
       encoderCount++
       return {
         beginRenderPass: () => ({
-          setPipeline() {},
+          setPipeline(p: { entry: string }) { bound.push(p.entry) },
           setBindGroup() {},
           setViewport() {},
           setVertexBuffer() {},
@@ -1581,6 +1582,44 @@ test('WebGPU Studio compiles pipelines concurrently with createRenderPipelineAsy
     assert.ok(again.studio.meshes.has(77), 'the new device gets the shapes that were sent before the loss')
     assert.deepEqual([...again.studio.stagedBitmaps.keys()].sort((a, b) => a - b), [1, 2, 3, 40])
     renderer.dispose()
+
+    // Hold all background compilations. Dedicated lean modules can have different WGSL
+    // from the full variant, and the default opaque shader cannot decode terrain attributes.
+    pendingResolvers.length = 0
+    fakePreview.dataset = {}
+    const Named = gameRenderer({
+      world: 'world', lens: 'lens', reflection: false, localShadow: false, field: false, cutoutShadow: false,
+      skinning: false, auxTexture: false, gbuffer: false, postScene: false, lights: false,
+      lampShadow: false, temporal: false, giHalf: false, lampCull: false, cutoutSolid: true, cutoutPrepass: true,
+      materials: [
+        { name: 'terrain', stage: 'solid', fragment: 'altSolidFragment', wgsl: 'full' },
+        { name: 'terrainLean', stage: 'solid', fragment: 'altSolidFragment', wgsl: 'small', lean: true },
+        { name: 'foliage', stage: 'cutout', fragment: 'cutoutSolidFragment', wgsl: 'leaves', lean: true },
+      ],
+    })
+    const named = new Named(fakeGlCanvas, fakeHudCanvas)
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    for (const item of pendingResolvers.splice(0)) item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry })
+    await named.ready
+    const boot = (named as unknown as { studio: typeof solidBeforeWarmup }).studio
+    boot.mesh({ meshId: 7, op: 1, texId: 0, flags: 0, vertexCount: 3, indexCount: 0, vertices: new ArrayBuffer(3 * 36), indices: null })
+    const draws = new Uint32Array(40)
+    draws.set([7, 2 << 16, 0xffffffff])
+    draws.set([7, 3 << 16, 0xffffffff], 20)
+    const scene = { viewProj: new Float32Array(16), cameraPos: new Float32Array(3), uniforms: new Uint8Array(64) }
+    bound.length = 0
+    assert.ok(boot.render(scene, draws.buffer, 2, 640, 360))
+    assert.ok(bound.includes('altSolidFragment'), 'terrain must use its full shader during warmup')
+    assert.ok(bound.includes('cutoutPrepassFragment') && bound.includes('cutoutSolidFragment'), 'foliage needs depth and colour on the first frame')
+    const warming = pendingResolvers.splice(0)
+    assert.ok(warming.some((item) => item.entry === 'altSolidFragment'), 'specializations stay off the startup path')
+    for (const item of warming) item.resolve({ getBindGroupLayout: () => ({}), entry: item.entry + 'Lean' })
+    await Promise.resolve()
+    await Promise.resolve()
+    bound.length = 0
+    assert.ok(boot.render(scene, draws.buffer, 2, 640, 360))
+    assert.ok(bound.includes('altSolidFragmentLean') && bound.includes('cutoutSolidFragmentLean'))
+    named.dispose()
 
     // Rejected async pipeline falls back cleanly to WebGL2 without rejecting renderer.ready.
     throwOnCopyExternal = false
