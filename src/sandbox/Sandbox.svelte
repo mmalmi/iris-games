@@ -832,6 +832,10 @@
   let wantsTextInput = false
   let imeInput: HTMLInputElement | undefined
   let textInputQueue = ''
+  let pendingTextQueue = ''
+  let pendingClickText = ''
+  let awaitingTextTransition = false
+  let sawClickBeforeStep = false
   let textInputFlags = 0
   let textComposing = false
   const textInputEncoder = new TextEncoder()
@@ -3747,6 +3751,11 @@
           for (const action of touchHeld) touchAction(action, false)
         }
         const nextTextInput = Boolean(frame.stepFlags & STEP_TEXT_INPUT)
+        if (nextTextInput && !wantsTextInput && pendingTextQueue) {
+          textInputQueue += pendingTextQueue
+        }
+        pendingTextQueue = ''
+        awaitingTextTransition = false
         if (nextTextInput !== wantsTextInput) {
           wantsTextInput = nextTextInput
           if (wantsTextInput) {
@@ -3756,6 +3765,8 @@
             }
           } else {
             textInputQueue = ''
+            pendingClickText = ''
+            sawClickBeforeStep = false
             textInputFlags = 0
             textComposing = false
             if (document.activeElement === imeInput) imeInput?.blur()
@@ -4500,6 +4511,20 @@
       }
       if (e.ctrlKey || e.metaKey) return
       if (isImeTarget) return
+    } else if (
+      !e.repeat &&
+      !isImeTarget &&
+      !textComposing &&
+      e.key.length === 1 &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey
+    ) {
+      if (sawClickBeforeStep) {
+        pendingClickText += e.key
+      } else if (awaitingTextTransition) {
+        pendingTextQueue += e.key
+      }
     }
     // Leave game bindings and text input in pointer-lock games' menus alone.
     if (
@@ -4587,6 +4612,10 @@
     if (bit) {
       mouseHeld |= bit
       mousePressed |= bit << 8
+      if (bit === 1 && !wantsTextInput) {
+        pendingClickText = ''
+        sawClickBeforeStep = true
+      }
     }
   }
 
@@ -5251,6 +5280,15 @@
             const ioIn = hostIo && runtime.ioInCap > 0 ? hostIo.drainIoIn(runtime.ioInCap) : undefined
             missedRaf = false
             if (!skipVisual) missedGpu = false
+            if (!wantsTextInput) {
+              pendingTextQueue = sawClickBeforeStep ? pendingClickText : ''
+              pendingClickText = ''
+              sawClickBeforeStep = false
+              awaitingTextTransition = Boolean(
+                !blocked &&
+                (inputPacket.keysPressedLo || inputPacket.keysPressedHi || (inputPacket.mouseButtons & (1 << 8))),
+              )
+            }
             runtime.step(dt, inputPacket, inbox, ioIn)
           }
         }

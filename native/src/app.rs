@@ -165,6 +165,7 @@ impl LoadControl {
 }
 #[cfg(test)]
 mod lan_test;
+mod external_storage;
 mod lazy;
 mod profiles;
 mod roots;
@@ -228,6 +229,20 @@ impl GamePermissions {
             | (u32::from(self.storage_read) << 1)
             | (u32::from(self.storage_write) << 2)
     }
+}
+
+fn external_storage_root(lazy_root: Option<&Path>, saves_dir: &Path) -> PathBuf {
+    if let Some(root) = lazy_root {
+        return root.to_path_buf();
+    }
+    if saves_dir
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("saves"))
+        && let Some(parent) = saves_dir.parent()
+    {
+        return parent.to_path_buf();
+    }
+    saves_dir.to_path_buf()
 }
 
 fn push_io_response(
@@ -492,6 +507,7 @@ pub struct Player {
     saves_dir: PathBuf,
     lazy_assets: LazyAssets,
     loader: lazy::Loader,
+    external_storage: external_storage::ExternalStorage,
     image_decoder: lazy::ImageDecoder,
     extra_storage: BTreeMap<[u8; 32], Vec<u8>>,
     extra_storage_bytes: usize,
@@ -733,6 +749,7 @@ impl Player {
             saves_dir: saves.to_path_buf(),
             lazy_assets: LazyAssets::default(),
             loader: lazy::Loader::default(),
+            external_storage: external_storage::ExternalStorage::default(),
             image_decoder: lazy::ImageDecoder::default(),
             extra_storage: BTreeMap::new(),
             extra_storage_bytes: 0,
@@ -1147,6 +1164,16 @@ impl Player {
                 ),
             }
         }
+        while let Some(reply) = self.external_storage.poll() {
+            push_io_response(
+                &mut responses,
+                cap,
+                reply.id,
+                reply.status,
+                reply.op,
+                &reply.data,
+            );
+        }
         while let Some(done) = self.image_decoder.poll() {
             match done.texture {
                 Ok(tex) => {
@@ -1417,11 +1444,9 @@ impl Player {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
                     }
-                    if !self.permissions.storage_read {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
-                        continue;
-                    }
+                    let key_len = payload.len() - if is_u64 { 44 } else { 40 };
                     let hash: [u8; 32] = payload[0..32].try_into().unwrap();
+                    let key = &payload[32..32 + key_len];
                     let (start_u64, read_len) = if is_u64 {
                         let tail = payload.len() - 12;
                         (
@@ -1437,21 +1462,45 @@ impl Player {
                                 as usize,
                         )
                     };
-                    if read_len == 0 || read_len > 240 * 1024 {
+                    if read_len == 0
+                        || read_len > 240 * 1024
+                        || (key_len == 33
+                            && !key.iter().all(|&b| b == 0)
+                            && !(1..=4).contains(&key[0]))
+                    {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_INVALID, op, &[]);
                         continue;
                     }
-                    let Some(bytes) = self.extra_storage.get(&hash) else {
-                        push_io_response(&mut responses, cap, req_id, IO_STATUS_NOT_FOUND, op, &[]);
+                    if !self.permissions.storage_read {
+                        push_io_response(&mut responses, cap, req_id, IO_STATUS_DENIED, op, &[]);
                         continue;
-                    };
-                    let slice = match usize::try_from(start_u64) {
-                        Ok(start) if start < bytes.len() => {
-                            &bytes[start..bytes.len().min(start.saturating_add(read_len))]
-                        }
-                        _ => &[],
-                    };
-                    push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, slice);
+                    }
+                    if let Some(bytes) = self.extra_storage.get(&hash) {
+                        let slice = match usize::try_from(start_u64) {
+                            Ok(start) if start < bytes.len() => {
+                                &bytes[start..bytes.len().min(start.saturating_add(read_len))]
+                            }
+                            _ => &[],
+                        };
+                        push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, slice);
+                        continue;
+                    }
+                    let root = external_storage_root(self.lazy_assets.root.as_deref(), &self.saves_dir);
+                    let queued = self.external_storage.request(
+                        root,
+                        self.lazy_assets.author,
+                        external_storage::Request {
+                            id: req_id,
+                            op,
+                            hash,
+                            key: key.to_vec(),
+                            offset: start_u64,
+                            len: read_len,
+                        },
+                    );
+                    if !queued {
+                        push_io_response(&mut responses, cap, req_id, IO_STATUS_ERROR, op, &[]);
+                    }
                 }
                 IO_OP_STORAGE_WRITE => {
                     if payload.is_empty() || payload.len() > 240 * 1024 {
@@ -1688,7 +1737,10 @@ impl Player {
             frame.textures = std::mem::take(&mut self.pending);
         }
         if !self.is_stepping()
-            && (!frame.io_out.is_empty() || self.loader.busy() || self.image_decoder.busy())
+            && (!frame.io_out.is_empty()
+                || self.loader.busy()
+                || self.external_storage.busy()
+                || self.image_decoder.busy())
         {
             let io_out = std::mem::take(&mut frame.io_out);
             self.handle_io_out(&io_out)?;
@@ -2072,6 +2124,86 @@ mod tests {
         assert_eq!(f4.scene[0], 11);
         assert_eq!(f4.scene[1] & 0xffff, IO_STATUS_OK as u32);
         assert_eq!(f4.scene[2], 32);
+        Ok(())
+    }
+
+    #[test]
+    fn host_io_reads_external_encrypted_hashtree_blocks() -> Result<()> {
+        let dir_node = hashtree_core::TreeNode::dir(vec![
+            hashtree_core::Link::new(hashtree_core::sha256(b"child"))
+                .with_name("p:helsinki:8689032:place:1")
+                .with_link_type(hashtree_core::LinkType::Blob),
+        ]);
+        let (dir_plain, _) = hashtree_core::encode_and_hash(&dir_node)?;
+        let (dir_cipher, legacy_key) =
+            hashtree_core::encrypt_object(&dir_plain, hashtree_core::EncryptionMode::LegacyChk)?;
+        let dir_hash = hashtree_core::sha256(&dir_cipher);
+
+        let mut req_payload = Vec::with_capacity(72);
+        req_payload.extend_from_slice(&dir_hash);
+        req_payload.extend_from_slice(legacy_key.as_bytes());
+        req_payload.extend_from_slice(&0u32.to_le_bytes());
+        req_payload.extend_from_slice(&(dir_plain.len() as u32).to_le_bytes());
+        let escaped: String = req_payload
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect();
+
+        let module = guest(
+            r#"(i32.store (i32.const 100) (i32.const 2048))
+               (i32.store (i32.const 104) (i32.const 512))
+               (i32.store (i32.const 112) (i32.const 2560))
+               (i32.store (i32.const 116) (i32.const 512))"#,
+            r#"(local $n i32)
+               (local.set $n (i32.add (i32.load (i32.const 1024)) (i32.const 1)))
+               (i32.store (i32.const 1024) (local.get $n))
+               (i32.store (i32.const 256) (i32.load (i32.const 2048)))
+               (i32.store (i32.const 260) (i32.load (i32.const 2052)))
+               (i32.store (i32.const 264) (i32.load (i32.const 2056)))
+               (i32.store (i32.const 268) (i32.load (i32.const 2060)))
+               (if (i32.eq (local.get $n) (i32.const 1))
+                 (then
+                   ;; IO_OP_STORAGE_READ reqId=42, op=3, len=72, payload at 2572 (pre-populated)
+                   (i32.store (i32.const 2560) (i32.const 42))
+                   (i32.store (i32.const 2564) (i32.const 3))
+                   (i32.store (i32.const 2568) (i32.const 72))
+                   (i32.store (i32.const 120) (i32.const 84))))"#,
+            &format!(r#"(data (i32.const 2572) "{escaped}")"#),
+        );
+
+        let root = tempfile::tempdir()?;
+        let saves = root.path().join("Saves");
+        std::fs::create_dir_all(&saves)?;
+        // Seed the encrypted block into Blocks/ so the test runs offline.
+        crate::store::write_cached_block_to(
+            &root.path().join("Blocks"),
+            dir_hash,
+            &dir_cipher,
+        );
+        std::fs::write(root.path().join("settings.json"), r#"{"disable_peers":true}"#)?;
+
+        let pkg = Package::from_files(BTreeMap::from([
+            (
+                "game.json".into(),
+                br#"{"engine":"wasm-v1","title":"ExtRead","objective":"Test"}"#.to_vec(),
+            ),
+            ("game.wasm".into(), module),
+        ]))?;
+        let mut player = Player::new(pkg, &saves, "")?;
+        let input = [0u8; 128];
+
+        let mut frame = player.step(&input, 16.0)?;
+        for _ in 0..400 {
+            if frame.scene[0] == 42 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            frame = player.step(&input, 16.0)?;
+        }
+        assert_eq!(frame.scene[0], 42);
+        assert_eq!(frame.scene[1] & 0xffff, IO_STATUS_OK as u32);
+        assert_eq!(frame.scene[2], dir_plain.len() as u32);
+        assert_eq!(frame.scene[3].to_le_bytes(), dir_plain[..4]);
         Ok(())
     }
 
