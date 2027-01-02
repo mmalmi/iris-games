@@ -191,8 +191,7 @@ impl Peers {
     }
 
     async fn bind(endpoint: Arc<FipsEndpoint>, cache: Option<Arc<FileEventBus>>) -> Result<Self> {
-        let shared = Arc::new(SharedBlocks::default());
-        let local = Arc::downgrade(&endpoint);
+        let shared = Arc::new(SharedBlocks::with_endpoint(&endpoint));
         let blobs = Arc::new(
             TcpBlobTransport::bind_advertised_route_with_config_and_policy(
                 endpoint.clone(),
@@ -200,16 +199,9 @@ impl Peers {
                 shared.clone(),
                 Default::default(),
                 -10,
-                Arc::new(move |peer| {
-                    local
-                        .upgrade()
-                        .and_then(|endpoint| endpoint.local_instance_advertisements().ok())
-                        .is_some_and(|peers| {
-                            peers
-                                .iter()
-                                .any(|a| a.pubkey_bytes() == peer.pubkey_bytes())
-                        })
-                }),
+                // Per-request `PeerClassifier` inside `SharedBlocks` restricts serving to
+                // verified same-machine and LAN transports (`PeerClass::LocalOrLan`).
+                Arc::new(|_| true),
             )
             .await?,
         );
@@ -272,14 +264,27 @@ impl SharedStorePeers {
     fn seed_public_blobs(&self, app_root: &Path) {
         let dir = app_root.join("Blocks");
         let public_hashes = blobs::load_public_blobs(app_root);
+        let mut disk_allowed = release::load_public_release_blocks(app_root);
         if !public_hashes.is_empty() {
             self.shared.enable();
-            for hash in public_hashes {
-                if let Some(bytes) = cached_block(&dir, hash, BLOCK_CACHE_MAX_ITEM) {
-                    self.shared.insert_verified(hash, &bytes);
+            for hash in &public_hashes {
+                if let Some(bytes) = cached_block(&dir, *hash, BLOCK_CACHE_MAX_ITEM) {
+                    self.shared.insert_verified(*hash, &bytes);
                 }
             }
+            disk_allowed.extend(public_hashes);
         }
+        if !disk_allowed.is_empty() {
+            self.shared.allow_disk_blocks(dir, disk_allowed);
+        }
+    }
+
+    pub(crate) fn allow_disk_blocks(
+        &self,
+        blocks_dir: PathBuf,
+        hashes: impl IntoIterator<Item = hashtree_core::Hash>,
+    ) {
+        self.shared.allow_disk_blocks(blocks_dir, hashes);
     }
 
     pub(crate) fn peer_route(&self, hits: Option<Arc<AtomicUsize>>) -> Option<Arc<dyn BlobRoute>> {
@@ -1584,5 +1589,149 @@ mod tests {
         let _ = guest_endpoint.shutdown().await;
         let _ = host_blobs.shutdown().await;
         let _ = host_endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn lan_store_peer_serves_indexed_public_blocks_and_refuses_unindexed_blocks() {
+        use fips_core::{
+            Config, FipsEndpoint, UdpConfig,
+            config::{PeerConfig, TransportInstances},
+        };
+        use hashtree_core::BlobRoute;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::time::{Duration, timeout};
+
+        // Store endpoint config enables automatic LAN discovery on the standard FIPS scope.
+        if std::env::var_os("IRIS_GAMES_TEST_LAN").is_none() {
+            let cfg = crate::net::store_endpoint_config();
+            assert!(cfg.node.discovery.lan.enabled);
+            assert_eq!(
+                cfg.node.discovery.lan.scope.as_deref(),
+                Some(hashtree_fips_transport::DEFAULT_FIPS_DISCOVERY_SCOPE)
+            );
+            assert!(cfg.node.discovery.local.enabled);
+        }
+
+        let loopback = || {
+            let mut cfg = Config::new();
+            cfg.node.control.enabled = false;
+            cfg.node.strict_client_only = true;
+            cfg.node.discovery.local.enabled = false;
+            cfg.node.discovery.lan.enabled = false;
+            cfg.node.discovery.nostr.enabled = false;
+            cfg.transports.udp = TransportInstances::Single(UdpConfig {
+                bind_addr: Some("127.0.0.1:0".into()),
+                public: Some(false),
+                accept_connections: Some(true),
+                advertise_on_nostr: Some(false),
+                ..Default::default()
+            });
+            cfg
+        };
+
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_blocks = host_dir.path().join("Blocks");
+        let public_payload = b"indexed-public-game-block-for-lan".to_vec();
+        let public_hash: [u8; 32] = Sha256::digest(&public_payload).into();
+        let private_payload = b"unindexed-private-save-block".to_vec();
+        let private_hash: [u8; 32] = Sha256::digest(&private_payload).into();
+        super::write_cached_block_to(&host_blocks, public_hash, &public_payload);
+        super::write_cached_block_to(&host_blocks, private_hash, &private_payload);
+
+        let host_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(loopback())
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let host_peers = super::Peers::bind(host_endpoint.clone(), None)
+            .await
+            .unwrap();
+        host_peers
+            .shared
+            .allow_disk_blocks(host_blocks, [public_hash]);
+
+        let mut guest_cfg = loopback();
+        let addr = host_endpoint.bound_udp_listen_addrs().await.unwrap()[0];
+        guest_cfg.peers.push(PeerConfig::for_peer_with_address(
+            host_endpoint.identity(),
+            "udp",
+            addr.to_string(),
+        ));
+        let guest_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(guest_cfg)
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let guest_peers = super::Peers::bind(guest_endpoint.clone(), None)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let connected = guest_endpoint
+                    .peers()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|p| p.connected);
+                if connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("LAN peer should connect over loopback UDP");
+
+        let guest_dir = tempfile::tempdir().unwrap();
+        let primary = Arc::new(super::routed::DiskBlockStore::new(
+            Some(guest_dir.path().join("Blocks")),
+            Arc::new(AtomicBool::new(false)),
+            super::BLOCK_CACHE_MAX_ITEM,
+            false,
+            None,
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let peer_route: Arc<dyn BlobRoute> = Arc::new(
+            super::routed::FipsPeersRoute::new(
+                guest_peers.endpoint.clone(),
+                guest_peers.blobs.clone(),
+                Some(hits.clone()),
+            )
+            .unwrap(),
+        );
+        let routed = super::routed::build_routed_store(
+            primary,
+            Some(peer_route),
+            &[],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        // Indexed public block is served over LAN UDP.
+        let got = super::routed::read_routed_block(&routed, public_hash, 1024)
+            .await
+            .unwrap();
+        assert_eq!(got, public_payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        // Unindexed block sitting in host's Blocks/ is refused.
+        assert!(
+            super::routed::read_routed_block(&routed, private_hash, 1024)
+                .await
+                .is_err()
+        );
+
+        drop(routed);
+        guest_peers.shutdown().await;
+        host_peers.shutdown().await;
     }
 }

@@ -62,11 +62,56 @@ impl Reader {
         let mut file = tempfile::NamedTempFile::new_in(folder)?;
         file.write_all(&serde_json::to_vec(&Release {
             head: head.clone(),
-            blocks,
+            blocks: blocks.clone(),
         })?)?;
         file.persist(path)?;
+        if let Some(shared) = super::shared_peers_if_running(root) {
+            shared.allow_disk_blocks(root.join("Blocks"), blocks);
+        }
         Ok(())
     }
+}
+
+/// Collect verified public Store release block hashes from `<root>/Discovery/Releases`
+/// for LAN / same-machine seeding (never includes private saves, links, or folder imports).
+pub(crate) fn load_public_release_blocks(root: &Path) -> HashSet<Hash> {
+    const MAX_RELEASE_FILES: usize = 32;
+    const MAX_TOTAL_BLOCKS: usize = 16_384;
+    let dir = root.join("Discovery").join("Releases");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    let mut out = HashSet::new();
+    for entry in entries.flatten().take(MAX_RELEASE_FILES) {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() || meta.len() > MAX_INDEX {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let mut raw = Vec::new();
+        if file.take(MAX_INDEX).read_to_end(&mut raw).is_err() {
+            continue;
+        }
+        let Ok(release) = serde_json::from_slice::<Release>(&raw) else {
+            continue;
+        };
+        if release.head.kind != Kind::from(32267)
+            || release.blocks.len() > MAX_BLOCKS
+            || release.head.verify().is_err()
+        {
+            continue;
+        }
+        for hash in release.blocks {
+            if out.len() >= MAX_TOTAL_BLOCKS {
+                return out;
+            }
+            out.insert(hash);
+        }
+    }
+    out
 }
 
 pub(crate) async fn serve(

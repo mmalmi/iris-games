@@ -892,14 +892,27 @@ pub(crate) async fn bind(identity: Identity, config: Config) -> Result<FipsEndpo
         .await?)
 }
 
+pub(crate) fn store_endpoint_config() -> Config {
+    let mut config = game_config();
+    #[cfg(test)]
+    let test_lan = std::env::var_os("IRIS_GAMES_TEST_LAN").is_some();
+    #[cfg(not(test))]
+    let test_lan = false;
+    if test_lan {
+        config.node.discovery.lan.enabled = false;
+        config.node.discovery.local.enabled = false;
+    } else {
+        // Automatically discover and connect over direct UDP to same-LAN Iris Games,
+        // Iris Drive, and Hashtree peers on the standard FIPS overlay scope.
+        config.node.discovery.lan.enabled = true;
+        config.node.discovery.lan.scope =
+            Some(hashtree_fips_transport::DEFAULT_FIPS_DISCOVERY_SCOPE.to_string());
+        config.node.discovery.local.enabled = true;
+    }
+    config
+}
+
 /// Store traffic uses a fresh identity separate from game invites.
 pub(crate) async fn store_endpoint() -> Result<FipsEndpoint> {
-    let mut config = game_config();
-    config.node.discovery.lan.enabled = false;
-    config.node.discovery.local.enabled = true;
-    #[cfg(test)]
-    if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
-        config.node.discovery.local.enabled = false;
-    }
-    bind(Identity::generate(), config).await
+    bind(Identity::generate(), store_endpoint_config()).await
 }
