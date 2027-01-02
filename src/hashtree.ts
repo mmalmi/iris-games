@@ -27,7 +27,11 @@ import {
   sniffRasterImageMime,
   type ParsedHtreePictureUrl,
 } from './htree-picture.ts'
-import { getBlossomServers, remoteBlock } from './pack.ts'
+import {
+  getBlossomServers,
+  getRoutedBlockStore,
+  getScopedBlobRouter,
+} from './pack.ts'
 import { isHexPubkey, sanitizePictureUrl } from './publisher-trust.ts'
 
 export {
@@ -644,34 +648,41 @@ export class HashtreeInstance {
       if (lookup.initial.length > 0) extraBlossomServers = lookup.initial
     }
 
-    const readStore: Store = {
-      async get(hash: Hash): Promise<Uint8Array | null> {
-        options?.signal?.throwIfAborted()
-        if (cache) {
-          const hit = await cache.get(hash).catch(() => null)
-          if (hit) return hit
-        }
-        try {
-          const sig = options?.signal ?? AbortSignal.timeout(15_000)
-          const fetched = await remoteBlock(hash, MAX_CACHE_BLOCK_BYTES, sig, undefined, {
-            extraBlossomServers,
-          })
-          if (fetched && cache && fetched.byteLength <= MAX_CACHE_BLOCK_BYTES) {
-            void (
-              'putVerified' in cache && typeof (cache as BoundedBlockStore).putVerified === 'function'
-                ? (cache as BoundedBlockStore).putVerified(hash, fetched)
-                : cache.put(hash, fetched)
-            ).catch(() => {})
+    const routed = getRoutedBlockStore()
+    const router = getScopedBlobRouter(extraBlossomServers)
+    const sig = options?.signal ?? AbortSignal.timeout(15_000)
+    const readStore: Store =
+      cache === routed.primary && !extraBlossomServers?.length && !options?.signal
+        ? routed
+        : {
+            async get(hash: Hash): Promise<Uint8Array | null> {
+              sig.throwIfAborted()
+              if (cache && cache !== routed.primary) {
+                const hit = await cache.get(hash).catch(() => null)
+                if (hit) return hit
+              }
+              try {
+                const fetched = await routed.read(hash, {
+                  signal: sig,
+                  maxBytes: MAX_CACHE_BLOCK_BYTES,
+                  router,
+                })
+                if (fetched && cache && cache !== routed.primary && fetched.byteLength <= MAX_CACHE_BLOCK_BYTES) {
+                  void (
+                    'putVerified' in cache && typeof (cache as BoundedBlockStore).putVerified === 'function'
+                      ? (cache as BoundedBlockStore).putVerified(hash, fetched)
+                      : cache.put(hash, fetched)
+                  ).catch(() => {})
+                }
+                return fetched
+              } catch {
+                return null
+              }
+            },
+            has: (hash: Hash) => (cache ? cache.has(hash) : Promise.resolve(false)),
+            put: async () => false,
+            delete: async () => false,
           }
-          return fetched
-        } catch {
-          return null
-        }
-      },
-      has: (hash: Hash) => (cache ? cache.has(hash) : Promise.resolve(false)),
-      put: async () => false,
-      delete: async () => false,
-    }
 
     const tree = new HashTree({ store: readStore })
     const data = await tree.readFile(cid, { maxBytes })

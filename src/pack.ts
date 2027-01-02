@@ -2,20 +2,19 @@ import {
   BLOB_NO_RESULT,
   BlossomBlobRoute,
   blobData,
-  hashEquals,
-  sha256,
   toHex,
   type BlobRoute,
   type Hash,
   type Store,
 } from '@hashtree/core'
+import { BlobRouter, RoutedStore } from '@hashtree/mesh'
 import { BlockDownloadError } from './launch-error.ts'
-import { BlobRouter } from '@hashtree/mesh'
-import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES } from './block-cache.ts'
+import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES, type BoundedBlockStore } from './block-cache.ts'
 import {
   DEFAULT_P2P_DIRECT_TIMEOUT_MS,
   DEFAULT_P2P_FALLBACK_HTL,
   DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
+  p2pActivity,
 } from './p2p-policy.ts'
 
 export type P2PBlockFetcher = (
@@ -76,6 +75,8 @@ export function getBlossomServers(): string[] {
 // when nothing arrives any more, and the whole read has a generous limit.
 const BLOSSOM_STALL_MS = 8_000
 const REMOTE_ROUTER_TIMEOUT_MS = 60_000
+const P2P_FALLBACK_BOOT_WAIT_MS = 2_500
+const MAX_CDN_STATUS_ENTRIES = 64
 
 const remoteRouter = new BlobRouter([], {
   id: 'iris-games-remote',
@@ -95,72 +96,89 @@ let configuredSessionFetcher: P2PBlockFetcher | null = null
 let cachedBlossomRoutes = new Map<string, BlossomBlobRoute>()
 const MAX_SCOPED_ROUTERS = 8
 const scopedRouters = new Map<string, BlobRouter>()
+const cdnStatuses = new Map<string, number>()
 
-// Retain the CDN result only while that block is in flight.
-const pendingReads = new Map<string, { readers: number; cdnStatus?: number }>()
+let sharedRoutedStore: RoutedStore | undefined
+let sharedRoutedPrimary: BoundedBlockStore | undefined
 
-// Neighbouring map tiles lie in the same 2 MiB block and are read at once. All who want a block at the same time
-// share one download, which ends early only when none of them waits any more.
-interface SharedRead {
-  readers: number
-  several: boolean
-  loaded: number
-  listeners: Set<(bytes: number) => void>
-  stop: AbortController
-  data: Promise<Uint8Array>
-}
-const sharedReads = new Map<string, SharedRead>()
-
-/** Fetch that fails once no data has arrived for `stallMs`, however long the whole answer takes. */
-export function fetchUntilStalled(fetchImpl: typeof fetch, stallMs = BLOSSOM_STALL_MS): typeof fetch {
-  return async (input, init) => {
-    const stalled = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const listen = () => {
-      clearTimeout(timer)
-      timer = setTimeout(() => stalled.abort(new DOMException('No data arrived', 'TimeoutError')), stallMs)
-    }
-    listen()
-    const signal = init?.signal ? AbortSignal.any([init.signal, stalled.signal]) : stalled.signal
-    let response: Response
-    try {
-      response = await fetchImpl(input, { ...init, signal })
-    } finally {
-      clearTimeout(timer)
-    }
-    if (!response.ok || !response.body) return response
-    const body = response.body.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        start: listen,
-        transform(chunk, controller) {
-          listen()
-          controller.enqueue(chunk)
-        },
-        flush: () => clearTimeout(timer),
-      }),
-    )
-    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
+function recordCdnStatus(hash: string, status: number | undefined): void {
+  cdnStatuses.delete(hash)
+  if (status === undefined) return
+  if (cdnStatuses.size >= MAX_CDN_STATUS_ENTRIES) {
+    const oldest = cdnStatuses.keys().next().value
+    if (oldest !== undefined) cdnStatuses.delete(oldest)
   }
+  cdnStatuses.set(hash, status)
 }
 
-// A suffix-less fallback can fail without an HTTP response. Preserve the actual .bin result.
-const fetchBlock = fetchUntilStalled((input, init) => fetch(input, init))
-const fetchCdnBlock: typeof fetch = async (input, init) => {
-  const response = await fetchBlock(input, init)
-  const hash = typeof input === 'string' && /\/([a-f0-9]{64})\.bin$/.exec(input)?.[1]
-  const pending = hash && pendingReads.get(hash)
-  if (pending) pending.cdnStatus = response.ok ? undefined : response.status
-  return response
-}
-
-function blossomRoute(server: string) {
+function blossomRoute(server: string): BlossomBlobRoute {
   return new BlossomBlobRoute(server, {
     tier: 0,
     timeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
-    fetch: server === 'https://cdn.iris.to' ? fetchCdnBlock : fetchBlock,
+    stallTimeoutMs: BLOSSOM_STALL_MS,
+    maxAttempts: 3,
     // Browsers remember a 404 for hours, also from before a block was uploaded.
     retry404Reload: true,
+    logger:
+      server === 'https://cdn.iris.to'
+        ? (entry) => {
+            if (entry.operation !== 'get') return
+            if (entry.success) {
+              recordCdnStatus(entry.hash, undefined)
+              return
+            }
+            const code = entry.error && /^\d{3}$/.test(entry.error) ? Number(entry.error) : undefined
+            if (code !== undefined) recordCdnStatus(entry.hash, code)
+          }
+        : undefined,
   })
+}
+
+async function ensureBrowserP2PFetcher(signal: AbortSignal): Promise<P2PBlockFetcher | null> {
+  if (p2pBlockFetcher) return p2pBlockFetcher
+  if (typeof window === 'undefined' || !p2pActivity.getBudget().enabled || signal.aborted) {
+    return null
+  }
+  try {
+    const { ensureP2PMesh } = await import('./p2p-mesh.ts')
+    const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(P2P_FALLBACK_BOOT_WAIT_MS)])
+    await Promise.race([
+      ensureP2PMesh(),
+      new Promise<null>((resolve) => {
+        if (waitSignal.aborted) resolve(null)
+        else waitSignal.addEventListener('abort', () => resolve(null), { once: true })
+      }),
+    ])
+  } catch {
+    return null
+  }
+  return p2pBlockFetcher
+}
+
+function makeP2PRoute(
+  id: string,
+  fetcher: P2PBlockFetcher | null,
+  htl: number,
+  timeoutMs: number,
+  tier: number,
+  lazyStart = false,
+): BlobRoute {
+  return {
+    id,
+    groupId: tier === 0 ? 'p2p' : id,
+    tier,
+    async read(request, context) {
+      const limit = context?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
+      const signal = context?.signal ?? new AbortController().signal
+      const activeFetcher = fetcher ?? (lazyStart ? await ensureBrowserP2PFetcher(signal) : null)
+      if (!activeFetcher || signal.aborted) return BLOB_NO_RESULT
+      const data = await activeFetcher(request.hash, limit, signal, { htl, timeoutMs })
+      if (!data || data.byteLength <= 0 || data.byteLength > limit) {
+        return BLOB_NO_RESULT
+      }
+      return blobData(data)
+    },
+  }
 }
 
 function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
@@ -179,9 +197,16 @@ function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
     routes.push(route)
   }
 
-  if (fetcher) {
+  if (fetcher || typeof window !== 'undefined') {
     routes.push(
-      makeP2PRoute('p2p-fallback', fetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 1),
+      makeP2PRoute(
+        'p2p-fallback',
+        fetcher,
+        DEFAULT_P2P_FALLBACK_HTL,
+        DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
+        1,
+        fetcher === null,
+      ),
     )
   }
   // Players of the session hold what no server has. For everything else, leave their lines to the game.
@@ -190,29 +215,6 @@ function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
   }
 
   return routes
-}
-
-function makeP2PRoute(
-  id: string,
-  fetcher: P2PBlockFetcher,
-  htl: number,
-  timeoutMs: number,
-  tier: number,
-): BlobRoute {
-  return {
-    id,
-    groupId: tier === 0 ? 'p2p' : id,
-    tier,
-    async read(request, context) {
-      const limit = context?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
-      const signal = context?.signal ?? new AbortController().signal
-      const data = await fetcher(request.hash, limit, signal, { htl, timeoutMs })
-      if (!data || data.byteLength <= 0 || data.byteLength > limit) {
-        return BLOB_NO_RESULT
-      }
-      return blobData(data)
-    },
-  }
 }
 
 function syncRemoteRouter(resetLearned = false): void {
@@ -230,6 +232,7 @@ function syncRemoteRouter(resetLearned = false): void {
   if (resetLearned) {
     cachedBlossomRoutes = new Map()
     scopedRouters.clear()
+    cdnStatuses.clear()
   }
 
   const nextBlossom = new Map<string, BlossomBlobRoute>()
@@ -248,7 +251,7 @@ function syncRemoteRouter(resetLearned = false): void {
   configuredSessionFetcher = sessionBlockFetcher
 }
 
-function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
+export function getScopedBlobRouter(extraBlossomServers?: readonly string[]): BlobRouter {
   syncRemoteRouter()
   if (!extraBlossomServers || extraBlossomServers.length === 0) {
     return remoteRouter
@@ -266,7 +269,7 @@ function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
     return existing
   }
   const router = new BlobRouter(buildRoutesForServers(merged), {
-    id: 'iris-games-scoped',
+    id: `iris-games-scoped:${key}`,
     requestTimeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
     maxRoutes: 20,
     maxRouteAttempts: 20,
@@ -281,6 +284,27 @@ function getScopedRouter(extraBlossomServers?: readonly string[]): BlobRouter {
   }
   scopedRouters.set(key, router)
   return router
+}
+
+/**
+ * Shared Hashtree `RoutedStore` combining the local verified block cache with the adaptive
+ * multi-adapter `BlobRouter` (1-hop P2P, Blossom mirrors, bounded `htl=2` P2P fallback, and
+ * active session peers) with in-flight coalescing.
+ */
+export function getRoutedBlockStore(): RoutedStore {
+  syncRemoteRouter()
+  const primary = getSharedBlockCache()
+  if (!sharedRoutedStore || sharedRoutedPrimary !== primary) {
+    sharedRoutedPrimary = primary
+    sharedRoutedStore = new RoutedStore({
+      primary,
+      router: remoteRouter,
+      maxCacheBytes: MAX_CACHE_BLOCK_BYTES,
+      requestTimeoutMs: REMOTE_ROUTER_TIMEOUT_MS,
+      attemptBudget: 20,
+    })
+  }
+  return sharedRoutedStore
 }
 
 export function registerP2PBlockFetcher(fetcher: P2PBlockFetcher | null): void {
@@ -302,45 +326,6 @@ export function setBlossomServersOverride(servers: readonly string[] | undefined
   syncRemoteRouter(true)
 }
 
-// Game packages use bounded, hash-verified remote blocks.
-export async function checkedBlock(
-  response: Response,
-  hash: Hash,
-  limit: number,
-  onChunk?: (bytes: number) => void,
-) {
-  if (!response.ok || !response.body) {
-    await response.body?.cancel()
-    throw Error('Missing block')
-  }
-  const reader = response.body.getReader()
-  const buffer = new Uint8Array(limit)
-  let length = 0
-  try {
-    for (;;) {
-      const { value, done } = await reader.read()
-      if (done) break
-      if (value.length > limit - length) throw Error('Oversized block')
-      buffer.set(value, length)
-      length += value.length
-      onChunk?.(value.length)
-    }
-  } finally {
-    await reader.cancel()
-  }
-  const data = buffer.subarray(0, length)
-  if (!hashEquals(await sha256(data), hash)) throw Error('Block failed verification')
-  return data
-}
-
-/**
- * Fetch a hash-verified Hashtree block by hash:
- * 1. Local bounded verified cache (RAM + IndexedDB LRU)
- * 2. Adaptive `@hashtree/mesh` `BlobRouter` over tier-0 sources (1-hop P2P + Blossom mirrors via
- *    `@hashtree/core` `BlossomBlobRoute`) with ETB-v3 source ranking and adaptive hedging
- * 3. Tier-1 bounded P2P fallback (`htl=2`) and the players of the current session, strictly after all
- *    tier-0 sources finish without data
- */
 export interface RemoteBlockOptions {
   /** Scoped read-only author BUD-03 Blossom servers for this fetch only (never persisted globally). */
   extraBlossomServers?: readonly string[]
@@ -359,114 +344,43 @@ function formatDownloadFailure(extraBlossomServers?: readonly string[]): string 
   return `Game download failed (Blossom servers tried: ${hosts.join(', ')}).`
 }
 
+/**
+ * Fetch a hash-verified Hashtree block through the shared `RoutedStore`
+ * (local verified cache -> 1-hop P2P + Blossom mirrors -> bounded `htl=2` P2P + session peers).
+ */
 export async function remoteBlock(
   hash: Uint8Array,
   limit: number,
   signal: AbortSignal,
   onChunk?: (bytes: number) => void,
   options?: RemoteBlockOptions,
-) {
-  signal.throwIfAborted()
-  const cache = getSharedBlockCache()
-  try {
-    const cached = await cache.get(hash)
-    if (cached && cached.byteLength > 0 && cached.byteLength <= limit) {
-      onChunk?.(cached.byteLength)
-      return cached
-    }
-  } catch {
-    /* Cache read is best-effort. */
-  }
-
-  signal.throwIfAborted()
-  const id = [toHex(hash), limit, ...(options?.extraBlossomServers ?? [])].join(' ')
-  let read = sharedReads.get(id)
-  if (read) read.several = true
-  else {
-    const listeners = new Set<(bytes: number) => void>()
-    const stop = new AbortController()
-    const started: SharedRead = {
-      readers: 0,
-      several: false,
-      loaded: 0,
-      listeners,
-      stop,
-      data: download(hash, limit, stop.signal, (bytes) => {
-        started.loaded += bytes
-        for (const heard of listeners) heard(bytes)
-      }, options).finally(() => {
-        if (sharedReads.get(id) === started) sharedReads.delete(id)
-      }),
-    }
-    // Whoever leaves early no longer hears how it ends.
-    started.data.catch(() => {})
-    sharedReads.set(id, (read = started))
-  }
-  const shared = read
-  shared.readers++
-  if (onChunk) {
-    if (shared.loaded > 0) onChunk(shared.loaded)
-    shared.listeners.add(onChunk)
-  }
-  let leave: (() => void) | undefined
-  try {
-    const left = new Promise<never>((_, reject) => {
-      leave = () => reject(signal.reason)
-      signal.addEventListener('abort', leave, { once: true })
-    })
-    const data = await Promise.race([shared.data, left])
-    // A reader may hand its bytes on to a worker, which takes them away from here.
-    return shared.several ? data.slice() : data
-  } finally {
-    if (leave) signal.removeEventListener('abort', leave)
-    if (onChunk) shared.listeners.delete(onChunk)
-    if (--shared.readers === 0) {
-      if (sharedReads.get(id) === shared) sharedReads.delete(id)
-      shared.stop.abort(new DOMException('Nobody waits for this block', 'AbortError'))
-    }
-  }
-}
-
-async function download(
-  hash: Uint8Array,
-  limit: number,
-  signal: AbortSignal,
-  onChunk: (bytes: number) => void,
-  options?: RemoteBlockOptions,
 ): Promise<Uint8Array> {
-  const router = getScopedRouter(options?.extraBlossomServers)
-
+  signal.throwIfAborted()
+  const store = getRoutedBlockStore()
+  const router = getScopedBlobRouter(options?.extraBlossomServers)
   const key = toHex(hash)
-  const pending = pendingReads.get(key) ?? { readers: 0 }
-  pending.readers++
-  pendingReads.set(key, pending)
-  let result: { data: Uint8Array; routeId: string } | null = null
+  const triedServers = normalizeBlossomUrls([...getBlossomServers(), ...(options?.extraBlossomServers ?? [])])
+
+  let data: Uint8Array | null = null
   try {
-    result = await router.getDetailed(hash as Hash, {
+    data = await store.read(hash as Hash, {
+      signal,
       maxBytes: limit,
       expectedBytes: Math.min(limit, MAX_CACHE_BLOCK_BYTES),
       onChunk,
-      context: {
-        signal,
-        deadlineMs: Date.now() + REMOTE_ROUTER_TIMEOUT_MS,
-        attemptBudget: 20,
-      },
+      router,
     })
   } catch {
     signal.throwIfAborted()
-  } finally {
-    if (--pending.readers === 0) pendingReads.delete(key)
   }
 
   signal.throwIfAborted()
-  if (result && result.data.byteLength > 0 && result.data.byteLength <= limit) {
-    if (result.data.byteLength <= MAX_CACHE_BLOCK_BYTES) {
-      void getSharedBlockCache().putVerified(hash, result.data).catch(() => {})
-    }
-    return result.data
+  if (data && data.byteLength > 0 && data.byteLength <= limit) {
+    return data
   }
 
-  throw new BlockDownloadError(formatDownloadFailure(options?.extraBlossomServers), key, pending.cdnStatus)
+  const cdnStatus = triedServers.includes('https://cdn.iris.to') ? cdnStatuses.get(key) : undefined
+  throw new BlockDownloadError(formatDownloadFailure(options?.extraBlossomServers), key, cdnStatus)
 }
 
 /** Read-only Store adapter checking local cache and direct 1-hop P2P peers (without Blossom HTTP). */

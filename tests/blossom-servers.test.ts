@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import http from 'node:http'
-import { sha256 } from '@hashtree/core'
+import { BlossomBlobRoute, createBlobRequest, sha256, type Hash } from '@hashtree/core'
 import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools/pure'
 import {
   getDiscoverNostrBlossomServers,
@@ -14,7 +14,7 @@ import {
   setDiscoverNostrBlossomServers,
 } from '../src/blossom-servers.ts'
 import { BlockDownloadError, launchError } from '../src/launch-error.ts'
-import { fetchUntilStalled, remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
+import { getRoutedBlockStore, remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
 import { uploadProfilePicture } from '../src/profile-editor.ts'
 
 test('BUD-03 kind 10063 discovery merges own write servers, handles replaceable removal, opt-out, and trust filter', async () => {
@@ -303,54 +303,87 @@ test('uploadProfilePicture fans out non-blockingly across multiple Blossom serve
   ])
 })
 
-test('a slow server is read to the end, and one that falls silent is given up', async (t) => {
-  // The clock moves only when told, so a busy computer cannot fail this.
-  t.mock.timers.enable({ apis: ['setTimeout'] })
-  const settle = () => new Promise((done) => setImmediate(done))
-  let body!: ReadableStreamDefaultController<Uint8Array>
-  const server: typeof fetch = (input, init) =>
-    new Promise((answer, fail) => {
-      const { signal } = init!
-      signal!.addEventListener('abort', () => fail(signal!.reason))
-      if (input === '/mute') return
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          body = controller
-          signal!.addEventListener('abort', () => controller.error(signal!.reason))
-        },
-      })
-      answer(new Response(stream))
-    })
-  const read = fetchUntilStalled(server, 150)
-  const whole = async (path: string, init?: RequestInit) => (await (await read(path, init)).arrayBuffer()).byteLength
-  const send = async (pieces: number) => {
-    for (let i = 0; i < pieces; i++) {
-      await settle()
-      t.mock.timers.tick(100)
-      body.enqueue(new Uint8Array(1000))
-      await settle()
+test('remoteBlock recovers from transient 503 via Hashtree BlossomBlobRoute and reads slow streams past stallTimeoutMs', async (t) => {
+  const payload = new Uint8Array(6000).map((_, i) => (i * 13) & 0xff)
+  const hash = (await sha256(payload)) as Hash
+  let attempts = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    attempts += 1
+    if (attempts === 1) {
+      return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
     }
+    return new Response(payload, { status: 200 })
+  })
+  setBlossomServersOverride(['https://cdn.iris.to'])
+  try {
+    const got = await remoteBlock(hash, 8192, new AbortController().signal)
+    assert.deepEqual(got, payload)
+    assert.equal(attempts, 2)
+    assert.equal(await getRoutedBlockStore().has(hash), true)
+  } finally {
+    setBlossomServersOverride(undefined)
   }
 
-  // This takes far longer than the silence that is allowed.
-  const slow = whole('/slow')
-  await send(8)
-  body.close()
-  assert.equal(await slow, 8000)
+  // Verify Hashtree's built-in BlossomBlobRoute stallTimeoutMs handles slow streams and aborts silent ones.
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const settle = () => new Promise((done) => setImmediate(done))
+  const chunks = Array.from({ length: 8 }, (_, i) => new Uint8Array(1000).fill(i + 1))
+  const full = new Uint8Array(8000)
+  chunks.forEach((chunk, i) => full.set(chunk, i * 1000))
+  const fullHash = (await sha256(full)) as Hash
 
-  const stops = assert.rejects(whole('/stops'), /No data arrived/)
-  await send(2)
+  let body!: ReadableStreamDefaultController<Uint8Array>
+  const makeServer = (mode: 'slow' | 'stops' | 'mute'): typeof fetch =>
+    (_input, init) =>
+      new Promise((answer, fail) => {
+        const { signal } = init!
+        signal!.addEventListener('abort', () => fail(signal!.reason), { once: true })
+        if (mode === 'mute') return
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller
+          },
+        })
+        answer(new Response(stream, { status: 200 }))
+      })
+
+  const slowRoute = new BlossomBlobRoute('https://slow.example.test', {
+    fetch: makeServer('slow'),
+    stallTimeoutMs: 150,
+    maxAttempts: 1,
+  })
+  const slow = slowRoute.read(createBlobRequest(fullHash))
+  for (const chunk of chunks) {
+    await settle()
+    t.mock.timers.tick(100)
+    body.enqueue(chunk)
+    await settle()
+  }
+  body.close()
+  const slowReply = await slow
+  assert.equal(slowReply.type, 'data')
+  assert.equal(slowReply.data.byteLength, 8000)
+
+  const stopsRoute = new BlossomBlobRoute('https://stops.example.test', {
+    fetch: makeServer('stops'),
+    stallTimeoutMs: 150,
+    maxAttempts: 1,
+  })
+  const stops = assert.rejects(stopsRoute.read(createBlobRequest(fullHash)), /stalled/i)
+  await settle()
+  t.mock.timers.tick(100)
+  body.enqueue(chunks[0]!)
+  await settle()
   t.mock.timers.tick(150)
   await stops
 
-  const mute = assert.rejects(whole('/mute'), /No data arrived/)
+  const muteRoute = new BlossomBlobRoute('https://mute.example.test', {
+    fetch: makeServer('mute'),
+    stallTimeoutMs: 150,
+    maxAttempts: 1,
+  })
+  const mute = assert.rejects(muteRoute.read(createBlobRequest(fullHash)), /stalled/i)
   await settle()
   t.mock.timers.tick(150)
   await mute
-
-  const caller = new AbortController()
-  const left = assert.rejects(whole('/slow', { signal: caller.signal }), /left the game/)
-  await send(1)
-  caller.abort(new Error('left the game'))
-  await left
 })

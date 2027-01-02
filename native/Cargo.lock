@@ -2039,6 +2039,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashtree-blossom"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e1993c6080ddadf403a5afa5652d372359d51eda9befacbf375b38523381cdd"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures",
+ "hashtree-core",
+ "hex",
+ "nostr",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "hashtree-core"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2075,6 +2096,18 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "hashtree-network"
+version = "0.4.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b188ab275be75bf112e4c77ad703cef8370b25adcae844842a317d2c4721cf5"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hashtree-core",
+ "tokio",
 ]
 
 [[package]]
@@ -2569,8 +2602,10 @@ dependencies = [
  "chacha20poly1305",
  "fontdue",
  "futures-util",
+ "hashtree-blossom",
  "hashtree-core",
  "hashtree-fips-transport",
+ "hashtree-network",
  "hashtree-updater",
  "hex",
  "hmac 0.12.1",

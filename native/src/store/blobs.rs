@@ -4,16 +4,15 @@
 //! servers like `upload.iris.to` accept the ciphertext blocks), persists verified blocks locally
 //! for P2P seeding, and decides which Blossom servers (if any) outbound writes mirror to.
 use super::{
-    BLOCK_CACHE_MAX_ITEM, MIRRORS, cached_block, sanitize_blossom_server_url,
-    select_latest_blossom_servers, write_cached_block_to,
+    BLOCK_CACHE_MAX_ITEM, MIRRORS, sanitize_blossom_server_url, select_latest_blossom_servers,
+    write_cached_block_to,
 };
 use crate::net::announce::query_social_lists;
 use anyhow::{Context, Result, bail, ensure};
-use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use hashtree_core::{
-    Cid, Hash, HashTree, HashTreeConfig, MemoryStore, NHashData, Store, StoreError, nhash_decode,
+    Cid, Hash, HashTree, HashTreeConfig, MemoryStore, NHashData, Store, nhash_decode,
     nhash_encode_full,
 };
 use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
@@ -23,10 +22,7 @@ use std::{
     collections::HashSet,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
 use url::Url;
@@ -738,123 +734,9 @@ pub async fn put_encrypted_file(
     })
 }
 
-struct HtreePictureReadStore {
-    blocks_dir: Option<PathBuf>,
-    servers: Vec<String>,
-    client: Option<reqwest::Client>,
-    remaining_budget: AtomicUsize,
-}
-
-#[async_trait]
-impl Store for HtreePictureReadStore {
-    async fn put(&self, _hash: Hash, _data: Vec<u8>) -> std::result::Result<bool, StoreError> {
-        Ok(false)
-    }
-
-    async fn get(&self, hash: &Hash) -> std::result::Result<Option<Vec<u8>>, StoreError> {
-        if let Some(dir) = &self.blocks_dir
-            && let Some(local) = cached_block(dir, *hash, BLOCK_CACHE_MAX_ITEM)
-        {
-            if self.consume_budget(local.len()).is_err() {
-                return Err(StoreError::Other("Avatar exceeds size budget".into()));
-            }
-            return Ok(Some(local));
-        }
-
-        let Some(client) = &self.client else {
-            return Ok(None);
-        };
-        if self.servers.is_empty() {
-            return Ok(None);
-        }
-
-        let hex_hash = hex::encode(hash);
-        for server in &self.servers {
-            let url = format!("{}/{hex_hash}", server.trim_end_matches('/'));
-            let Ok(mut resp) = client.get(&url).send().await else {
-                continue;
-            };
-            if !resp.status().is_success() {
-                continue;
-            }
-            if resp
-                .content_length()
-                .is_some_and(|len| len > BLOCK_CACHE_MAX_ITEM as u64)
-            {
-                continue;
-            }
-            let mut data = Vec::new();
-            let mut oversized = false;
-            let mut read_failed = false;
-            loop {
-                match resp.chunk().await {
-                    Ok(Some(chunk)) => {
-                        if data.len().saturating_add(chunk.len()) > BLOCK_CACHE_MAX_ITEM {
-                            oversized = true;
-                            break;
-                        }
-                        data.extend_from_slice(&chunk);
-                    }
-                    Ok(None) => break,
-                    Err(_) => {
-                        read_failed = true;
-                        break;
-                    }
-                }
-            }
-            if read_failed || oversized || data.is_empty() {
-                continue;
-            }
-            let digest: Hash = Sha256::digest(&data).into();
-            if digest != *hash {
-                continue;
-            }
-            if self.consume_budget(data.len()).is_err() {
-                return Err(StoreError::Other("Avatar exceeds size budget".into()));
-            }
-            if let Some(dir) = &self.blocks_dir {
-                write_cached_block_to(dir, *hash, &data);
-            }
-            return Ok(Some(data));
-        }
-        Ok(None)
-    }
-
-    async fn has(&self, hash: &Hash) -> std::result::Result<bool, StoreError> {
-        Ok(self
-            .blocks_dir
-            .as_ref()
-            .is_some_and(|dir| cached_block(dir, *hash, BLOCK_CACHE_MAX_ITEM).is_some()))
-    }
-
-    async fn delete(&self, _hash: &Hash) -> std::result::Result<bool, StoreError> {
-        Ok(false)
-    }
-}
-
-impl HtreePictureReadStore {
-    fn consume_budget(&self, len: usize) -> Result<()> {
-        let mut current = self.remaining_budget.load(Ordering::Relaxed);
-        loop {
-            if len > current {
-                bail!("budget exceeded");
-            }
-            match self.remaining_budget.compare_exchange_weak(
-                current,
-                current - len,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(next) => current = next,
-            }
-        }
-    }
-}
-
 /// Read and decrypt an `htree://nhash1…[/<filename>]` (or `nhash://…`) profile picture via
-/// local `<app_root>/Blocks` first, falling back to configured Blossom mirrors + optional
-/// author BUD-03 servers (respecting Blossom-free mode).
+/// Hashtree (`RoutedStore` + `HashTree`): checks local `<app_root>/Blocks` first, falling back to
+/// configured Blossom mirrors + optional author BUD-03 servers with retries and SHA-256 verification.
 pub async fn read_htree_picture_bytes(
     root: Option<&Path>,
     raw_url: &str,
@@ -863,60 +745,32 @@ pub async fn read_htree_picture_bytes(
 ) -> Option<Vec<u8>> {
     let (cid, _, _) = parse_htree_picture_url(raw_url)?;
     let blocks_dir = root.map(|r| r.join("Blocks"));
-    // Fast path: if root block is already cached locally and single-block, avoid network lookups.
-    let local_only_servers = blocks_dir
-        .as_ref()
-        .is_some_and(|dir| cached_block(dir, cid.hash, BLOCK_CACHE_MAX_ITEM).is_some());
-    let servers = if local_only_servers {
-        Vec::new()
-    } else {
-        resolve_read_blossom_servers(author).await
-    };
-    let client = if servers.is_empty() {
-        None
-    } else {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
-            .build()
-            .ok()
-    };
-    let store = Arc::new(HtreePictureReadStore {
-        blocks_dir: blocks_dir.clone(),
-        servers,
-        client,
-        remaining_budget: AtomicUsize::new(max_bytes.saturating_add(256 * 1024)),
-    });
-    let tree = HashTree::new(HashTreeConfig::new(store));
-    if let Ok(Some(bytes)) = tree.get(&cid, Some(max_bytes as u64)).await
-        && !bytes.is_empty()
-        && bytes.len() <= max_bytes
-    {
-        return Some(bytes);
-    }
+    let primary = Arc::new(super::routed::DiskBlockStore::new(
+        blocks_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        BLOCK_CACHE_MAX_ITEM,
+        false,
+        None,
+    ));
 
-    // If local root block was a multi-block tree missing a child block locally, retry with mirrors.
-    if local_only_servers {
-        let servers = resolve_read_blossom_servers(author).await;
-        if servers.is_empty() {
-            return None;
-        }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(12))
-            .build()
-            .ok()?;
-        let store = Arc::new(HtreePictureReadStore {
-            blocks_dir,
-            servers,
-            client: Some(client),
-            remaining_budget: AtomicUsize::new(max_bytes.saturating_add(256 * 1024)),
-        });
-        let tree = HashTree::new(HashTreeConfig::new(store));
-        let bytes = tree.get(&cid, Some(max_bytes as u64)).await.ok()??;
-        if !bytes.is_empty() && bytes.len() <= max_bytes {
+    // Fast path: if root block is already cached locally and single-block, avoid relay lookups.
+    if primary.read_local(cid.hash, BLOCK_CACHE_MAX_ITEM).is_some() {
+        let tree = HashTree::new(HashTreeConfig::new(primary.clone()));
+        if let Ok(Some(bytes)) = tree.get(&cid, Some(max_bytes as u64)).await
+            && !bytes.is_empty()
+            && bytes.len() <= max_bytes
+        {
             return Some(bytes);
         }
+    }
+
+    let servers = resolve_read_blossom_servers(author).await;
+    let store =
+        super::routed::build_routed_store(primary, None, &servers, Duration::from_secs(12)).ok()?;
+    let tree = HashTree::new(HashTreeConfig::new(store));
+    let bytes = tree.get(&cid, Some(max_bytes as u64)).await.ok()??;
+    if !bytes.is_empty() && bytes.len() <= max_bytes {
+        return Some(bytes);
     }
     None
 }

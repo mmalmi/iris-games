@@ -538,9 +538,7 @@ mod tests {
         assert_eq!(got.event.as_event(), &event);
         sub.close();
         for p in [client, server] {
-            p.pubsub.unwrap().shutdown().await;
-            p.blobs.shutdown().await.unwrap();
-            p.endpoint.shutdown().await.unwrap();
+            p.shutdown().await;
         }
         cache.close().await;
     }

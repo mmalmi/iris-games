@@ -5,15 +5,18 @@ pub mod blobs;
 mod events;
 pub(crate) use events::{game_address, game_like_target};
 pub(crate) mod release;
+pub(crate) mod routed;
 mod sharing;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use fips_core::FipsEndpoint;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use hashtree_core::MemoryStore;
+use hashtree_core::{BlobRoute, MemoryStore};
 use hashtree_fips_transport::TcpBlobTransport;
+use hashtree_network::RoutedStore;
 use nostr::{Event, Filter, Kind, PublicKey};
 use nostr_pubsub::FileEventBus;
 use nostr_pubsub_fips::{FipsPubsubClient, FipsPubsubClientOptions};
+use routed::{DiskBlockStore, FipsPeersRoute};
 use sha2::{Digest, Sha256};
 use sharing::SharedBlocks;
 use std::collections::HashSet;
@@ -48,22 +51,7 @@ pub(crate) fn relays(live: bool) -> impl Iterator<Item = &'static str> {
 const MIRRORS: [&str; 2] = ["https://cdn.iris.to", "https://blossom.primal.net"];
 const BLOSSOM_SERVER_LIST_KIND: u16 = 10063;
 const MAX_AUTHOR_BLOSSOM_SERVERS: usize = 6;
-const MIRROR_HEDGE_DELAY: Duration = Duration::from_millis(150);
-
-fn display_mirror_host(raw: &str) -> String {
-    if let Ok(parsed) = Url::parse(raw)
-        && let Some(host) = parsed.host_str()
-    {
-        return match parsed.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
-        };
-    }
-    raw.trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_string()
-}
+const BLOCK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn is_private_or_reserved_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
@@ -191,7 +179,7 @@ pub(crate) async fn public_feed(
 
 struct Peers {
     endpoint: Arc<FipsEndpoint>,
-    blobs: TcpBlobTransport,
+    blobs: Arc<TcpBlobTransport>,
     shared: Arc<SharedBlocks>,
     pubsub: Option<FipsPubsubClient>,
     lan: tokio::sync::OnceCell<bool>,
@@ -205,24 +193,26 @@ impl Peers {
     async fn bind(endpoint: Arc<FipsEndpoint>, cache: Option<Arc<FileEventBus>>) -> Result<Self> {
         let shared = Arc::new(SharedBlocks::default());
         let local = Arc::downgrade(&endpoint);
-        let blobs = TcpBlobTransport::bind_advertised_route_with_config_and_policy(
-            endpoint.clone(),
-            Arc::new(MemoryStore::new()),
-            shared.clone(),
-            Default::default(),
-            -10,
-            Arc::new(move |peer| {
-                local
-                    .upgrade()
-                    .and_then(|endpoint| endpoint.local_instance_advertisements().ok())
-                    .is_some_and(|peers| {
-                        peers
-                            .iter()
-                            .any(|a| a.pubkey_bytes() == peer.pubkey_bytes())
-                    })
-            }),
-        )
-        .await?;
+        let blobs = Arc::new(
+            TcpBlobTransport::bind_advertised_route_with_config_and_policy(
+                endpoint.clone(),
+                Arc::new(MemoryStore::new()),
+                shared.clone(),
+                Default::default(),
+                -10,
+                Arc::new(move |peer| {
+                    local
+                        .upgrade()
+                        .and_then(|endpoint| endpoint.local_instance_advertisements().ok())
+                        .is_some_and(|peers| {
+                            peers
+                                .iter()
+                                .any(|a| a.pubkey_bytes() == peer.pubkey_bytes())
+                        })
+                }),
+            )
+            .await?,
+        );
         let pubsub = public_feed(endpoint.clone(), 32, 8).await.ok();
         if let (Some(client), Some(cache)) = (&pubsub, cache) {
             client.set_replay_source(Some(cache))?;
@@ -235,6 +225,7 @@ impl Peers {
             lan: Default::default(),
         })
     }
+
     async fn connected_peers(&self) -> Vec<fips_core::PeerIdentity> {
         self.endpoint
             .peers()
@@ -247,17 +238,15 @@ impl Peers {
             .map(|p| p.identity)
             .collect()
     }
-    async fn fetch(&self, hash: [u8; 32], peers: Vec<fips_core::PeerIdentity>) -> Option<Vec<u8>> {
-        let mut queries = FuturesUnordered::new();
-        for identity in peers {
-            queries.push(self.blobs.fetch_from_peer(&hash, identity));
+
+    async fn shutdown(self) {
+        if let Some(client) = self.pubsub {
+            client.shutdown().await;
         }
-        while let Some(response) = queries.next().await {
-            if let Ok(Some(bytes)) = response {
-                return Some(bytes);
-            }
+        if let Ok(blobs) = Arc::try_unwrap(self.blobs) {
+            let _ = blobs.shutdown().await;
         }
-        None
+        let _ = self.endpoint.shutdown().await;
     }
 }
 
@@ -312,43 +301,41 @@ pub(crate) fn write_cached_block_to(dir: &Path, hash: [u8; 32], bytes: &[u8]) {
 
 pub struct Reader {
     peers: Option<Peers>,
+    peer_route: Option<Arc<dyn BlobRoute>>,
+    routed: Arc<RoutedStore<DiskBlockStore>>,
+    use_network: bool,
     cache: Option<Arc<FileEventBus>>,
     public_blocks: std::sync::Mutex<Option<HashSet<[u8; 32]>>>,
     blocks_dir: Option<PathBuf>,
-    wrote_block: AtomicBool,
-    http: reqwest::Client,
+    wrote_block: Arc<AtomicBool>,
     author_mirrors: RwLock<Vec<String>>,
     budget: AtomicU64,
-    pub hits: AtomicUsize,
+    pub hits: Arc<AtomicUsize>,
 }
 impl Reader {
     pub async fn new() -> Result<Self> {
-        Self::start(None, None, true).await
+        Self::start(None, None, true, true).await
     }
 
     pub async fn open(root: &Path, use_peers: bool) -> Result<Self> {
         // A locked or damaged optional cache must not break reading a game.
         let blocks_dir = root.parent().map(|parent| parent.join("Blocks"));
-        Self::start(events::open(root).await.ok(), blocks_dir, use_peers).await
+        Self::start(events::open(root).await.ok(), blocks_dir, use_peers, true).await
     }
 
     /// Open only the local verified Nostr event cache and Hashtree block store
     /// without starting FIPS peers or contacting any network endpoint.
     pub async fn open_cached(root: &Path) -> Result<Self> {
         let blocks_dir = root.parent().map(|parent| parent.join("Blocks"));
-        Self::start(events::open(root).await.ok(), blocks_dir, false).await
+        Self::start(events::open(root).await.ok(), blocks_dir, false, false).await
     }
 
     async fn start(
         cache: Option<Arc<FileEventBus>>,
         blocks_dir: Option<PathBuf>,
         use_peers: bool,
+        use_network: bool,
     ) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()?;
         let peers = if use_peers {
             timeout(Duration::from_millis(800), Peers::start(cache.clone()))
                 .await
@@ -371,17 +358,40 @@ impl Reader {
                 }
             }
         }
+        let wrote_block = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let peer_route: Option<Arc<dyn BlobRoute>> = peers.as_ref().and_then(|p| {
+            FipsPeersRoute::new(p.endpoint.clone(), p.blobs.clone(), Some(hits.clone()))
+                .ok()
+                .map(|r| Arc::new(r) as Arc<dyn BlobRoute>)
+        });
+        let primary = Arc::new(DiskBlockStore::new(
+            blocks_dir.clone(),
+            wrote_block.clone(),
+            routed::read_cache_limit(),
+            false,
+            None,
+        ));
+        let hosts = if use_network {
+            routed::default_blossom_read_hosts()
+        } else {
+            Vec::new()
+        };
+        let routed =
+            routed::build_routed_store(primary, peer_route.clone(), &hosts, BLOCK_READ_TIMEOUT)?;
         Ok(Self {
             peers,
+            peer_route,
+            routed,
+            use_network,
             cache,
             blocks_dir,
-            wrote_block: AtomicBool::new(false),
+            wrote_block,
             public_blocks: Default::default(),
-            http,
             author_mirrors: RwLock::new(Vec::new()),
             // One pinned read plus its catalog retry, including tree overhead.
             budget: AtomicU64::new(2 * (crate::package::MAX_TOTAL + 64 * 1024 * 1024)),
-            hits: AtomicUsize::new(0),
+            hits,
         })
     }
 
@@ -434,6 +444,7 @@ impl Reader {
         cached_block(dir, hash, limit)
     }
 
+    #[cfg(test)]
     fn write_cached_block(&self, hash: [u8; 32], bytes: &[u8]) {
         if let Some(dir) = self.blocks_dir.as_ref() {
             write_cached_block_to(dir, hash, bytes);
@@ -477,21 +488,28 @@ impl Reader {
     }
 
     pub async fn close(self) {
-        if self.wrote_block.load(Ordering::Relaxed)
-            && let Some(dir) = self.blocks_dir
+        let Self {
+            peers,
+            peer_route,
+            routed,
+            cache,
+            blocks_dir,
+            wrote_block,
+            ..
+        } = self;
+        drop(routed);
+        drop(peer_route);
+        if wrote_block.load(Ordering::Relaxed)
+            && let Some(dir) = blocks_dir
         {
             let _ = std::thread::Builder::new()
                 .name("games-cache-prune".into())
                 .spawn(move || Self::prune_block_cache(&dir));
         }
-        if let Some(p) = self.peers {
-            if let Some(client) = p.pubsub {
-                client.shutdown().await;
-            }
-            let _ = p.blobs.shutdown().await;
-            let _ = p.endpoint.shutdown().await;
+        if let Some(p) = peers {
+            p.shutdown().await;
         }
-        if let Some(cache) = self.cache {
+        if let Some(cache) = cache {
             cache.close().await;
         }
     }
@@ -506,138 +524,14 @@ impl Reader {
             peers.shared.enable();
         }
     }
-    /// Resolve and attach the opened game author's BUD-03 kind 10063 read-only Blossom servers
-    /// for this reader session (reusing the FileEventBus cache, relays, and P2P).
-    pub async fn load_author_blossom_servers(&self, author: PublicKey) {
-        let filter = Filter::new()
-            .kind(Kind::from(BLOSSOM_SERVER_LIST_KIND))
-            .author(author)
-            .limit(1);
-        let events = timeout(Duration::from_millis(500), self.query(filter))
-            .await
-            .unwrap_or_default();
-        let servers = select_latest_blossom_servers(&events, author);
-        let mut guard = self.author_mirrors.write().await;
-        *guard = servers;
-    }
 
-    async fn fetch_from_host(
-        &self,
-        host: &str,
-        hash: [u8; 32],
-        limit: usize,
-    ) -> std::result::Result<Vec<u8>, String> {
-        let hash_hex = hex::encode(hash);
-        let mut last_error: Option<String> = None;
-        for suffix in [".bin", ""] {
-            let link = format!("{host}/{hash_hex}{suffix}");
-            let mut response = match self.http.get(link).send().await {
-                Ok(resp) => resp,
-                Err(err) => {
-                    last_error = Some(if err.is_timeout() {
-                        "timeout".to_string()
-                    } else if err.is_connect() {
-                        "unreachable".to_string()
-                    } else {
-                        "network error".to_string()
-                    });
-                    break;
-                }
-            };
-            if !response.status().is_success() {
-                last_error = Some(format!("HTTP {}", response.status().as_u16()));
-                continue;
-            }
-            let mut out = Vec::new();
-            let mut failed = false;
-            loop {
-                match response.chunk().await {
-                    Ok(Some(part)) => {
-                        if out.len() + part.len() > limit {
-                            last_error = Some("size limit exceeded".to_string());
-                            failed = true;
-                            break;
-                        }
-                        out.extend_from_slice(&part);
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        last_error = Some(if err.is_timeout() {
-                            "timeout".to_string()
-                        } else {
-                            "download interrupted".to_string()
-                        });
-                        failed = true;
-                        break;
-                    }
-                }
-            }
-            if !failed {
-                if out.is_empty() {
-                    last_error = Some("empty response".to_string());
-                } else if Sha256::digest(&out)[..] == hash {
-                    return Ok(out);
-                } else {
-                    last_error = Some("hash mismatch".to_string());
-                }
-            }
+    async fn sync_routes(&self) {
+        if !self.use_network {
+            return;
         }
-        Err(last_error.unwrap_or_else(|| "unavailable".to_string()))
-    }
-
-    async fn mirror_from_hosts(
-        &self,
-        hosts: Vec<String>,
-        hash: [u8; 32],
-        limit: usize,
-    ) -> Result<Vec<u8>> {
-        let mut in_flight = FuturesUnordered::new();
-        for (idx, host) in hosts.into_iter().enumerate() {
-            let delay = MIRROR_HEDGE_DELAY.saturating_mul(idx as u32);
-            in_flight.push(async move {
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                let outcome = self.fetch_from_host(&host, hash, limit).await;
-                (host, outcome)
-            });
-        }
-
-        let mut failures: Vec<String> = Vec::new();
-        while let Some((host, result)) = in_flight.next().await {
-            match result {
-                Ok(bytes) => return Ok(bytes),
-                Err(reason) => {
-                    let label = display_mirror_host(&host);
-                    log::warn!("Blossom mirror {label} failed: {reason}");
-                    failures.push(format!("{label}: {reason}"));
-                }
-            }
-        }
-        if failures.is_empty() {
-            bail!("Game block unavailable");
-        }
-        let summary = failures.join(", ");
-        log::warn!("All Blossom mirrors failed: {summary}");
-        bail!("Game block unavailable (Blossom mirrors failed: {summary})")
-    }
-
-    /// Fetch from configured + author BUD-03 Blossom mirrors with staggered hedged concurrency
-    /// so a slow or hung Blossom server never blocks block downloads.
-    async fn mirror(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
-        #[cfg(test)]
-        if std::env::var_os("IRIS_GAMES_TEST_LAN").is_some() {
-            bail!("Mirrors disabled in the offline test");
-        }
-        let mut hosts: Vec<String> = match blobs::configured_blossom_env() {
-            Some(configured) if configured.is_empty() => {
-                bail!("Blossom mirrors disabled");
-            }
-            Some(configured) => configured,
-            None => MIRRORS.iter().map(|s| (*s).to_string()).collect(),
-        };
-        let mut seen: HashSet<String> = hosts.iter().cloned().collect();
-        {
+        let mut hosts = routed::default_blossom_read_hosts();
+        if !hosts.is_empty() {
+            let mut seen: HashSet<String> = hosts.iter().cloned().collect();
             let extra = self.author_mirrors.read().await;
             for server in extra.iter() {
                 if seen.insert(server.clone()) {
@@ -645,76 +539,41 @@ impl Reader {
                 }
             }
         }
-        self.mirror_from_hosts(hosts, hash, limit).await
+        let entries =
+            routed::build_route_entries(self.peer_route.clone(), &hosts, BLOCK_READ_TIMEOUT);
+        let _ = self.routed.router().set_routes(entries).await;
     }
+
+    /// Resolve and attach the opened game author's BUD-03 kind 10063 read-only Blossom servers
+    /// for this reader session (reusing the FileEventBus cache, relays, and P2P).
+    pub async fn load_author_blossom_servers(&self, author: PublicKey) {
+        if !self.use_network {
+            return;
+        }
+        let filter = Filter::new()
+            .kind(Kind::from(BLOSSOM_SERVER_LIST_KIND))
+            .author(author)
+            .limit(1);
+        let events = timeout(Duration::from_millis(1500), self.query(filter))
+            .await
+            .unwrap_or_default();
+        let servers = select_latest_blossom_servers(&events, author);
+        {
+            let mut guard = self.author_mirrors.write().await;
+            *guard = servers;
+        }
+        self.sync_routes().await;
+    }
+
     pub async fn get(&self, hash: [u8; 32], limit: usize) -> Result<Vec<u8>> {
         ensure!(limit <= 64 * 1024 * 1024 + 64, "Oversized block request");
-        if let Some(cached) = self.read_cached_block(hash, limit) {
-            self.budget
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
-                    b.checked_sub(cached.len() as u64)
-                })
-                .ok()
-                .context("Download budget exceeded")?;
-            self.record_verified(hash, &cached);
-            return Ok(cached);
-        }
-        let download = self.mirror(hash, limit);
-        tokio::pin!(download);
-        let result = if let Some(peers) = &self.peers {
-            let connected = peers.connected_peers().await;
-            if connected.is_empty() {
-                download.await?
-            } else {
-                let direct = timeout(Duration::from_secs(3), peers.fetch(hash, connected));
-                tokio::pin!(direct);
-                let delay = tokio::time::sleep(Duration::from_millis(80));
-                tokio::pin!(delay);
-                tokio::select! {
-                    bytes = &mut direct => match bytes {
-                        Ok(Some(data)) => {
-                            self.hits.fetch_add(1, Ordering::Relaxed);
-                            data
-                        }
-                        _ => download.await?,
-                    },
-                    _ = &mut delay => {
-                        tokio::select! {
-                            bytes = &mut direct => match bytes {
-                                Ok(Some(data)) => {
-                                    self.hits.fetch_add(1, Ordering::Relaxed);
-                                    data
-                                }
-                                _ => download.await?,
-                            },
-                            resp = &mut download => match resp {
-                                Ok(data) => data,
-                                Err(error) => match direct.await {
-                                    Ok(Some(data)) => {
-                                        self.hits.fetch_add(1, Ordering::Relaxed);
-                                        data
-                                    }
-                                    _ => return Err(error),
-                                },
-                            },
-                        }
-                    }
-                }
-            }
-        } else {
-            download.await?
-        };
-        ensure!(
-            !result.is_empty() && result.len() <= limit && Sha256::digest(&result)[..] == hash,
-            "Invalid game block"
-        );
+        let result = routed::read_routed_block(&self.routed, hash, limit).await?;
         self.budget
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |b| {
                 b.checked_sub(result.len() as u64)
             })
             .ok()
             .context("Download budget exceeded")?;
-        self.write_cached_block(hash, &result);
         self.record_verified(hash, &result);
         Ok(result)
     }
@@ -1019,67 +878,229 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mirror_failure_diagnostics_report_each_failed_host_and_succeed_quietly_on_fallback() {
+    async fn routed_store_retries_transient_503_and_falls_back_across_adapters() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
         async fn spawn_http_server(
-            status: &'static str,
+            statuses: Vec<&'static str>,
             body: Vec<u8>,
-        ) -> (String, tokio::task::JoinHandle<()>) {
+        ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_bg = hits.clone();
             let handle = tokio::spawn(async move {
-                for _ in 0..4 {
+                for _ in 0..8 {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         break;
                     };
+                    let idx = hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let status = statuses
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(*statuses.last().unwrap());
                     let mut req_buf = [0u8; 1024];
                     let _ = stream.read(&mut req_buf).await;
+                    let payload = if status.starts_with("200") {
+                        body.as_slice()
+                    } else {
+                        &[]
+                    };
                     let header = format!(
                         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
+                        payload.len()
                     );
                     let _ = stream.write_all(header.as_bytes()).await;
-                    let _ = stream.write_all(&body).await;
+                    let _ = stream.write_all(payload).await;
                 }
             });
-            (format!("http://127.0.0.1:{}", addr.port()), handle)
+            (format!("http://127.0.0.1:{}", addr.port()), hits, handle)
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let reader = super::Reader::open(&dir.path().join("events"), false)
-            .await
-            .unwrap();
         let payload = b"verified-mirror-fallback-block".to_vec();
         let hash: [u8; 32] = Sha256::digest(&payload).into();
 
-        let (url_404, h1) = spawn_http_server("404 Not Found", Vec::new()).await;
-        let (url_503, h2) = spawn_http_server("503 Service Unavailable", Vec::new()).await;
-        let err = reader
-            .mirror_from_hosts(vec![url_404.clone(), url_503.clone()], hash, 1024)
+        // 1. All routes fail / 404 -> surfaces clear failure diagnostics.
+        let (url_404, _, h1) = spawn_http_server(vec!["404 Not Found"], Vec::new()).await;
+        let (url_503, _, h2) = spawn_http_server(vec!["503 Service Unavailable"], Vec::new()).await;
+        let primary = Arc::new(super::routed::DiskBlockStore::new(
+            Some(dir.path().join("Blocks")),
+            Arc::new(AtomicBool::new(false)),
+            super::BLOCK_CACHE_MAX_ITEM,
+            false,
+            None,
+        ));
+        let failing = super::routed::build_routed_store(
+            primary.clone(),
+            None,
+            &[url_404, url_503],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let err = super::routed::read_routed_block(&failing, hash, 1024)
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("Blossom mirrors failed:"),
-            "expected failure detail, got: {err}"
-        );
-        assert!(err.contains("HTTP 404"), "expected HTTP 404 in: {err}");
-        assert!(err.contains("HTTP 503"), "expected HTTP 503 in: {err}");
+        assert!(err.contains("Game block unavailable"), "got: {err}");
+        assert!(err.contains("503"), "expected 503 diagnostic in: {err}");
         h1.abort();
         h2.abort();
 
-        // When one mirror fails and another succeeds, mirror_from_hosts returns Ok quietly.
-        let (url_fail, h3) = spawn_http_server("503 Service Unavailable", Vec::new()).await;
-        let (url_ok, h4) = spawn_http_server("200 OK", payload.clone()).await;
-        let fetched = reader
-            .mirror_from_hosts(vec![url_fail, url_ok], hash, 1024)
+        // 2. Single flaky mirror returning 503 once recovers automatically on retry and caches locally.
+        let (url_flaky, flaky_hits, h3) =
+            spawn_http_server(vec!["503 Service Unavailable", "200 OK"], payload.clone()).await;
+        let flaky = super::routed::build_routed_store(
+            primary.clone(),
+            None,
+            &[url_flaky],
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let fetched = super::routed::read_routed_block(&flaky, hash, 1024)
             .await
             .unwrap();
         assert_eq!(fetched, payload);
+        assert_eq!(flaky_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            primary.read_local(hash, 1024).as_deref(),
+            Some(&payload[..])
+        );
         h3.abort();
-        h4.abort();
-        reader.close().await;
+    }
+
+    #[tokio::test]
+    async fn routed_store_fetches_block_from_connected_fips_peer_without_blossom() {
+        use fips_core::{
+            Config, FipsEndpoint, UdpConfig,
+            config::{PeerConfig, TransportInstances},
+        };
+        use hashtree_core::{BlobRoute, MemoryStore, Store};
+        use hashtree_fips_transport::TcpBlobTransport;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::time::{Duration, timeout};
+
+        let loopback = || {
+            let mut cfg = Config::new();
+            cfg.node.control.enabled = false;
+            cfg.node.strict_client_only = true;
+            cfg.node.discovery.local.enabled = false;
+            cfg.node.discovery.lan.enabled = false;
+            cfg.node.discovery.nostr.enabled = false;
+            cfg.transports.udp = TransportInstances::Single(UdpConfig {
+                bind_addr: Some("127.0.0.1:0".into()),
+                public: Some(false),
+                accept_connections: Some(true),
+                advertise_on_nostr: Some(false),
+                ..Default::default()
+            });
+            cfg
+        };
+
+        let payload = b"fips-p2p-routed-block-payload".to_vec();
+        let hash: [u8; 32] = Sha256::digest(&payload).into();
+        let host_store = Arc::new(MemoryStore::new());
+        host_store.put(hash, payload.clone()).await.unwrap();
+
+        let host_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(loopback())
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let host_blobs = TcpBlobTransport::bind(host_endpoint.clone(), host_store)
+            .await
+            .unwrap();
+
+        let mut guest_cfg = loopback();
+        let addr = host_endpoint.bound_udp_listen_addrs().await.unwrap()[0];
+        guest_cfg.peers.push(PeerConfig::for_peer_with_address(
+            host_endpoint.identity(),
+            "udp",
+            addr.to_string(),
+        ));
+        let guest_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(guest_cfg)
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let guest_blobs = Arc::new(
+            TcpBlobTransport::bind(guest_endpoint.clone(), Arc::new(MemoryStore::new()))
+                .await
+                .unwrap(),
+        );
+
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let connected = guest_endpoint
+                    .peers()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|p| p.connected);
+                if connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("guest should connect to loopback host");
+
+        let dir = tempfile::tempdir().unwrap();
+        let primary = Arc::new(super::routed::DiskBlockStore::new(
+            Some(dir.path().join("Blocks")),
+            Arc::new(AtomicBool::new(false)),
+            super::BLOCK_CACHE_MAX_ITEM,
+            false,
+            None,
+        ));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let peer_route: Arc<dyn BlobRoute> = Arc::new(
+            super::routed::FipsPeersRoute::new(
+                guest_endpoint.clone(),
+                guest_blobs.clone(),
+                Some(hits.clone()),
+            )
+            .unwrap(),
+        );
+        let routed = super::routed::build_routed_store(
+            primary.clone(),
+            Some(peer_route),
+            &[],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let fetched = super::routed::read_routed_block(&routed, hash, 1024)
+            .await
+            .unwrap();
+        assert_eq!(fetched, payload);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            primary.read_local(hash, 1024).as_deref(),
+            Some(&payload[..])
+        );
+
+        drop(routed);
+        if let Ok(owned) = Arc::try_unwrap(guest_blobs) {
+            let _ = owned.shutdown().await;
+        }
+        let _ = guest_endpoint.shutdown().await;
+        let _ = host_blobs.shutdown().await;
+        let _ = host_endpoint.shutdown().await;
     }
 }

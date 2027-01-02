@@ -597,6 +597,34 @@ export interface StartP2PMeshOptions {
  * Uses direct 1-hop (htl=0) by default, and only uses bounded htl=2 when explicitly requested
  * as a last-resort fallback after Blossom/CDN mirrors fail.
  */
+function waitForFirstPeer(
+  provider: BrowserHashtreeNostrProvider,
+  signal: AbortSignal,
+  maxWaitMs: number,
+): Promise<boolean> {
+  if (provider.listConnectedPeerIds().length > 0) return Promise.resolve(true)
+  if (signal.aborted || maxWaitMs <= 0) return Promise.resolve(false)
+  return new Promise<boolean>((resolve) => {
+    let settled = false
+    let unsub: (() => void) | undefined
+    const finish = (ready: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      unsub?.()
+      resolve(ready)
+    }
+    const onAbort = () => finish(false)
+    const timer = setTimeout(() => finish(provider.listConnectedPeerIds().length > 0), maxWaitMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+    unsub = provider.node.on('peer', () => {
+      if (provider.listConnectedPeerIds().length > 0) finish(true)
+    })
+    if (provider.listConnectedPeerIds().length > 0) finish(true)
+  })
+}
+
 function createProviderFetcher(
   provider: BrowserHashtreeNostrProvider,
   blockStore: BoundedBlockStore,
@@ -605,13 +633,20 @@ function createProviderFetcher(
     if (signal.aborted || activeProvider !== provider) return null
     if (!p2pActivity.getBudget().enabled) return null
     if (limit <= 0) return null
-    const connected = provider.listConnectedPeerIds()
-    if (connected.length === 0) return null
 
     const htl = options?.htl ?? 0
     const timeoutMs =
       options?.timeoutMs ??
       (htl > 0 ? DEFAULT_P2P_FALLBACK_TIMEOUT_MS : DEFAULT_P2P_DIRECT_TIMEOUT_MS)
+    const connected = provider.listConnectedPeerIds()
+    if (connected.length === 0) {
+      // Tier-0 direct checks return immediately when cold so Blossom is never delayed.
+      // Tier-1 fallback only runs after Blossom failed: wait briefly for the first FIPS peer.
+      if (htl <= 0) return null
+      const ready = await waitForFirstPeer(provider, signal, Math.min(2_500, timeoutMs))
+      if (!ready || signal.aborted || activeProvider !== provider) return null
+    }
+
     const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     try {
       const data = await provider.router.fetch(toHex(hash), undefined, htl, boundedSignal)

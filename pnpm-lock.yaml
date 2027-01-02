@@ -10,10 +10,10 @@ overrides:
   '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-transport-webrtc-0.0.77.tgz
   '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-transport-websocket-0.0.31.tgz
   '@hashtree/collection': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz
-  '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+  '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
   '@hashtree/fips-transport': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.83/hashtree-fips-transport-0.5.16.tgz
   '@hashtree/index': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz
-  '@hashtree/mesh': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz
+  '@hashtree/mesh': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz
   '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz
   '@hashtree/nostr-pubsub': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz
   nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.56/nostr-pubsub-0.5.56.tgz
@@ -39,14 +39,14 @@ importers:
         specifier: 5.3.1
         version: 5.3.1
       '@hashtree/core':
-        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
       '@hashtree/fips-transport':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.83/hashtree-fips-transport-0.5.16.tgz
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.83/hashtree-fips-transport-0.5.16.tgz(@fips/core@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-core-0.0.73.tgz)(@fips/transport-webrtc@https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-transport-webrtc-0.0.77.tgz)(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))
       '@hashtree/mesh':
-        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz
-        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz
+        specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz
+        version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz
       '@hashtree/nostr':
         specifier: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz
         version: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
@@ -61,7 +61,7 @@ importers:
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.61/iris-identity-0.6.6.tgz(nostr-social-graph@https://github.com/mmalmi/nostr-social-graph/releases/download/v4.5.0/nostr-social-graph-4.5.0.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)
       '@iris/live':
         specifier: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz
-        version: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))
+        version: https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))
       '@iris/svelte-ui':
         specifier: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.67/iris-svelte-ui-0.4.4.tgz
         version: https://github.com/mmalmi/iris-kit/releases/download/runtime-v0.2.67/iris-svelte-ui-0.4.4.tgz(svelte@5.63.0)(typescript@5.9.3)
@@ -137,9 +137,9 @@ packages:
     resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz}
     version: 0.2.15
 
-  '@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz':
-    resolution: {integrity: sha512-1klxNLnCZMs9X+sfQ4oZmINXsgDwzCH8Wkh271572mZZk7uS04crxgaEkKbLCZj4aMS6Rhkg40lH9THrcNQrzw==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz}
-    version: 0.4.9
+  '@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz':
+    resolution: {integrity: sha512-nasrXuI/62sydqnhaIuX7LsXRz9jeMPr0CL7He55/rIHPRJSpc7rWx5OePxmlT+jChq6qxvPI/KdXxgrxSLIyw==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz}
+    version: 0.4.10
 
   '@hashtree/fips-transport@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.83/hashtree-fips-transport-0.5.16.tgz':
     resolution: {integrity: sha512-ad82zPyjsEzU5coFz1jwJJcSVUIB6WJmZlVULRnOUbtxk4fSysS0JnKgBvJenLa/3I8mn3aQYpZY6Nvkb8oCvQ==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.83/hashtree-fips-transport-0.5.16.tgz}
@@ -152,9 +152,9 @@ packages:
     resolution: {tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz}
     version: 0.1.23
 
-  '@hashtree/mesh@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz':
-    resolution: {integrity: sha512-V80fRdk9yW2lqarZm3dVDWC3/0P+mSz+DiKPE/5K4b7G0gQS0Qo6HKOgd8YDNrccbfncaBcSt0bZTlTdhikWtg==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz}
-    version: 0.3.6
+  '@hashtree/mesh@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz':
+    resolution: {integrity: sha512-uWwErLLRNdz2DN4vCWNAUBUONZULmL/vQlV6HryuIf9r6szaQLBh2aO7FrxN4fS55Wq7jscfdxSEUTkIXESZ3A==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz}
+    version: 0.3.7
 
   '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz':
     resolution: {integrity: sha512-5gttW8xxOU8s+i0VzimeeoBBkFTrnEeLdBLXEy0jKO1aixK8Gx+SIZjMH5uLILcd2/u7eQGt81A5yEOdOOwT/g==, tarball: https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz}
@@ -821,10 +821,10 @@ snapshots:
 
   '@hashtree/collection@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz':
     dependencies:
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
       '@hashtree/index': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz
 
-  '@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz':
+  '@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz':
     dependencies:
       '@msgpack/msgpack': 3.1.3
       '@noble/hashes': 2.5.1
@@ -836,22 +836,22 @@ snapshots:
       '@fips/tcp': https://github.com/mmalmi/fips-tcp/releases/download/fips-tcp-ts-v0.2.11/fips-tcp-0.2.11.tgz
       '@fips/transport-webrtc': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-transport-webrtc-0.0.77.tgz
       '@fips/transport-websocket': https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.78/fips-transport-websocket-0.0.31.tgz
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
       nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.56/nostr-pubsub-0.5.56.tgz(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))
     transitivePeerDependencies:
       - nostr-tools
 
   '@hashtree/index@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz':
     dependencies:
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
 
-  '@hashtree/mesh@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.80/hashtree-mesh-0.3.6.tgz':
+  '@hashtree/mesh@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-mesh-0.3.7.tgz':
     dependencies:
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
 
   '@hashtree/nostr-pubsub@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.78/hashtree-nostr-pubsub-0.1.23.tgz(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-wasm@0.1.0)(typescript@5.9.3)':
     dependencies:
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
       '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
       nostr-pubsub: https://github.com/mmalmi/nostr-pubsub/releases/download/nostr-pubsub-ts-v0.5.56/nostr-pubsub-0.5.56.tgz(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))
       nostr-tools: 2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3)
@@ -862,7 +862,7 @@ snapshots:
   '@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)':
     dependencies:
       '@hashtree/collection': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-collection-0.2.15.tgz
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
       '@hashtree/index': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.66/hashtree-index-0.1.23.tgz
       '@msgpack/msgpack': 3.1.3
       nostr-tools: 2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3)
@@ -884,9 +884,9 @@ snapshots:
       - nostr-wasm
       - typescript
 
-  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))':
+  '@iris/live@https://github.com/mmalmi/iris-live/releases/download/v0.2.0/iris-live-0.2.0.tgz(@hashtree/core@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz)(@hashtree/nostr@https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3))(nostr-tools@2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3))':
     dependencies:
-      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-core-0.4.9.tgz
+      '@hashtree/core': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.85/hashtree-core-0.4.10.tgz
     optionalDependencies:
       '@hashtree/nostr': https://github.com/mmalmi/hashtree/releases/download/hashtree-ts-runtime-v0.5.84/hashtree-nostr-0.2.20.tgz(nostr-wasm@0.1.0)(typescript@5.9.3)
       nostr-tools: 2.27.0(nostr-wasm@0.1.0)(typescript@5.9.3)
