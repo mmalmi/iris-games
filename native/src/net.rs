@@ -173,7 +173,10 @@ impl Inbox {
 
     fn push(&mut self, peer: u16, kind: u8, channel: u8, body: &[u8]) -> Result<()> {
         let size = (8 + body.len()).next_multiple_of(4);
-        ensure!(body.len() <= MAX_MESSAGE, "Multiplayer inbox exceeded its limit.");
+        ensure!(
+            body.len() <= MAX_MESSAGE,
+            "Multiplayer inbox exceeded its limit."
+        );
         while (self.bytes + size > 4 * MAX_FRAME || self.packets.len() >= MAX_INBOX_PACKETS)
             && self.evict_oldest_unreliable()
         {}
@@ -253,6 +256,10 @@ fn parse_invite(fragment: &str) -> Result<(PeerIdentity, String)> {
         crate::address::decode_join_token(raw).context("Invalid multiplayer invite.")?;
     let peer = PeerIdentity::from_pubkey_full(key.parse().context("Invalid host key.")?);
     Ok((peer, secret))
+}
+
+pub(crate) fn parse_invite_peer(fragment: &str) -> Option<PeerIdentity> {
+    parse_invite(fragment).ok().map(|(peer, _)| peer)
 }
 
 impl Session {
@@ -390,8 +397,7 @@ impl Session {
             .filter(|s| {
                 (32..=64).contains(&s.len())
                     && s.len().is_multiple_of(2)
-                    && s.bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
             .map(str::to_owned)
             .unwrap_or_else(|| {
@@ -409,7 +415,13 @@ impl Session {
         let started_at = publisher
             .as_ref()
             .map(announce::Publisher::started_at)
-            .or_else(|| options.resume.as_ref().map(|r| r.started_at).filter(|&t| t > 0))
+            .or_else(|| {
+                options
+                    .resume
+                    .as_ref()
+                    .map(|r| r.started_at)
+                    .filter(|&t| t > 0)
+            })
             .unwrap_or_else(|| nostr::Timestamp::now().as_secs());
         let host_credentials = HostCredentialsSnapshot {
             fips_secret_key: hex::encode(identity.keypair().secret_key().secret_bytes()),
@@ -569,7 +581,7 @@ impl Session {
                         None
                     };
                     let mut room_opts = room_opts;
-                    let (endpoint, _advert) = lan::bind_session(
+                    let (endpoint, services) = lan::bind_session(
                         identity,
                         config,
                         host,
@@ -578,6 +590,29 @@ impl Session {
                     )
                     .await
                     .context("Could not start multiplayer.")?;
+                    let (session_blobs, owned_blobs) =
+                        match services.as_ref().and_then(lan::Services::blobs) {
+                            Some(existing) => (Some(existing), None),
+                            None => match hashtree_fips_transport::TcpBlobTransport::bind(
+                                endpoint.clone(),
+                                Arc::new(hashtree_core::MemoryStore::new()),
+                            )
+                            .await
+                            {
+                                Ok(bound) => {
+                                    let shared = Arc::new(bound);
+                                    (Some(shared.clone()), Some(shared))
+                                }
+                                Err(_) => (None, None),
+                            },
+                        };
+                    let session_route_guard = session_blobs.as_ref().and_then(|blobs| {
+                        crate::store::routed::register_session_peer_route(
+                            tokio::runtime::Handle::current(),
+                            endpoint.clone(),
+                            blobs.clone(),
+                        )
+                    });
                     #[cfg(test)]
                     let _ = observed_endpoint.set(Arc::downgrade(&endpoint));
                     let mut room = room::Room::new(
@@ -597,6 +632,14 @@ impl Session {
                     );
                     let result = room.run(outgoing, control_rx, closed).await;
                     room.close().await;
+                    drop(session_route_guard);
+                    drop(session_blobs);
+                    drop(services);
+                    if let Some(owned) = owned_blobs
+                        && let Ok(transport) = Arc::try_unwrap(owned)
+                    {
+                        let _ = transport.shutdown().await;
+                    }
                     let _ = endpoint.shutdown().await;
                     result
                 });

@@ -15,7 +15,6 @@ import { directoryRelays, fipsSeeds } from './relays.ts'
 import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES, type BoundedBlockStore } from './block-cache.ts'
 import {
   ConcurrencyGate,
-  DEFAULT_P2P_DIRECT_TIMEOUT_MS,
   DEFAULT_P2P_FALLBACK_HTL,
   DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
   IDLE_HELPFUL_UPLOAD_BYTES_PER_SEC,
@@ -39,7 +38,12 @@ import {
   type P2PBudget,
   type PeerClass,
 } from './p2p-policy.ts'
-import { registerP2PBlockFetcher, type P2PBlockFetcher } from './pack.ts'
+import {
+  getObservedSessionPeers,
+  registerP2PBlockFetcher,
+  setSessionPeerHintListener,
+  type P2PBlockFetcher,
+} from './pack.ts'
 import { attachP2PNostrSource, detachP2PNostrSource } from './nostr-bus.ts'
 
 const DEVICE_SECRET_KEY = 'iris-games:fips-device-secret'
@@ -593,38 +597,9 @@ export interface StartP2PMeshOptions {
 }
 
 /**
- * Create a local-only, gameplay-aware, rate-limited P2P blob fetcher bound to an active provider.
- * Uses direct 1-hop (htl=0) by default, and only uses bounded htl=2 when explicitly requested
- * as a last-resort fallback after Blossom/CDN mirrors fail.
+ * Create a gameplay-aware, rate-limited P2P blob fetcher bound to the active FIPS mesh provider.
+ * Uses the provider's adaptive `P2PBlobRouter` directly on the default router tier.
  */
-function waitForFirstPeer(
-  provider: BrowserHashtreeNostrProvider,
-  signal: AbortSignal,
-  maxWaitMs: number,
-): Promise<boolean> {
-  if (provider.listConnectedPeerIds().length > 0) return Promise.resolve(true)
-  if (signal.aborted || maxWaitMs <= 0) return Promise.resolve(false)
-  return new Promise<boolean>((resolve) => {
-    let settled = false
-    let unsub: (() => void) | undefined
-    const finish = (ready: boolean) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      signal.removeEventListener('abort', onAbort)
-      unsub?.()
-      resolve(ready)
-    }
-    const onAbort = () => finish(false)
-    const timer = setTimeout(() => finish(provider.listConnectedPeerIds().length > 0), maxWaitMs)
-    signal.addEventListener('abort', onAbort, { once: true })
-    unsub = provider.node.on('peer', () => {
-      if (provider.listConnectedPeerIds().length > 0) finish(true)
-    })
-    if (provider.listConnectedPeerIds().length > 0) finish(true)
-  })
-}
-
 function createProviderFetcher(
   provider: BrowserHashtreeNostrProvider,
   blockStore: BoundedBlockStore,
@@ -633,19 +608,10 @@ function createProviderFetcher(
     if (signal.aborted || activeProvider !== provider) return null
     if (!p2pActivity.getBudget().enabled) return null
     if (limit <= 0) return null
+    if (provider.listConnectedPeerIds().length === 0) return null
 
-    const htl = options?.htl ?? 0
-    const timeoutMs =
-      options?.timeoutMs ??
-      (htl > 0 ? DEFAULT_P2P_FALLBACK_TIMEOUT_MS : DEFAULT_P2P_DIRECT_TIMEOUT_MS)
-    const connected = provider.listConnectedPeerIds()
-    if (connected.length === 0) {
-      // Tier-0 direct checks return immediately when cold so Blossom is never delayed.
-      // Tier-1 fallback only runs after Blossom failed: wait briefly for the first FIPS peer.
-      if (htl <= 0) return null
-      const ready = await waitForFirstPeer(provider, signal, Math.min(2_500, timeoutMs))
-      if (!ready || signal.aborted || activeProvider !== provider) return null
-    }
+    const htl = options?.htl ?? DEFAULT_P2P_FALLBACK_HTL
+    const timeoutMs = options?.timeoutMs ?? DEFAULT_P2P_FALLBACK_TIMEOUT_MS
 
     const boundedSignal = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
     try {
@@ -764,8 +730,8 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
       relayConnectTimeoutMs: 6_000,
       iceGatherTimeoutMs: 2_000,
       requestTimeoutMs: 4_500,
-      // Keep local-only serving (zero inbound multihop forwarding), while permitting
-      // optional bounded outbound htl=2 fallback strictly after Blossom/CDN mirrors fail.
+      // Include observed session peers (open sessions, invite hosts) alongside discovered mesh peers.
+      providerRoutes: () => getObservedSessionPeers().map((peerId) => ({ peerId, htl: 1 })),
       discoveredHtl: DEFAULT_P2P_FALLBACK_HTL,
       localStore: blockStore,
       skipLocalLookup: true,
@@ -845,6 +811,9 @@ export function ensureP2PMesh(options: StartP2PMeshOptions = {}): Promise<Browse
 
     activeProvider = provider
     registerP2PBlockFetcher(createProviderFetcher(provider, blockStore))
+    setSessionPeerHintListener((peerId) => {
+      if (activeProvider === provider) provider.observePeerHint(peerId)
+    })
     attachP2PNostrSource(provider.nostrSource, {
       observePeerHint: (peerId) => provider.observePeerHint(peerId),
     })
@@ -912,6 +881,7 @@ export async function stopP2PMesh(): Promise<void> {
   unsubBandwidth = null
 
   registerP2PBlockFetcher(null)
+  setSessionPeerHintListener(null)
   detachP2PNostrSource()
   inboundLimiter.clear()
   trustedInboundLimiter.clear()

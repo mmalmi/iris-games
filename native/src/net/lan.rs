@@ -28,7 +28,13 @@ pub(crate) async fn browse(endpoint: &FipsEndpoint, target: Option<PeerIdentity>
 
 pub(super) struct Services {
     _advert: Option<Advertisement>,
-    _blobs: Option<hashtree_fips_transport::TcpBlobTransport>,
+    blobs: Option<Arc<hashtree_fips_transport::TcpBlobTransport>>,
+}
+
+impl Services {
+    pub(super) fn blobs(&self) -> Option<Arc<hashtree_fips_transport::TcpBlobTransport>> {
+        self.blobs.clone()
+    }
 }
 
 pub(super) async fn bind_session(
@@ -38,51 +44,68 @@ pub(super) async fn bind_session(
     world: bool,
     publisher: Option<&mut Publisher>,
 ) -> Result<(Arc<FipsEndpoint>, Option<Services>)> {
-    if !config.node.discovery.lan.enabled || world {
-        return Ok((Arc::new(super::bind(identity, config).await?), None));
-    }
+    let lan_enabled = config.node.discovery.lan.enabled;
     config.node.discovery.lan.enabled = false;
     let endpoint = Arc::new(super::bind(identity, config).await?);
     if let Some(target) = host {
-        let guest = endpoint.clone();
-        tokio::spawn(async move { browse(&guest, Some(target)).await });
+        if lan_enabled && !world {
+            let guest = endpoint.clone();
+            tokio::spawn(async move { browse(&guest, Some(target)).await });
+        }
         return Ok((endpoint, None));
     }
     let mut blobs = None;
     let mut serving = false;
     if let Some(publisher) = publisher {
-        match crate::store::public_feed(endpoint.clone(), 1, super::MAX_PEERS + 1).await {
-            Ok(feed) => {
-                if let Some((root, id)) = publisher.installed.take() {
-                    blobs = crate::store::release::serve(
-                        &root,
-                        &id,
-                        &publisher.game_key,
-                        endpoint.clone(),
-                        &feed,
-                    )
-                    .await
-                    .inspect_err(|_| eprintln!("iris-games: public game sharing unavailable"))
-                    .unwrap_or_default();
+        if lan_enabled && !world {
+            match crate::store::public_feed(endpoint.clone(), 1, super::MAX_PEERS + 1).await {
+                Ok(feed) => {
+                    if let Some((root, id)) = publisher.installed.take() {
+                        blobs = crate::store::release::serve(
+                            &root,
+                            &id,
+                            &publisher.game_key,
+                            endpoint.clone(),
+                            Some(&feed),
+                        )
+                        .await
+                        .inspect_err(|_| eprintln!("iris-games: public game sharing unavailable"))
+                        .unwrap_or_default();
+                    }
+                    publisher.peers = Some(Arc::new(feed));
+                    serving = true;
                 }
-                publisher.peers = Some(Arc::new(feed));
-                serving = true;
+                Err(_) => eprintln!("iris-games: session pubsub unavailable"),
             }
-            Err(_) => eprintln!("iris-games: session pubsub unavailable"),
+        } else if let Some((root, id)) = publisher.installed.take() {
+            // Serve verified public game blocks on WAN / shared-world hosts too so joining
+            // players can fetch game blocks directly over the session or FIPS mesh.
+            blobs = crate::store::release::serve(
+                &root,
+                &id,
+                &publisher.game_key,
+                endpoint.clone(),
+                None,
+            )
+            .await
+            .inspect_err(|_| eprintln!("iris-games: public game sharing unavailable"))
+            .unwrap_or_default();
         }
     }
-    let advert = if serving {
-        Advertisement::start(&endpoint, &scope()).await
+    let advert = if lan_enabled && !world {
+        if serving {
+            Advertisement::start(&endpoint, &scope()).await
+        } else {
+            Advertisement::address_only(&endpoint, &scope()).await
+        }
+        .inspect_err(|_| eprintln!("iris-games: LAN advertising unavailable"))
+        .ok()
     } else {
-        Advertisement::address_only(&endpoint, &scope()).await
-    }
-    .inspect_err(|_| eprintln!("iris-games: LAN advertising unavailable"))
-    .ok();
-    Ok((
-        endpoint,
-        Some(Services {
-            _advert: advert,
-            _blobs: blobs,
-        }),
-    ))
+        None
+    };
+    let services = (advert.is_some() || blobs.is_some()).then_some(Services {
+        _advert: advert,
+        blobs,
+    });
+    Ok((endpoint, services))
 }

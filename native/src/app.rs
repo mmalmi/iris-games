@@ -163,9 +163,9 @@ impl LoadControl {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
     }
 }
+mod external_storage;
 #[cfg(test)]
 mod lan_test;
-mod external_storage;
 mod lazy;
 mod profiles;
 mod roots;
@@ -451,6 +451,12 @@ fn resolve_request(
         .enable_all()
         .build()?;
     rt.block_on(async {
+        if !prefs.disable_peers
+            && let Some(token) = address.as_ref().and_then(|a| a.session.as_deref())
+            && let Some(peer) = crate::net::parse_invite_peer(token)
+        {
+            crate::store::routed::observe_session_peer(peer);
+        }
         let r = Reader::open(&discovery, !prefs.disable_peers).await?;
         // Game downloads can be hundreds of MiB. Keep discovery and individual
         // block timeouts short, even on the longer play path.
@@ -1485,7 +1491,8 @@ impl Player {
                         push_io_response(&mut responses, cap, req_id, IO_STATUS_OK, op, slice);
                         continue;
                     }
-                    let root = external_storage_root(self.lazy_assets.root.as_deref(), &self.saves_dir);
+                    let root =
+                        external_storage_root(self.lazy_assets.root.as_deref(), &self.saves_dir);
                     let queued = self.external_storage.request(
                         root,
                         self.lazy_assets.author,
@@ -2144,10 +2151,7 @@ mod tests {
         req_payload.extend_from_slice(legacy_key.as_bytes());
         req_payload.extend_from_slice(&0u32.to_le_bytes());
         req_payload.extend_from_slice(&(dir_plain.len() as u32).to_le_bytes());
-        let escaped: String = req_payload
-            .iter()
-            .map(|b| format!("\\{b:02x}"))
-            .collect();
+        let escaped: String = req_payload.iter().map(|b| format!("\\{b:02x}")).collect();
 
         let module = guest(
             r#"(i32.store (i32.const 100) (i32.const 2048))
@@ -2175,12 +2179,11 @@ mod tests {
         let saves = root.path().join("Saves");
         std::fs::create_dir_all(&saves)?;
         // Seed the encrypted block into Blocks/ so the test runs offline.
-        crate::store::write_cached_block_to(
-            &root.path().join("Blocks"),
-            dir_hash,
-            &dir_cipher,
-        );
-        std::fs::write(root.path().join("settings.json"), r#"{"disable_peers":true}"#)?;
+        crate::store::write_cached_block_to(&root.path().join("Blocks"), dir_hash, &dir_cipher);
+        std::fs::write(
+            root.path().join("settings.json"),
+            r#"{"disable_peers":true}"#,
+        )?;
 
         let pkg = Package::from_files(BTreeMap::from([
             (

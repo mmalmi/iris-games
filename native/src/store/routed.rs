@@ -4,7 +4,8 @@
 use super::{BLOCK_CACHE_MAX_ITEM, cached_block, write_cached_block_to};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use fips_core::FipsEndpoint;
+use fips_core::{FipsEndpoint, PeerIdentity};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use hashtree_blossom::{BlossomClient, BlossomStore};
 use hashtree_core::{
     BlobReply, BlobRequest, BlobRoute, BlobRouteContext, Hash, MemoryStore, Store, StoreBlobRoute,
@@ -17,16 +18,93 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_OUTBOUND_PEER_HTL: u8 = 2;
 const MAX_PEER_ATTEMPTS: usize = 4;
-const MAX_CONNECTED_PEERS: usize = 8;
+const MAX_CONNECTED_PEERS: usize = 12;
 const MAX_MEMORY_ENTRIES: usize = 128;
+const MAX_OBSERVED_SESSION_PEERS: usize = 8;
+const OBSERVED_SESSION_PEER_TTL: Duration = Duration::from_secs(10 * 60);
+
+static OBSERVED_SESSION_PEERS: OnceLock<Mutex<Vec<(PeerIdentity, Instant)>>> = OnceLock::new();
+static ACTIVE_SESSION_ROUTE: OnceLock<Mutex<Option<(u64, Arc<dyn BlobRoute>)>>> = OnceLock::new();
+static NEXT_SESSION_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Record a verified session FIPS peer (from an open session, invite link, or world peer)
+/// as a candidate block source for the persistent store router.
+pub(crate) fn observe_session_peer(peer: PeerIdentity) {
+    let store = OBSERVED_SESSION_PEERS.get_or_init(|| Mutex::new(Vec::new()));
+    let Ok(mut guard) = store.lock() else { return };
+    let now = Instant::now();
+    guard.retain(|(existing, expires)| {
+        *expires > now && existing.pubkey_bytes() != peer.pubkey_bytes()
+    });
+    guard.insert(0, (peer, now + OBSERVED_SESSION_PEER_TTL));
+    guard.truncate(MAX_OBSERVED_SESSION_PEERS);
+}
+
+pub(crate) fn observe_session_peer_hex(raw: &str) {
+    if let Ok(pubkey) = raw.trim().parse() {
+        observe_session_peer(PeerIdentity::from_pubkey_full(pubkey));
+    }
+}
+
+pub(crate) fn observed_session_peers() -> Vec<PeerIdentity> {
+    let Some(store) = OBSERVED_SESSION_PEERS.get() else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = store.lock() else {
+        return Vec::new();
+    };
+    let now = Instant::now();
+    guard.retain(|(_, expires)| *expires > now);
+    guard.iter().map(|(peer, _)| *peer).collect()
+}
+
+pub(crate) struct ActiveSessionPeerGuard {
+    id: u64,
+}
+
+impl Drop for ActiveSessionPeerGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = ACTIVE_SESSION_ROUTE.get()
+            && let Ok(mut guard) = slot.lock()
+            && guard.as_ref().is_some_and(|(id, _)| *id == self.id)
+        {
+            *guard = None;
+        }
+    }
+}
+
+/// Register the currently active multiplayer session's `FipsEndpoint` + `TcpBlobTransport`
+/// so Hashtree `RoutedStore` queries its connected host and match peers automatically.
+pub(crate) fn register_session_peer_route(
+    runtime: tokio::runtime::Handle,
+    endpoint: Arc<FipsEndpoint>,
+    transport: Arc<TcpBlobTransport>,
+) -> Option<ActiveSessionPeerGuard> {
+    let route = FipsPeersRoute::on_runtime(runtime, endpoint, transport, None, false).ok()?;
+    let id = NEXT_SESSION_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
+    let slot = ACTIVE_SESSION_ROUTE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some((id, Arc::new(route)));
+    }
+    Some(ActiveSessionPeerGuard { id })
+}
+
+pub(crate) fn active_session_route() -> Option<Arc<dyn BlobRoute>> {
+    ACTIVE_SESSION_ROUTE
+        .get()?
+        .lock()
+        .ok()?
+        .as_ref()
+        .map(|(_, route)| route.clone())
+}
 
 type VerifiedHook = Arc<dyn Fn(Hash, &[u8]) + Send + Sync>;
 
@@ -148,12 +226,23 @@ impl Store for DiskBlockStore {
     }
 }
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Dynamic Hashtree `BlobRoute` over a live FIPS endpoint + `TcpBlobTransport`, combining
-/// connected FIPS peers (LAN, WebRTC, seeds) with same-host capability providers via `FipsBlobRoute`.
+/// connected FIPS peers (LAN, WebRTC, seeds), observed session peers, and same-host capability
+/// providers via `FipsBlobRoute`. Executes safely across Tokio runtimes when bound to a `Handle`.
 pub(crate) struct FipsPeersRoute {
+    runtime: Option<tokio::runtime::Handle>,
     endpoint: Arc<FipsEndpoint>,
-    inner: FipsBlobRoute<MemoryStore>,
+    inner: Arc<FipsBlobRoute<MemoryStore>>,
     hits: Option<Arc<AtomicUsize>>,
+    include_observed: bool,
 }
 
 impl FipsPeersRoute {
@@ -169,25 +258,64 @@ impl FipsPeersRoute {
             MAX_PEER_ATTEMPTS,
         )?;
         Ok(Self {
+            runtime: None,
             endpoint,
-            inner,
+            inner: Arc::new(inner),
             hits,
+            include_observed: true,
         })
     }
 
-    async fn refresh_connected_peers(&self) {
-        let peers = self
-            .endpoint
+    pub(crate) fn on_runtime(
+        runtime: tokio::runtime::Handle,
+        endpoint: Arc<FipsEndpoint>,
+        transport: Arc<TcpBlobTransport>,
+        hits: Option<Arc<AtomicUsize>>,
+        include_observed: bool,
+    ) -> Result<Self> {
+        let inner = FipsBlobRoute::discovered_and_explicit(
+            endpoint.clone(),
+            transport,
+            Vec::new(),
+            MAX_PEER_ATTEMPTS,
+        )?;
+        Ok(Self {
+            runtime: Some(runtime),
+            endpoint,
+            inner: Arc::new(inner),
+            hits,
+            include_observed,
+        })
+    }
+
+    async fn refresh_connected_peers_inner(
+        endpoint: &FipsEndpoint,
+        inner: &FipsBlobRoute<MemoryStore>,
+        include_observed: bool,
+    ) {
+        let local = endpoint.identity().pubkey_bytes();
+        let mut peers: Vec<PeerIdentity> = endpoint
             .peers()
             .await
             .ok()
             .into_iter()
             .flatten()
-            .filter(|p| p.connected)
+            .filter(|p| p.connected && p.identity.pubkey_bytes() != local)
             .take(MAX_CONNECTED_PEERS)
             .map(|p| p.identity)
             .collect();
-        self.inner.set_explicit_peers(peers);
+        if include_observed && !peers.is_empty() && peers.len() < MAX_CONNECTED_PEERS {
+            let mut seen: HashSet<[u8; 32]> = peers.iter().map(|p| p.pubkey_bytes()).collect();
+            for candidate in observed_session_peers() {
+                if candidate.pubkey_bytes() != local && seen.insert(candidate.pubkey_bytes()) {
+                    peers.push(candidate);
+                    if peers.len() >= MAX_CONNECTED_PEERS {
+                        break;
+                    }
+                }
+            }
+        }
+        inner.set_explicit_peers(peers);
     }
 
     fn bound_request(request: BlobRequest) -> BlobRequest {
@@ -196,19 +324,45 @@ impl FipsPeersRoute {
             htl: request.htl.min(MAX_OUTBOUND_PEER_HTL),
         }
     }
+
+    async fn execute(
+        &self,
+        request: BlobRequest,
+        context: Option<BlobRouteContext>,
+    ) -> std::result::Result<BlobReply, StoreError> {
+        let endpoint = self.endpoint.clone();
+        let inner = self.inner.clone();
+        let hits = self.hits.clone();
+        let include_observed = self.include_observed;
+        let bounded = Self::bound_request(request);
+        let fut = async move {
+            Self::refresh_connected_peers_inner(&endpoint, &inner, include_observed).await;
+            let reply = match context {
+                Some(ctx) => inner.route_with_context(bounded, ctx).await?,
+                None => inner.route(bounded).await?,
+            };
+            if matches!(reply, BlobReply::Data(_))
+                && let Some(hits) = hits
+            {
+                hits.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(reply)
+        };
+        match &self.runtime {
+            Some(handle) => {
+                let task = handle.spawn(fut);
+                let _abort = AbortOnDrop(task.abort_handle());
+                task.await.unwrap_or(Ok(BlobReply::NoResult))
+            }
+            None => fut.await,
+        }
+    }
 }
 
 #[async_trait]
 impl BlobRoute for FipsPeersRoute {
     async fn route(&self, request: BlobRequest) -> std::result::Result<BlobReply, StoreError> {
-        self.refresh_connected_peers().await;
-        let reply = self.inner.route(Self::bound_request(request)).await?;
-        if matches!(reply, BlobReply::Data(_))
-            && let Some(hits) = &self.hits
-        {
-            hits.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(reply)
+        self.execute(request, None).await
     }
 
     async fn route_with_context(
@@ -216,17 +370,114 @@ impl BlobRoute for FipsPeersRoute {
         request: BlobRequest,
         context: BlobRouteContext,
     ) -> std::result::Result<BlobReply, StoreError> {
-        self.refresh_connected_peers().await;
-        let reply = self
-            .inner
-            .route_with_context(Self::bound_request(request), context)
-            .await?;
-        if matches!(reply, BlobReply::Data(_))
-            && let Some(hits) = &self.hits
-        {
-            hits.fetch_add(1, Ordering::Relaxed);
+        self.execute(request, Some(context)).await
+    }
+}
+
+/// Combines the persistent store FIPS peer route with any currently active multiplayer
+/// session FIPS route (host and match peers) as one default-tier `BlobRoute`.
+pub(crate) struct DynamicPeersRoute {
+    store_route: Option<Arc<dyn BlobRoute>>,
+    include_session: bool,
+    hits: Option<Arc<AtomicUsize>>,
+}
+
+impl DynamicPeersRoute {
+    pub(crate) fn new(
+        store_route: Option<Arc<dyn BlobRoute>>,
+        include_session: bool,
+        hits: Option<Arc<AtomicUsize>>,
+    ) -> Arc<dyn BlobRoute> {
+        Arc::new(Self {
+            store_route,
+            include_session,
+            hits,
+        })
+    }
+
+    async fn dispatch(
+        &self,
+        request: BlobRequest,
+        context: Option<BlobRouteContext>,
+    ) -> std::result::Result<BlobReply, StoreError> {
+        let session = self.include_session.then(active_session_route).flatten();
+        match (&self.store_route, session) {
+            (Some(store), Some(session)) => {
+                let mut tasks = FuturesUnordered::new();
+                let mut aborts = Vec::with_capacity(2);
+                let store = store.clone();
+                let hits = self.hits.clone();
+                let store_task = tokio::spawn(async move {
+                    let res = match context {
+                        Some(ctx) => store.route_with_context(request, ctx).await,
+                        None => store.route(request).await,
+                    };
+                    (false, res)
+                });
+                aborts.push(AbortOnDrop(store_task.abort_handle()));
+                tasks.push(store_task);
+                let session_task = tokio::spawn(async move {
+                    let res = match context {
+                        Some(ctx) => session.route_with_context(request, ctx).await,
+                        None => session.route(request).await,
+                    };
+                    (true, res)
+                });
+                aborts.push(AbortOnDrop(session_task.abort_handle()));
+                tasks.push(session_task);
+                let _aborts = aborts;
+                let mut last_err = None;
+                while let Some(joined) = tasks.next().await {
+                    match joined {
+                        Ok((from_session, Ok(BlobReply::Data(data)))) => {
+                            if from_session && let Some(hits) = &hits {
+                                hits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Ok(BlobReply::Data(data));
+                        }
+                        Ok((_, Ok(BlobReply::NoResult))) => {}
+                        Ok((_, Err(err))) => last_err = Some(err),
+                        Err(_) => {}
+                    }
+                }
+                match last_err {
+                    Some(err) => Err(err),
+                    None => Ok(BlobReply::NoResult),
+                }
+            }
+            (Some(store), None) => match context {
+                Some(ctx) => store.route_with_context(request, ctx).await,
+                None => store.route(request).await,
+            },
+            (None, Some(session)) => {
+                let reply = match context {
+                    Some(ctx) => session.route_with_context(request, ctx).await?,
+                    None => session.route(request).await?,
+                };
+                if matches!(reply, BlobReply::Data(_))
+                    && let Some(hits) = &self.hits
+                {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(reply)
+            }
+            (None, None) => Ok(BlobReply::NoResult),
         }
-        Ok(reply)
+    }
+}
+
+#[async_trait]
+impl BlobRoute for DynamicPeersRoute {
+    async fn route(&self, request: BlobRequest) -> std::result::Result<BlobReply, StoreError> {
+        self.dispatch(request, None).await
+    }
+
+    async fn route_with_context(
+        &self,
+        request: BlobRequest,
+        context: BlobRouteContext,
+    ) -> std::result::Result<BlobReply, StoreError> {
+        self.dispatch(request, Some(context)).await
     }
 }
 

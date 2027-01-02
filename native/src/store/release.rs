@@ -74,8 +74,8 @@ pub(crate) async fn serve(
     id: &str,
     game_key: &str,
     endpoint: Arc<FipsEndpoint>,
-    feed: &FipsPubsubClient,
-) -> Result<Option<TcpBlobTransport>> {
+    feed: Option<&FipsPubsubClient>,
+) -> Result<Option<Arc<TcpBlobTransport>>> {
     let path = index(root, id);
     if !path.is_file() || crate::settings::Preferences::load(root)?.disable_peers {
         return Ok(None);
@@ -113,9 +113,12 @@ pub(crate) async fn serve(
         reads: Semaphore::new(12),
         next_send: [Mutex::new(now), Mutex::new(now), Mutex::new(now)],
     });
-    let transport =
-        TcpBlobTransport::bind_route(endpoint, Arc::new(MemoryStore::new()), route).await?;
-    feed.set_replay_source(Some(source))?;
+    let transport = Arc::new(
+        TcpBlobTransport::bind_route(endpoint, Arc::new(MemoryStore::new()), route).await?,
+    );
+    if let Some(feed) = feed {
+        feed.set_replay_source(Some(source))?;
+    }
     Ok(Some(transport))
 }
 

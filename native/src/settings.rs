@@ -721,7 +721,12 @@ impl Settings {
             _ if command.starts_with("mic_device:") => {
                 next.mic_device_id = sanitize_mic_device_id(&command[11..]);
             }
-            "peers" => next.disable_peers = !next.disable_peers,
+            "peers" => {
+                next.disable_peers = !next.disable_peers;
+                if next.disable_peers {
+                    crate::store::shutdown_shared_peers(&self.root);
+                }
+            }
             "auto_check_updates" => next.auto_check_updates = !next.auto_check_updates,
             "auto_install_updates" => next.auto_install_updates = !next.auto_install_updates,
             "launch_on_startup" => next.launch_on_startup = !next.launch_on_startup,
@@ -1042,7 +1047,10 @@ mod tests {
         }
         prefs.selected = Some(prefs.profiles[0].npub.clone());
         let encoded = serde_json::to_vec(&prefs)?;
-        assert!(encoded.len() > 8192, "test payload should exceed old 8 KiB cap");
+        assert!(
+            encoded.len() > 8192,
+            "test payload should exceed old 8 KiB cap"
+        );
         std::fs::write(dir.path().join("settings.json"), &encoded)?;
         let loaded = Preferences::load(dir.path())?;
         assert_eq!(loaded.profiles.len(), 12);

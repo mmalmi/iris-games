@@ -3,6 +3,8 @@ import type { Filter } from 'nostr-tools/filter'
 import { parseHapsSource, parseSourceRepoUrl, type HapsSourceInfo } from './game-source.ts'
 import { isHexPubkey } from './publisher-trust.ts'
 import {
+  decodeJoinToken,
+  extractHashParam,
   gameTarget,
   manifestHash,
   manifestCid,
@@ -48,7 +50,7 @@ import {
   type LoadProgress,
 } from './haps-files.ts'
 export type { LoadProgress }
-import { remoteBlock } from './pack.ts'
+import { observeSessionPeer, remoteBlock } from './pack.ts'
 import { resolveAuthorBlossomReadServers } from './blossom-servers.ts'
 import {
   HASHTREE_INDEX_SOURCE_ID,
@@ -516,12 +518,20 @@ export async function resolveReleaseSource(
   return verifyReleaseMetadata(game, event).source
 }
 
+function observeInvitePeerFromLocation(): void {
+  if (typeof location === 'undefined') return
+  const raw = extractHashParam(location.hash, 'join')
+  const decoded = raw ? decodeJoinToken(raw) : undefined
+  if (decoded?.peer) observeSessionPeer(decoded.peer, { hint: true })
+}
+
 export async function downloadGame(
   game: Listing,
   signal: AbortSignal,
   onProgress?: (progress: LoadProgress) => void,
 ) {
   onProgress?.({ phase: 'discover' })
+  observeInvitePeerFromLocation()
   const scopedRemoteBlock = await createAuthorScopedRemoteBlock(game.author, signal)
   const read = hapsPayloadReader(game.payload, scopedRemoteBlock, signal)
   const lazyRead = hapsPayloadReader(game.payload, scopedRemoteBlock, new AbortController().signal)
@@ -551,6 +561,7 @@ export async function downloadNhash(
   onProgress?: (progress: LoadProgress) => void,
 ) {
   onProgress?.({ phase: 'discover' })
+  observeInvitePeerFromLocation()
   const manifest = manifestCid(nhash)
   try {
     const last = JSON.parse(sessionStorage.getItem(recent) || 'null')

@@ -4,6 +4,7 @@ import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event
 import { directoryRelays as relays } from '../relays.ts'
 import { publishPublicNostr, subscribePublicNostr } from '../nostr-bus.ts'
 import { encodeJoinToken, gameQuery, parseAddress, playHash, playPath, withHashParam } from '../haps-address.ts'
+import { observeSessionPeer } from '../pack.ts'
 import { usesPathRoutes } from '../site-links.ts'
 import {
   isAuthorVisible,
@@ -225,6 +226,7 @@ export function selectSessions(
     const starts = Number(singleTag(event.tags, 'starts'))
     const title = cleanTitle(singleTag(event.tags, 'title') ?? '') || 'Iris Game'
     const anonymous = singleTag(event.tags, 'anon') === '1'
+    observeSessionPeer(peer)
     sessions.push({
       id: `${event.pubkey}:${peer}`,
       host: event.pubkey,

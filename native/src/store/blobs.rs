@@ -765,8 +765,22 @@ pub async fn read_htree_picture_bytes(
     }
 
     let servers = resolve_read_blossom_servers(author).await;
+    let peer_route = root
+        .filter(|app_root| {
+            !crate::settings::Preferences::load(app_root)
+                .map(|p| p.disable_peers)
+                .unwrap_or(false)
+        })
+        .map(|app_root| {
+            super::routed::DynamicPeersRoute::new(
+                super::shared_peer_route_if_running(app_root),
+                true,
+                None,
+            )
+        });
     let store =
-        super::routed::build_routed_store(primary, None, &servers, Duration::from_secs(12)).ok()?;
+        super::routed::build_routed_store(primary, peer_route, &servers, Duration::from_secs(12))
+            .ok()?;
     let tree = HashTree::new(HashTreeConfig::new(store));
     let bytes = tree.get(&cid, Some(max_bytes as u64)).await.ok()??;
     if !bytes.is_empty() && bytes.len() <= max_bytes {

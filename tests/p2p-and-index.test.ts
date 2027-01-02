@@ -42,11 +42,15 @@ import {
 import { TieredPeerResourceBudget } from '../src/p2p-mesh.ts'
 import {
   DEFAULT_BLOSSOM_SERVERS,
+  clearObservedSessionPeersForTests,
   getBlossomServers,
+  getObservedSessionPeers,
+  observeSessionPeer,
   registerP2PBlockFetcher,
   remoteBlock,
   resolveBlossomServers,
   setBlossomServersOverride,
+  setSessionPeerHintListener,
 } from '../src/pack.ts'
 import {
   HASHTREE_INDEX_NAME,
@@ -70,6 +74,8 @@ import { catalog, json, upload } from './haps-fixture.ts'
 
 afterEach(async () => {
   registerP2PBlockFetcher(null)
+  setSessionPeerHintListener(null)
+  clearObservedSessionPeersForTests()
   setBlossomServersOverride(undefined)
   resetSharedBlockCacheForTests(undefined)
   await resetNostrBusForTests()
@@ -398,15 +404,15 @@ test('tiered P2P policy grants unlimited LAN/friend idle bandwidth, soft-throttl
   assert.equal(cooled.highBandwidth, false)
 })
 
-test('remoteBlock tries local cache -> 1-hop P2P (htl=0) -> Blossom -> bounded htl=2 fallback', async () => {
+test('remoteBlock routes through local cache and default-tier P2P + Blossom via BlobRouter', async () => {
   const cache = new BoundedBlockStore({ useIndexedDb: false, maxRamBytes: 1024 * 1024, maxIdbBytes: 0 })
   resetSharedBlockCacheForTests(cache)
 
-  const blockA = new TextEncoder().encode('block-from-direct-peer')
+  const blockA = new TextEncoder().encode('block-from-peer')
   const hashA = await sha256(blockA)
   const blockB = new TextEncoder().encode('block-from-blossom')
   const hashB = await sha256(blockB)
-  const blockC = new TextEncoder().encode('block-from-htl2-fallback')
+  const blockC = new TextEncoder().encode('block-from-peer-when-blossom-404')
   const hashC = await sha256(blockC)
 
   const p2pCalls: Array<{ hex: string; htl: number | undefined }> = []
@@ -425,22 +431,23 @@ test('remoteBlock tries local cache -> 1-hop P2P (htl=0) -> Blossom -> bounded h
     registerP2PBlockFetcher(async (hash, _limit, _signal, opts) => {
       const hex = toHex(hash)
       p2pCalls.push({ hex, htl: opts?.htl })
-      if (hex === toHex(hashA) && opts?.htl === 0) return blockA
-      if (hex === toHex(hashC) && opts?.htl === 2) return blockC
+      if (hex === toHex(hashA)) return blockA
+      if (hex === toHex(hashC)) return blockC
       return null
     })
 
-    // 1. Direct 1-hop P2P hit (htl=0) skips Blossom completely.
+    // 1. Default-tier P2P hit skips Blossom completely and caches verified bytes.
     const gotA = await remoteBlock(hashA, 1024, new AbortController().signal)
     assert.deepEqual(gotA, blockA)
-    assert.deepEqual(p2pCalls, [{ hex: toHex(hashA), htl: 0 }])
+    assert.deepEqual(p2pCalls, [{ hex: toHex(hashA), htl: 2 }])
     assert.equal(httpCalls.length, 0)
+    assert.equal(await cache.has(hashA), true)
 
-    // 2. P2P htl=0 miss falls back to Blossom, caches verified block, and never invokes htl=2.
+    // 2. P2P miss falls over to Blossom on the same tier and caches verified bytes.
     p2pCalls.length = 0
     const gotB = await remoteBlock(hashB, 1024, new AbortController().signal)
     assert.deepEqual(gotB, blockB)
-    assert.deepEqual(p2pCalls, [{ hex: toHex(hashB), htl: 0 }])
+    assert.deepEqual(p2pCalls, [{ hex: toHex(hashB), htl: 2 }])
     assert.ok(httpCalls.some((u) => u.includes(toHex(hashB))))
     assert.equal(await cache.has(hashB), true)
 
@@ -452,13 +459,10 @@ test('remoteBlock tries local cache -> 1-hop P2P (htl=0) -> Blossom -> bounded h
     assert.equal(p2pCalls.length, 0)
     assert.equal(httpCalls.length, 0)
 
-    // 4. Only when all Blossom mirrors fail does remoteBlock issue bounded htl=2 P2P fallback.
+    // 4. When Blossom returns 404, the single default-tier P2P route serves the block cleanly.
     const gotC = await remoteBlock(hashC, 1024, new AbortController().signal)
     assert.deepEqual(gotC, blockC)
-    assert.deepEqual(p2pCalls, [
-      { hex: toHex(hashC), htl: 0 },
-      { hex: toHex(hashC), htl: 2 },
-    ])
+    assert.deepEqual(p2pCalls, [{ hex: toHex(hashC), htl: 2 }])
   } finally {
     globalThis.fetch = origFetch
   }
@@ -987,7 +991,18 @@ test('pack.ts keeps public Blossom defaults intact and allows explicit Blossom-f
     const got = await remoteBlock(hash, 1024, new AbortController().signal)
     assert.deepEqual(got, block)
     assert.deepEqual(httpCalls, [])
-    assert.deepEqual(p2pHtls, [0, 2])
+    assert.deepEqual(p2pHtls, [2])
+
+    // Observed session FIPS peers (open sessions, invites) are normalized, deduplicated, bounded, and forwarded as hints.
+    const hinted: string[] = []
+    setSessionPeerHintListener((peer) => hinted.push(peer))
+    const peerA = '02' + 'a'.repeat(64)
+    const peerB = '03' + 'b'.repeat(64)
+    observeSessionPeer('invalid-peer')
+    observeSessionPeer(peerA.toUpperCase())
+    observeSessionPeer(peerB, { hint: true })
+    assert.deepEqual(getObservedSessionPeers(), [peerB, peerA])
+    assert.deepEqual(hinted, [peerB])
   } finally {
     globalThis.fetch = origFetch
   }

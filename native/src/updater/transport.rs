@@ -336,7 +336,7 @@ async fn observe_relay(
 
 fn build_update_store(
     config: &TransportConfig,
-    peers: Option<&PeerHandle>,
+    peer_route: Option<Arc<dyn BlobRoute>>,
 ) -> Result<Arc<RoutedStore<DiskBlockStore>>> {
     let primary = Arc::new(DiskBlockStore::new(
         config.blocks_dir.clone(),
@@ -345,9 +345,20 @@ fn build_update_store(
         true,
         None,
     ));
-    let peer_route = peers.and_then(PeerHandle::blob_route);
+    let routed_peers = if config.use_peers {
+        Some(crate::store::routed::DynamicPeersRoute::new(
+            peer_route, true, None,
+        ))
+    } else {
+        None
+    };
     let timeout = config.download_timeout.min(Duration::from_secs(30));
-    crate::store::routed::build_routed_store(primary, peer_route, &config.blossom_servers, timeout)
+    crate::store::routed::build_routed_store(
+        primary,
+        routed_peers,
+        &config.blossom_servers,
+        timeout,
+    )
 }
 
 pub(crate) struct ResolvedUpdate {
@@ -376,7 +387,7 @@ pub(crate) async fn check_for_update(
         peer_pubsub: peers.as_ref().and_then(|p| p.pubsub.clone()),
         connect_timeout: config.manifest_timeout.min(Duration::from_secs(4)),
     });
-    let store = build_update_store(config, peers.as_ref())?;
+    let store = build_update_store(config, peers.as_ref().and_then(PeerHandle::blob_route))?;
     let updater: HashtreeUpdater<PubsubRootResolver, RoutedStore<DiskBlockStore>> =
         build_secure_pubsub_store_updater(subscriber, store, config.manifest_timeout);
     if let Some(event) = watermark {
@@ -425,17 +436,26 @@ pub(crate) async fn download_verified_update(
         .asset
         .as_ref()
         .context("update release has no asset for this computer")?;
-    let peers = if config.use_peers {
-        PeerHandle::try_start(reference).await
+    let (shared_peer_route, owned_peers) = if config.use_peers {
+        if let Some(app_root) = config.blocks_dir.as_deref().and_then(Path::parent) {
+            let route = crate::store::get_or_start_shared_peers(app_root, None)
+                .await
+                .and_then(|shared| shared.peer_route(None));
+            (route, None)
+        } else {
+            let handle = PeerHandle::try_start(reference).await;
+            let route = handle.as_ref().and_then(PeerHandle::blob_route);
+            (route, handle)
+        }
     } else {
-        None
+        (None, None)
     };
     let subscriber = Arc::new(UpdateSubscriber {
         relays: Vec::new(),
         peer_pubsub: None,
         connect_timeout: Duration::from_secs(2),
     });
-    let store = build_update_store(config, peers.as_ref())?;
+    let store = build_update_store(config, shared_peer_route)?;
     let updater = build_secure_pubsub_store_updater(subscriber, store, config.manifest_timeout);
     let options = DownloadOptions {
         max_size: Some(512 * 1024 * 1024),
@@ -463,7 +483,7 @@ pub(crate) async fn download_verified_update(
         Ok(DownloadedPayload::File(dest))
     };
     drop(updater);
-    if let Some(peers) = peers {
+    if let Some(peers) = owned_peers {
         peers.shutdown().await;
     }
     if cancel.load(Ordering::Acquire) {

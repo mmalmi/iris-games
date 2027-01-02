@@ -16,14 +16,14 @@ use hashtree_network::RoutedStore;
 use nostr::{Event, Filter, Kind, PublicKey};
 use nostr_pubsub::FileEventBus;
 use nostr_pubsub_fips::{FipsPubsubClient, FipsPubsubClientOptions};
-use routed::{DiskBlockStore, FipsPeersRoute};
+use routed::{DiskBlockStore, DynamicPeersRoute, FipsPeersRoute};
 use sha2::{Digest, Sha256};
 use sharing::SharedBlocks;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
+    Arc, OnceLock,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::RwLock;
@@ -250,6 +250,304 @@ impl Peers {
     }
 }
 
+const SHARED_LAN_BROWSE_TTL: Duration = Duration::from_secs(15);
+
+/// Persistent per-app-root FIPS store runtime shared across `Reader`s, cover fetches,
+/// lazy asset loads, external storage reads, profile picture reads, and updates so
+/// peer connections stay warm instead of re-bootstrapping on every operation.
+pub(crate) struct SharedStorePeers {
+    runtime: tokio::runtime::Handle,
+    endpoint: Arc<FipsEndpoint>,
+    blobs: Arc<TcpBlobTransport>,
+    shared: Arc<SharedBlocks>,
+    pubsub: Option<Arc<FipsPubsubClient>>,
+    lan_browsed: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+    stop_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+static SHARED_PEERS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<SharedStorePeers>>>> =
+    OnceLock::new();
+
+impl SharedStorePeers {
+    fn seed_public_blobs(&self, app_root: &Path) {
+        let dir = app_root.join("Blocks");
+        let public_hashes = blobs::load_public_blobs(app_root);
+        if !public_hashes.is_empty() {
+            self.shared.enable();
+            for hash in public_hashes {
+                if let Some(bytes) = cached_block(&dir, hash, BLOCK_CACHE_MAX_ITEM) {
+                    self.shared.insert_verified(hash, &bytes);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn peer_route(&self, hits: Option<Arc<AtomicUsize>>) -> Option<Arc<dyn BlobRoute>> {
+        FipsPeersRoute::on_runtime(
+            self.runtime.clone(),
+            self.endpoint.clone(),
+            self.blobs.clone(),
+            hits,
+            true,
+        )
+        .ok()
+        .map(|route| Arc::new(route) as Arc<dyn BlobRoute>)
+    }
+
+    fn shutdown(&self) {
+        if let Ok(mut guard) = self.stop_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    async fn query_peers(
+        &self,
+        filter: Filter,
+        relay_found: Arc<AtomicBool>,
+        relay_done: Arc<tokio::sync::Notify>,
+    ) -> Vec<Event> {
+        let endpoint = self.endpoint.clone();
+        let pubsub = self.pubsub.clone();
+        let lan_browsed = self.lan_browsed.clone();
+        self.runtime
+            .spawn(async move {
+                let mut received = Vec::new();
+                let discovery = filter.kinds.as_ref().is_some_and(|k| {
+                    k.iter().any(|kind| matches!(kind.as_u16(), 30078 | 32267))
+                });
+                let started = tokio::time::Instant::now();
+                let has_connected = endpoint
+                    .peers()
+                    .await
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .any(|p| p.connected);
+                let should_browse = discovery && {
+                    let guard = lan_browsed.lock().await;
+                    !has_connected
+                        || guard
+                            .map(|at| at.elapsed() >= SHARED_LAN_BROWSE_TTL)
+                            .unwrap_or(true)
+                };
+                let connecting = if should_browse {
+                    let browse = async {
+                        let found = crate::net::lan::browse(&endpoint, None).await;
+                        *lan_browsed.lock().await = Some(std::time::Instant::now());
+                        found
+                    };
+                    tokio::pin!(browse);
+                    if relay_found.load(Ordering::Acquire) {
+                        tokio::time::timeout(Duration::from_millis(250), browse)
+                            .await
+                            .unwrap_or(false)
+                    } else {
+                        let notified = relay_done.notified();
+                        tokio::pin!(notified);
+                        tokio::select! {
+                            found_lan = &mut browse => found_lan,
+                            _ = &mut notified => {
+                                if relay_found.load(Ordering::Acquire) {
+                                    tokio::time::timeout(Duration::from_millis(250), browse)
+                                        .await
+                                        .unwrap_or(false)
+                                } else {
+                                    browse.await
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    false
+                };
+                if !connecting && !has_connected {
+                    let still_empty = endpoint
+                        .peers()
+                        .await
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .all(|p| !p.connected);
+                    if still_empty {
+                        return received;
+                    }
+                }
+                let Some(client) = pubsub.as_ref() else {
+                    return received;
+                };
+                let Ok(mut sub) = client.subscribe(vec![filter]).await else {
+                    return received;
+                };
+                let mut deadline = if connecting {
+                    started + Duration::from_secs(4)
+                } else {
+                    tokio::time::Instant::now() + Duration::from_millis(1200)
+                };
+                if relay_found.load(Ordering::Acquire) {
+                    deadline =
+                        deadline.min(tokio::time::Instant::now() + Duration::from_millis(250));
+                }
+                let mut relay_notified = relay_found.load(Ordering::Acquire);
+                loop {
+                    let notified = relay_done.notified();
+                    tokio::pin!(notified);
+                    tokio::select! {
+                        _ = &mut notified, if !relay_notified => {
+                            relay_notified = true;
+                            if relay_found.load(Ordering::Acquire) {
+                                deadline = deadline.min(
+                                    tokio::time::Instant::now() + Duration::from_millis(250),
+                                );
+                            }
+                        }
+                        msg = tokio::time::timeout_at(deadline, sub.recv()) => {
+                            let Ok(Some(delivery)) = msg else { break };
+                            if connecting && received.is_empty() {
+                                let grace = tokio::time::Instant::now() + Duration::from_millis(500);
+                                deadline =
+                                    deadline.min(grace.max(started + Duration::from_millis(2500)));
+                            }
+                            received.push(delivery.event.into_event());
+                            if received.len() >= events::MAX_RESULTS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                sub.close();
+                received
+            })
+            .await
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn shared_peers_if_running(app_root: &Path) -> Option<Arc<SharedStorePeers>> {
+    SHARED_PEERS.get()?.lock().ok()?.get(app_root).cloned()
+}
+
+pub(crate) fn shared_peer_route_if_running(app_root: &Path) -> Option<Arc<dyn BlobRoute>> {
+    shared_peers_if_running(app_root)?.peer_route(None)
+}
+
+pub(crate) fn shutdown_shared_peers(app_root: &Path) {
+    let removed = SHARED_PEERS
+        .get()
+        .and_then(|map| map.lock().ok()?.remove(app_root));
+    if let Some(shared) = removed {
+        shared.shutdown();
+    }
+}
+
+pub(crate) async fn get_or_start_shared_peers(
+    app_root: &Path,
+    cache: Option<Arc<FileEventBus>>,
+) -> Option<Arc<SharedStorePeers>> {
+    if let Some(existing) = shared_peers_if_running(app_root) {
+        existing.seed_public_blobs(app_root);
+        return Some(existing);
+    }
+    let key = app_root.to_path_buf();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let spawn = std::thread::Builder::new()
+        .name("iris-store-mesh".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                let _ = ready_tx.send(None);
+                return;
+            };
+            let handle = rt.handle().clone();
+            rt.block_on(async move {
+                let Ok(Ok(peers)) = timeout(Duration::from_millis(800), Peers::start(cache)).await
+                else {
+                    let _ = ready_tx.send(None);
+                    return;
+                };
+                let Peers {
+                    endpoint,
+                    blobs,
+                    shared,
+                    pubsub,
+                    ..
+                } = peers;
+                let pubsub = pubsub.map(Arc::new);
+                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                let entry = Arc::new(SharedStorePeers {
+                    runtime: handle,
+                    endpoint: endpoint.clone(),
+                    blobs: blobs.clone(),
+                    shared,
+                    pubsub: pubsub.clone(),
+                    lan_browsed: Arc::new(tokio::sync::Mutex::new(None)),
+                    stop_tx: std::sync::Mutex::new(Some(stop_tx)),
+                });
+                if ready_tx.send(Some(entry)).is_err() {
+                    if let Some(client) = pubsub
+                        && let Ok(owned) = Arc::try_unwrap(client)
+                    {
+                        owned.shutdown().await;
+                    }
+                    if let Ok(owned) = Arc::try_unwrap(blobs) {
+                        let _ = owned.shutdown().await;
+                    }
+                    let _ = endpoint.shutdown().await;
+                    return;
+                }
+                let _ = stop_rx.await;
+                if let Some(client) = pubsub
+                    && let Ok(owned) = Arc::try_unwrap(client)
+                {
+                    owned.shutdown().await;
+                }
+                if let Ok(owned) = Arc::try_unwrap(blobs) {
+                    let _ = owned.shutdown().await;
+                }
+                let _ = endpoint.shutdown().await;
+            });
+        });
+    if spawn.is_err() {
+        return None;
+    }
+    let started = timeout(Duration::from_millis(1200), ready_rx)
+        .await
+        .ok()?
+        .ok()??;
+    started.seed_public_blobs(&key);
+    let pool = SHARED_PEERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let winner = {
+        let mut guard = pool.lock().ok()?;
+        if let Some(existing) = guard.get(&key) {
+            started.shutdown();
+            existing.clone()
+        } else {
+            guard.insert(key, started.clone());
+            started
+        }
+    };
+    Some(winner)
+}
+
+enum ReaderPeers {
+    None,
+    Owned(Peers),
+    Shared(Arc<SharedStorePeers>),
+}
+
+impl ReaderPeers {
+    fn shared_blocks(&self) -> Option<&Arc<SharedBlocks>> {
+        match self {
+            Self::None => None,
+            Self::Owned(p) => Some(&p.shared),
+            Self::Shared(s) => Some(&s.shared),
+        }
+    }
+}
+
 const BLOCK_CACHE_LIMIT: u64 = 2048 * 1024 * 1024;
 pub(crate) const BLOCK_CACHE_MAX_ITEM: usize = 4 * 1024 * 1024;
 
@@ -300,7 +598,7 @@ pub(crate) fn write_cached_block_to(dir: &Path, hash: [u8; 32], bytes: &[u8]) {
 }
 
 pub struct Reader {
-    peers: Option<Peers>,
+    peers: ReaderPeers,
     peer_route: Option<Arc<dyn BlobRoute>>,
     routed: Arc<RoutedStore<DiskBlockStore>>,
     use_network: bool,
@@ -337,34 +635,44 @@ impl Reader {
         use_network: bool,
     ) -> Result<Self> {
         let peers = if use_peers {
-            timeout(Duration::from_millis(800), Peers::start(cache.clone()))
-                .await
-                .ok()
-                .and_then(Result::ok)
+            if let Some(app_root) = blocks_dir.as_deref().and_then(Path::parent) {
+                match get_or_start_shared_peers(app_root, cache.clone()).await {
+                    Some(shared) => ReaderPeers::Shared(shared),
+                    None => ReaderPeers::None,
+                }
+            } else {
+                match timeout(Duration::from_millis(800), Peers::start(cache.clone()))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                {
+                    Some(owned) => ReaderPeers::Owned(owned),
+                    None => ReaderPeers::None,
+                }
+            }
+        } else {
+            ReaderPeers::None
+        };
+        let wrote_block = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let store_peer_route: Option<Arc<dyn BlobRoute>> = match &peers {
+            ReaderPeers::Owned(p) => {
+                FipsPeersRoute::new(p.endpoint.clone(), p.blobs.clone(), Some(hits.clone()))
+                    .ok()
+                    .map(|r| Arc::new(r) as Arc<dyn BlobRoute>)
+            }
+            ReaderPeers::Shared(s) => s.peer_route(Some(hits.clone())),
+            ReaderPeers::None => None,
+        };
+        let peer_route: Option<Arc<dyn BlobRoute>> = if use_peers {
+            Some(DynamicPeersRoute::new(
+                store_peer_route,
+                true,
+                Some(hits.clone()),
+            ))
         } else {
             None
         };
-        // Seed any explicitly published local public blobs (e.g. profile pictures) over P2P.
-        if let (Some(peers), Some(dir)) = (peers.as_ref(), blocks_dir.as_ref())
-            && let Some(app_root) = dir.parent()
-        {
-            let public_hashes = blobs::load_public_blobs(app_root);
-            if !public_hashes.is_empty() {
-                peers.shared.enable();
-                for hash in public_hashes {
-                    if let Some(bytes) = cached_block(dir, hash, BLOCK_CACHE_MAX_ITEM) {
-                        peers.shared.insert_verified(hash, &bytes);
-                    }
-                }
-            }
-        }
-        let wrote_block = Arc::new(AtomicBool::new(false));
-        let hits = Arc::new(AtomicUsize::new(0));
-        let peer_route: Option<Arc<dyn BlobRoute>> = peers.as_ref().and_then(|p| {
-            FipsPeersRoute::new(p.endpoint.clone(), p.blobs.clone(), Some(hits.clone()))
-                .ok()
-                .map(|r| Arc::new(r) as Arc<dyn BlobRoute>)
-        });
         let primary = Arc::new(DiskBlockStore::new(
             blocks_dir.clone(),
             wrote_block.clone(),
@@ -506,7 +814,7 @@ impl Reader {
                 .name("games-cache-prune".into())
                 .spawn(move || Self::prune_block_cache(&dir));
         }
-        if let Some(p) = peers {
+        if let ReaderPeers::Owned(p) = peers {
             p.shutdown().await;
         }
         if let Some(cache) = cache {
@@ -520,8 +828,8 @@ impl Reader {
 
     /// The catalog calls this only after checking a public game release.
     pub(crate) fn allow_public_blocks(&self) {
-        if let Some(peers) = &self.peers {
-            peers.shared.enable();
+        if let Some(shared) = self.peers.shared_blocks() {
+            shared.enable();
         }
     }
 
@@ -582,8 +890,8 @@ impl Reader {
         if let Some(blocks) = self.public_blocks.lock().unwrap().as_mut() {
             blocks.insert(hash);
         }
-        if let Some(peers) = &self.peers {
-            peers.shared.insert_verified(hash, bytes);
+        if let Some(shared) = self.peers.shared_blocks() {
+            shared.insert_verified(hash, bytes);
         }
     }
 
@@ -631,8 +939,15 @@ impl Reader {
         };
         let mut received = Vec::new();
         let peers = async {
-            let Some(peers) = self.peers.as_ref() else {
-                return;
+            let peers = match &self.peers {
+                ReaderPeers::None => return,
+                ReaderPeers::Shared(shared) => {
+                    received = shared
+                        .query_peers(filter.clone(), relay_found.clone(), relay_done.clone())
+                        .await;
+                    return;
+                }
+                ReaderPeers::Owned(peers) => peers,
             };
             // Only public catalog and session queries need to find providers.
             let discovery = filter
@@ -1096,6 +1411,173 @@ mod tests {
         );
 
         drop(routed);
+        if let Ok(owned) = Arc::try_unwrap(guest_blobs) {
+            let _ = owned.shutdown().await;
+        }
+        let _ = guest_endpoint.shutdown().await;
+        let _ = host_blobs.shutdown().await;
+        let _ = host_endpoint.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shared_store_peers_reuses_persistent_endpoint_and_shuts_down_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = dir.path().join("Discovery");
+        std::fs::create_dir_all(&discovery).unwrap();
+
+        let first = super::Reader::open(&discovery, true).await.unwrap();
+        let id1 = super::shared_peers_if_running(dir.path())
+            .expect("persistent store peers should start")
+            .endpoint
+            .identity();
+        first.close().await;
+
+        // Closing the first Reader keeps the persistent store endpoint alive for reuse.
+        let second = super::Reader::open(&discovery, true).await.unwrap();
+        let id2 = super::shared_peers_if_running(dir.path())
+            .expect("persistent store peers should remain warm")
+            .endpoint
+            .identity();
+        assert_eq!(id1.pubkey_bytes(), id2.pubkey_bytes());
+        second.close().await;
+
+        // Disabling peers shuts down and removes the persistent endpoint immediately.
+        super::shutdown_shared_peers(dir.path());
+        assert!(super::shared_peers_if_running(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn active_session_peer_route_serves_blocks_across_runtimes_without_blossom() {
+        use fips_core::{
+            Config, FipsEndpoint, UdpConfig,
+            config::{PeerConfig, TransportInstances},
+        };
+        use hashtree_core::{MemoryStore, Store};
+        use hashtree_fips_transport::TcpBlobTransport;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use tokio::time::{Duration, timeout};
+
+        let loopback = || {
+            let mut cfg = Config::new();
+            cfg.node.control.enabled = false;
+            cfg.node.strict_client_only = true;
+            cfg.node.discovery.local.enabled = false;
+            cfg.node.discovery.lan.enabled = false;
+            cfg.node.discovery.nostr.enabled = false;
+            cfg.transports.udp = TransportInstances::Single(UdpConfig {
+                bind_addr: Some("127.0.0.1:0".into()),
+                public: Some(false),
+                accept_connections: Some(true),
+                advertise_on_nostr: Some(false),
+                ..Default::default()
+            });
+            cfg
+        };
+
+        let payload = b"active-multiplayer-session-block".to_vec();
+        let hash: [u8; 32] = Sha256::digest(&payload).into();
+        let host_store = Arc::new(MemoryStore::new());
+        host_store.put(hash, payload.clone()).await.unwrap();
+
+        let host_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(loopback())
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let host_blobs = TcpBlobTransport::bind(host_endpoint.clone(), host_store)
+            .await
+            .unwrap();
+
+        let mut guest_cfg = loopback();
+        let addr = host_endpoint.bound_udp_listen_addrs().await.unwrap()[0];
+        guest_cfg.peers.push(PeerConfig::for_peer_with_address(
+            host_endpoint.identity(),
+            "udp",
+            addr.to_string(),
+        ));
+        let guest_endpoint = Arc::new(
+            FipsEndpoint::builder()
+                .config(guest_cfg)
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap(),
+        );
+        let guest_blobs = Arc::new(
+            TcpBlobTransport::bind(guest_endpoint.clone(), Arc::new(MemoryStore::new()))
+                .await
+                .unwrap(),
+        );
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let connected = guest_endpoint
+                    .peers()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|p| p.connected);
+                if connected {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("guest should connect to session host");
+
+        let guard = super::routed::register_session_peer_route(
+            tokio::runtime::Handle::current(),
+            guest_endpoint.clone(),
+            guest_blobs.clone(),
+        )
+        .expect("session peer route guard");
+
+        // Read from a completely separate OS thread + separate current_thread Tokio runtime.
+        let dir = tempfile::tempdir().unwrap();
+        let blocks_dir = dir.path().join("Blocks");
+        let expected = payload.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let primary = Arc::new(super::routed::DiskBlockStore::new(
+                    Some(blocks_dir),
+                    Arc::new(AtomicBool::new(false)),
+                    super::BLOCK_CACHE_MAX_ITEM,
+                    false,
+                    None,
+                ));
+                let hits = Arc::new(AtomicUsize::new(0));
+                let peer_route =
+                    super::routed::DynamicPeersRoute::new(None, true, Some(hits.clone()));
+                let routed = super::routed::build_routed_store(
+                    primary,
+                    Some(peer_route),
+                    &[],
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                let bytes = super::routed::read_routed_block(&routed, hash, 1024)
+                    .await
+                    .unwrap();
+                assert_eq!(hits.load(Ordering::Relaxed), 1);
+                bytes
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(fetched, expected);
+
+        drop(guard);
+        assert!(super::routed::active_session_route().is_none());
         if let Ok(owned) = Arc::try_unwrap(guest_blobs) {
             let _ = owned.shutdown().await;
         }

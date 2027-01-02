@@ -14,7 +14,6 @@ import {
   DEFAULT_P2P_DIRECT_TIMEOUT_MS,
   DEFAULT_P2P_FALLBACK_HTL,
   DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
-  p2pActivity,
 } from './p2p-policy.ts'
 
 export type P2PBlockFetcher = (
@@ -75,8 +74,54 @@ export function getBlossomServers(): string[] {
 // when nothing arrives any more, and the whole read has a generous limit.
 const BLOSSOM_STALL_MS = 8_000
 const REMOTE_ROUTER_TIMEOUT_MS = 60_000
-const P2P_FALLBACK_BOOT_WAIT_MS = 2_500
 const MAX_CDN_STATUS_ENTRIES = 64
+const SESSION_PEER_RE = /^0[23][0-9a-f]{64}$/i
+const MAX_OBSERVED_SESSION_PEERS = 8
+const SESSION_PEER_TTL_MS = 10 * 60_000
+
+const observedSessionPeers = new Map<string, number>()
+let sessionPeerHintListener: ((peerId: string) => void) | null = null
+
+/** Record a verified session FIPS peer (e.g. open session or invite host) as a candidate P2P source. */
+export function observeSessionPeer(peerFull: string | undefined, options?: { hint?: boolean }): void {
+  if (!peerFull) return
+  const normalized = peerFull.trim().toLowerCase()
+  if (!SESSION_PEER_RE.test(normalized)) return
+  const now = Date.now()
+  observedSessionPeers.delete(normalized)
+  observedSessionPeers.set(normalized, now + SESSION_PEER_TTL_MS)
+  for (const [peer, expiresAt] of observedSessionPeers) {
+    if (expiresAt <= now || observedSessionPeers.size > MAX_OBSERVED_SESSION_PEERS) {
+      observedSessionPeers.delete(peer)
+    } else {
+      break
+    }
+  }
+  if (options?.hint) {
+    sessionPeerHintListener?.(normalized)
+  }
+}
+
+/** Active candidate session FIPS peers (most recently observed first). */
+export function getObservedSessionPeers(now = Date.now()): string[] {
+  const out: string[] = []
+  for (const [peer, expiresAt] of observedSessionPeers) {
+    if (expiresAt <= now) {
+      observedSessionPeers.delete(peer)
+    } else {
+      out.push(peer)
+    }
+  }
+  return out.reverse()
+}
+
+export function setSessionPeerHintListener(listener: ((peerId: string) => void) | null): void {
+  sessionPeerHintListener = listener
+}
+
+export function clearObservedSessionPeersForTests(): void {
+  observedSessionPeers.clear()
+}
 
 const remoteRouter = new BlobRouter([], {
   id: 'iris-games-remote',
@@ -134,45 +179,22 @@ function blossomRoute(server: string): BlossomBlobRoute {
   })
 }
 
-async function ensureBrowserP2PFetcher(signal: AbortSignal): Promise<P2PBlockFetcher | null> {
-  if (p2pBlockFetcher) return p2pBlockFetcher
-  if (typeof window === 'undefined' || !p2pActivity.getBudget().enabled || signal.aborted) {
-    return null
-  }
-  try {
-    const { ensureP2PMesh } = await import('./p2p-mesh.ts')
-    const waitSignal = AbortSignal.any([signal, AbortSignal.timeout(P2P_FALLBACK_BOOT_WAIT_MS)])
-    await Promise.race([
-      ensureP2PMesh(),
-      new Promise<null>((resolve) => {
-        if (waitSignal.aborted) resolve(null)
-        else waitSignal.addEventListener('abort', () => resolve(null), { once: true })
-      }),
-    ])
-  } catch {
-    return null
-  }
-  return p2pBlockFetcher
-}
-
 function makeP2PRoute(
   id: string,
-  fetcher: P2PBlockFetcher | null,
+  fetcher: P2PBlockFetcher,
   htl: number,
   timeoutMs: number,
   tier: number,
-  lazyStart = false,
 ): BlobRoute {
   return {
     id,
-    groupId: tier === 0 ? 'p2p' : id,
+    groupId: id,
     tier,
     async read(request, context) {
       const limit = context?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
       const signal = context?.signal ?? new AbortController().signal
-      const activeFetcher = fetcher ?? (lazyStart ? await ensureBrowserP2PFetcher(signal) : null)
-      if (!activeFetcher || signal.aborted) return BLOB_NO_RESULT
-      const data = await activeFetcher(request.hash, limit, signal, { htl, timeoutMs })
+      if (signal.aborted) return BLOB_NO_RESULT
+      const data = await fetcher(request.hash, limit, signal, { htl, timeoutMs })
       if (!data || data.byteLength <= 0 || data.byteLength > limit) {
         return BLOB_NO_RESULT
       }
@@ -183,9 +205,10 @@ function makeP2PRoute(
 
 function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
   const routes: BlobRoute[] = []
-  const fetcher = p2pBlockFetcher
-  if (fetcher) {
-    routes.push(makeP2PRoute('p2p-direct', fetcher, 0, DEFAULT_P2P_DIRECT_TIMEOUT_MS, 0))
+  if (p2pBlockFetcher) {
+    routes.push(
+      makeP2PRoute('p2p', p2pBlockFetcher, DEFAULT_P2P_FALLBACK_HTL, DEFAULT_P2P_FALLBACK_TIMEOUT_MS, 0),
+    )
   }
 
   for (const server of servers) {
@@ -197,18 +220,6 @@ function buildRoutesForServers(servers: readonly string[]): BlobRoute[] {
     routes.push(route)
   }
 
-  if (fetcher || typeof window !== 'undefined') {
-    routes.push(
-      makeP2PRoute(
-        'p2p-fallback',
-        fetcher,
-        DEFAULT_P2P_FALLBACK_HTL,
-        DEFAULT_P2P_FALLBACK_TIMEOUT_MS,
-        1,
-        fetcher === null,
-      ),
-    )
-  }
   // Players of the session hold what no server has. For everything else, leave their lines to the game.
   if (sessionBlockFetcher) {
     routes.push(makeP2PRoute('session', sessionBlockFetcher, 1, REMOTE_ROUTER_TIMEOUT_MS, 1))
@@ -288,8 +299,8 @@ export function getScopedBlobRouter(extraBlossomServers?: readonly string[]): Bl
 
 /**
  * Shared Hashtree `RoutedStore` combining the local verified block cache with the adaptive
- * multi-adapter `BlobRouter` (1-hop P2P, Blossom mirrors, bounded `htl=2` P2P fallback, and
- * active session peers) with in-flight coalescing.
+ * multi-adapter `BlobRouter` (FIPS P2P mesh + Blossom mirrors at default tier, plus active
+ * session peers) with in-flight coalescing.
  */
 export function getRoutedBlockStore(): RoutedStore {
   syncRemoteRouter()

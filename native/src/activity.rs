@@ -173,6 +173,7 @@ fn session(e: &Event, now: u64) -> Option<(PublicKey, Row)> {
     // The secret is public only for explicitly advertised sessions. Put it
     // exclusively in the fragment, never in the query sent to the server.
     let token = crate::address::encode_join_token(host, secret).ok()?;
+    crate::store::routed::observe_session_peer_hex(host);
     let url = format!("{ORIGIN}{}/play#join={token}", game.path());
     let row = Row {
         kind: "session",
