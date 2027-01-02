@@ -211,8 +211,8 @@
     type OpenSession,
   } from './lobby'
   import { FallbackStore, nhashDecode, type CID, type Store } from '@hashtree/core'
+  import { getHashtreeInstance } from '../hashtree'
   import {
-    createBlossomAdapter,
     checkSaveSize,
     hashtreeSaves,
     parseSaveHash,
@@ -2930,7 +2930,10 @@
               const cid = nhashDecode(head.nhash)
               if (cid.key && worldTreeSession?.isActive()) {
                 worldTreeSession.setRemoteStore(
-                  new FallbackStore({ primary: meshNet.getPeerBlockStore(), fallbacks: [createBlossomAdapter()] }),
+                  new FallbackStore({
+                    primary: meshNet.getPeerBlockStore(),
+                    fallbacks: [getHashtreeInstance().createRoutedReadStore()],
+                  }),
                 )
               }
             } catch {
@@ -2999,7 +3002,7 @@
               if (cid.key) {
                 const peerFallback = new FallbackStore({
                   primary: electedNet.getPeerBlockStore(),
-                  fallbacks: [createBlossomAdapter()],
+                  fallbacks: [getHashtreeInstance().createRoutedReadStore()],
                 })
                 void worldTreeSession.attachRoot(cid, peerFallback)
               }
@@ -5530,7 +5533,10 @@
               networkLoading = true
               loadLabel = 'Decrypting shared world snapshot…'
               loadPercent = undefined
-              snapshotRoot = await hashtreeSaves.readRootByHash(saveHash, createBlossomAdapter())
+              snapshotRoot = await hashtreeSaves.readRootByHash(
+                saveHash,
+                getHashtreeInstance().createRoutedReadStore(),
+              )
               if (cancelled) return
               networkLoading = false
               startup.boot = 0.2

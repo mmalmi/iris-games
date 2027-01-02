@@ -9,6 +9,7 @@ import {
   type Hash,
   type Store,
 } from '@hashtree/core'
+import { RoutedStore } from '@hashtree/mesh'
 import { verifyEvent, type Event, type EventTemplate } from 'nostr-tools/pure'
 import { getSharedBlockCache, MAX_CACHE_BLOCK_BYTES, type BoundedBlockStore } from './block-cache.ts'
 import {
@@ -50,6 +51,11 @@ export const DEFAULT_BLOSSOM_READ_HOST = 'cdn.iris.to'
 export const BLOSSOM_AUTH_KIND = 24242
 export const BLOSSOM_AUTH_EXPIRATION_SECONDS = 300
 const MAX_HTREE_PICTURE_BYTES = 10 * 1024 * 1024
+const routedReadStores = new WeakSet<Store>()
+
+export function isRoutedReadStore(store: Store | undefined): boolean {
+  return Boolean(store && (store instanceof RoutedStore || routedReadStores.has(store)))
+}
 
 const MIME_EXTENSIONS: Record<string, string> = {
   'image/avif': '.avif',
@@ -649,25 +655,29 @@ export class HashtreeInstance {
     }
 
     const routed = getRoutedBlockStore()
-    const router = getScopedBlobRouter(extraBlossomServers)
     const sig = options?.signal ?? AbortSignal.timeout(15_000)
     const readStore: Store =
-      cache === routed.primary && !extraBlossomServers?.length && !options?.signal
-        ? routed
+      cache === routed.primary
+        ? this.createRoutedReadStore({
+            extraBlossomServers,
+            signal: sig,
+            maxBytes: MAX_CACHE_BLOCK_BYTES,
+          })
         : {
             async get(hash: Hash): Promise<Uint8Array | null> {
               sig.throwIfAborted()
-              if (cache && cache !== routed.primary) {
+              if (cache) {
                 const hit = await cache.get(hash).catch(() => null)
                 if (hit) return hit
               }
+              const router = getScopedBlobRouter(extraBlossomServers)
               try {
                 const fetched = await routed.read(hash, {
                   signal: sig,
                   maxBytes: MAX_CACHE_BLOCK_BYTES,
                   router,
                 })
-                if (fetched && cache && cache !== routed.primary && fetched.byteLength <= MAX_CACHE_BLOCK_BYTES) {
+                if (fetched && cache && fetched.byteLength <= MAX_CACHE_BLOCK_BYTES) {
                   void (
                     'putVerified' in cache && typeof (cache as BoundedBlockStore).putVerified === 'function'
                       ? (cache as BoundedBlockStore).putVerified(hash, fetched)
@@ -688,6 +698,78 @@ export class HashtreeInstance {
     const data = await tree.readFile(cid, { maxBytes })
     if (!data || data.byteLength === 0 || data.byteLength > maxBytes) return null
     return data
+  }
+
+  /**
+   * Read-only `Store` backed by the shared Hashtree `RoutedStore` + adaptive `BlobRouter`
+   * (local verified cache -> 1-hop P2P + Blossom mirrors -> bounded `htl=2` P2P + session peers).
+   * Resolves the live router on each read so dynamic P2P/session peers and mirror overrides apply.
+   */
+  createRoutedReadStore(options?: {
+    extraBlossomServers?: readonly string[]
+    signal?: AbortSignal
+    maxBytes?: number
+  }): Store {
+    const extraBlossomServers = options?.extraBlossomServers?.length
+      ? [...options.extraBlossomServers]
+      : undefined
+    const signal = options?.signal
+    const maxBytes = options?.maxBytes ?? MAX_CACHE_BLOCK_BYTES
+    const store: Store = {
+      async get(hash: Hash): Promise<Uint8Array | null> {
+        signal?.throwIfAborted()
+        const routed = getRoutedBlockStore()
+        const router = extraBlossomServers ? getScopedBlobRouter(extraBlossomServers) : undefined
+        try {
+          return await routed.read(hash, {
+            ...(signal ? { signal } : {}),
+            maxBytes,
+            expectedBytes: Math.min(maxBytes, MAX_CACHE_BLOCK_BYTES),
+            ...(router ? { router } : {}),
+          })
+        } catch (err) {
+          if (signal?.aborted) throw err
+          return null
+        }
+      },
+      has: (hash: Hash) => getRoutedBlockStore().has(hash),
+      put: async () => false,
+      delete: async () => false,
+    }
+    routedReadStores.add(store)
+    return store
+  }
+
+  /**
+   * Build a long-lived read-only routed `Store` governed by this Hashtree instance,
+   * optionally merging a user's BUD-03 kind 10063 read servers into a scoped `BlobRouter`.
+   * Any `signal` bounds only server discovery, never subsequent lazy reads from the store.
+   */
+  async createReadStore(options?: {
+    pubkey?: string
+    discoverOwnServers?: boolean
+    signal?: AbortSignal
+    maxBytes?: number
+  }): Promise<Store> {
+    let extraBlossomServers: string[] | undefined
+    if (
+      options?.discoverOwnServers !== false &&
+      options?.pubkey &&
+      isHexPubkey(options.pubkey) &&
+      getBlossomServers().length > 0
+    ) {
+      const servers = await this.resolveBlossomServers({
+        pubkey: options.pubkey,
+        discoverOwnServers: options.discoverOwnServers,
+        signal: options.signal,
+      }).catch(() => [] as BlossomServerEntry[])
+      const readUrls = servers.filter((s) => s.read).map((s) => s.url)
+      if (readUrls.length > 0) extraBlossomServers = readUrls
+    }
+    return this.createRoutedReadStore({
+      extraBlossomServers,
+      maxBytes: options?.maxBytes,
+    })
   }
 
   /**

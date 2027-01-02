@@ -19,7 +19,7 @@ import { directoryRelays } from '../relays.ts'
 import { extractHashParam } from '../haps-address.ts'
 import { createP2POnlyReadStore } from '../pack.ts'
 import { type BlossomServerEntry } from '../blossom-servers.ts'
-import { deriveConfiguredBlossomServers, getHashtreeInstance } from '../hashtree.ts'
+import { deriveConfiguredBlossomServers, getHashtreeInstance, isRoutedReadStore } from '../hashtree.ts'
 import { collectBlocks, commitIndexedRoot, MemoryRoots, readIndex, type LocalRoot, type StagedFile } from './local-roots.ts'
 import { MAX_SAVE_BYTES } from './abi.ts'
 import type { PermissionStorage } from './permissions.ts'
@@ -483,7 +483,11 @@ export class HashtreeSaveStorage {
     const fallbacks: Store[] = []
     if (peerStore) fallbacks.push(peerStore)
     if (remote) {
-      fallbacks.push(createP2POnlyReadStore(), remote)
+      if (isRoutedReadStore(remote)) {
+        fallbacks.push(remote)
+      } else {
+        fallbacks.push(createP2POnlyReadStore(), remote)
+      }
     }
     const store = fallbacks.length
       ? new FallbackStore({ primary: this.local, fallbacks })
@@ -602,7 +606,7 @@ export class HashtreeSaveStorage {
   ) {
     const targetRemote =
       remote ??
-      (await createBlossomAdapterForUser(undefined, { pubkey: signer.pubkey, signal }))
+      (await getHashtreeInstance().createReadStore({ pubkey: signer.pubkey, signal }))
     const pool = new SimplePool()
     const events: Event[] = []
     try {
@@ -638,8 +642,7 @@ export class HashtreeSaveStorage {
     // untracked data to the local save bucket.
     const stagedMem = new MemoryStore()
     const staged = new HashtreeSaveStorage(stagedMem)
-    const source = new FallbackStore({ primary: staged.local, fallbacks: [this.local, targetRemote] })
-    const loaded = await staged.readRootByHash(parsed.nhash, source)
+    const loaded = await staged.readRootByHash(parsed.nhash, targetRemote, this.local)
     if (!loaded) throw Error('Could not fetch encrypted save blocks from Blossom.')
     // Keep the existing root until the game accepts the complete snapshot.
     return {
@@ -885,7 +888,7 @@ export class HashtreeSaveStorage {
 
     const targetRemote =
       options.remote ??
-      (await createBlossomAdapterForUser(undefined, { pubkey: activeSession.ownerPubkey, signal }))
+      (await getHashtreeInstance().createReadStore({ pubkey: activeSession.ownerPubkey, signal }))
 
     let events: Event[] = []
     if (options.transport) {
@@ -952,7 +955,7 @@ export class HashtreeSaveStorage {
 
     if (frontier.length === 1) {
       const head = frontier[0]!
-      const loaded = await staged.readRootByHash(head.nhash, source)
+      const loaded = await staged.readRootByHash(head.nhash, targetRemote, this.local)
       if (!loaded) throw Error('Could not fetch encrypted save blocks from Blossom.')
       const obs = allHeads.map((h) => ({ writerId: h.writerId, seq: h.seq, rootCid: h.nhash }))
       return {
@@ -980,7 +983,7 @@ export class HashtreeSaveStorage {
     // Multiple devices edited offline concurrently: load frontier heads and merge causally.
     const loadedHeads: Array<{ head: DeviceSaveHead; loaded: LoadedSaveRoot }> = []
     for (const head of frontier) {
-      const loaded = await staged.readRootByHash(head.nhash, source)
+      const loaded = await staged.readRootByHash(head.nhash, targetRemote, this.local)
       if (loaded) loadedHeads.push({ head, loaded })
     }
     if (!loadedHeads.length) {

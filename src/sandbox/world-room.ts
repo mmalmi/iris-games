@@ -70,7 +70,8 @@ import {
 } from './session-voice.ts'
 import { attachSessionFiles, type SessionFiles } from './session-files.ts'
 import type { SessionVoiceMesh } from './voice-mesh.ts'
-import { createBlossomAdapter, createBlossomAdapterForUser, hashtreeSaves, type LoadedSaveRoot, type SaveSigner } from './storage.ts'
+import { getHashtreeInstance } from '../hashtree.ts'
+import { createBlossomAdapterForUser, hashtreeSaves, type LoadedSaveRoot, type SaveSigner } from './storage.ts'
 import { pushTreeDiff } from './world-tree.ts'
 import type { WorldTreeSession } from './world-tree-session.ts'
 import {
@@ -610,7 +611,7 @@ export class WorldCheckpointStore {
       }
     }
     try {
-      const remote = this.remoteSync ? createBlossomAdapter() : undefined
+      const remote = this.remoteSync ? getHashtreeInstance().createRoutedReadStore() : undefined
       return await hashtreeSaves.readRootByHash(payload.nhash, remote, peerStore)
     } catch {
       return undefined

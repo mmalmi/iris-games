@@ -26,7 +26,7 @@ import {
 import type { Filter } from 'nostr-tools/filter'
 import { verifyEvent, type Event } from 'nostr-tools/pure'
 import { publishPublicNostr, queryPublicNostr } from '../nostr-bus.ts'
-import { createP2POnlyReadStore } from '../pack.ts'
+import { getHashtreeInstance } from '../hashtree.ts'
 import { MAX_IO_PAYLOAD, MAX_WORLD_READ_CHUNK } from './abi.ts'
 import {
   advanceDeviceSlotClock,
@@ -37,7 +37,7 @@ import {
   type DeviceKeySession,
 } from './device-key.ts'
 import type { PermissionStorage } from './permissions.ts'
-import { createBlossomAdapter, createBlossomAdapterForUser } from './storage.ts'
+import { createBlossomAdapterForUser } from './storage.ts'
 import { META_DIR, SAVE_CHUNK_SIZE, pushTreeDiff, type WorldCausalObservation } from './world-tree.ts'
 import {
   MAX_WORLD_DEPTH,
@@ -349,7 +349,7 @@ export class PublicWorldHub {
     if (opts.remoteReadStore) {
       fallbacks.push(opts.remoteReadStore)
     } else {
-      fallbacks.push(createP2POnlyReadStore(), createBlossomAdapter())
+      fallbacks.push(getHashtreeInstance().createRoutedReadStore())
     }
     this.readStore = new FallbackStore({ primary: opts.localStore, fallbacks })
   }

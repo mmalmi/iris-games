@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { MemoryStore, fromHex } from '@hashtree/core'
+import { MemoryStore, fromHex, toHex } from '@hashtree/core'
 import * as nip44 from 'nostr-tools/nip44'
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event, type EventTemplate } from 'nostr-tools/pure'
+import { registerP2PBlockFetcher, setBlossomServersOverride } from '../src/pack.ts'
 import {
   IO_OP_PUBLIC_WORLD_PUBLISH,
   IO_OP_PUBLIC_WORLD_READ,
@@ -508,5 +509,99 @@ describe('PublicWorldHub + SandboxHostIo ops 17 & 18', () => {
     assert.equal(res.status, IO_STATUS_DENIED)
     hostIo.dispose()
     hub.dispose()
+  })
+
+  it('routes default PublicWorldHub reads through shared Hashtree RoutedStore + BlobRouter', async () => {
+    resetDeviceKeyMemoryForTest()
+    const transport = new MemoryTransport()
+    const aliceOwner = makeSigner()
+    const aliceStorage = memoryStorage()
+    const aliceLocal = new MemoryStore()
+    const aliceWorldTree = new WorldTreeSession(aliceLocal)
+    const aliceDevice = await ensureDeviceKeySession(aliceOwner, {
+      storage: aliceStorage,
+      transport,
+    })
+
+    const namespace = publicWorldNamespace('iris-worlds', 'iris-worlds/v1')
+    const remotePublishedBlocks = new MemoryStore()
+    const aliceHub = new PublicWorldHub({
+      namespace,
+      localStore: aliceLocal,
+      worldTree: aliceWorldTree,
+      getOwnPubkey: () => aliceOwner.pubkey,
+      ensureDeviceSession: async () => aliceDevice,
+      remoteWriteStore: remotePublishedBlocks,
+      transport,
+      storage: aliceStorage,
+    })
+    const homeBytes = encoder.encode('HELSINKI_STAR_VIA_ROUTED_STORE')
+    await aliceWorldTree.writeChunk('public/star.bin', 0, homeBytes.byteLength, homeBytes)
+    await aliceHub.publish({ prefix: 'public', unpublish: false })
+    await aliceHub.flushForTest()
+
+    const blocks = new Map<string, Uint8Array>()
+    for (const h of remotePublishedBlocks.keys()) {
+      const raw = await remotePublishedBlocks.get(h)
+      if (raw) blocks.set(toHex(h), raw)
+    }
+
+    // Bob uses default PublicWorldHub (no remoteReadStore override) in Blossom-free mode.
+    const bobLocal = new MemoryStore()
+    const bobWorldTree = new WorldTreeSession(bobLocal)
+    const bobHub = new PublicWorldHub({
+      namespace,
+      localStore: bobLocal,
+      worldTree: bobWorldTree,
+      getOwnPubkey: () => undefined,
+      ensureDeviceSession: async () => {
+        throw Error('Sign in required')
+      },
+      transport,
+      storage: memoryStorage(),
+    })
+
+    const seenHtls: number[] = []
+    setBlossomServersOverride([])
+    registerP2PBlockFetcher(async (reqHash, _limit, _signal, opts) => {
+      seenHtls.push(opts?.htl ?? 0)
+      if ((opts?.htl ?? 0) === 0) return null
+      return blocks.get(toHex(reqHash)) ?? null
+    })
+    try {
+      const pending = await bobHub.read(
+        {
+          targetPubkey: aliceOwner.pubkey,
+          mode: PUBLIC_WORLD_MODE_READ,
+          path: 'star.bin',
+          offset: 0,
+          len: homeBytes.byteLength,
+        },
+        true,
+      )
+      assert.equal(pending.status, 'ok')
+      assert.equal(pending.payload?.[0], PUBLIC_WORLD_PENDING_BYTE)
+      await bobHub.flushForTest()
+
+      const ready = await bobHub.read(
+        {
+          targetPubkey: aliceOwner.pubkey,
+          mode: PUBLIC_WORLD_MODE_READ,
+          path: 'star.bin',
+          offset: 0,
+          len: homeBytes.byteLength,
+        },
+        true,
+      )
+      assert.equal(ready.status, 'ok')
+      assert.equal(ready.payload?.[0], PUBLIC_WORLD_READY_BYTE)
+      assert.equal(decoder.decode(ready.payload!.subarray(9)), 'HELSINKI_STAR_VIA_ROUTED_STORE')
+      assert.ok(seenHtls.some((htl) => htl > 0), 'must route via BlobRouter tier-1 fallback')
+    } finally {
+      registerP2PBlockFetcher(null)
+      setBlossomServersOverride(undefined)
+      aliceHub.dispose()
+      bobHub.dispose()
+    }
   })
 })

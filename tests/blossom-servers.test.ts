@@ -14,7 +14,14 @@ import {
   setDiscoverNostrBlossomServers,
 } from '../src/blossom-servers.ts'
 import { BlockDownloadError, launchError } from '../src/launch-error.ts'
-import { getRoutedBlockStore, remoteBlock, setBlossomServersOverride } from '../src/pack.ts'
+import { getHashtreeInstance, isRoutedReadStore } from '../src/hashtree.ts'
+import {
+  getRoutedBlockStore,
+  registerP2PBlockFetcher,
+  remoteBlock,
+  setBlossomServersOverride,
+} from '../src/pack.ts'
+import { HashtreeSaveStorage } from '../src/sandbox/storage.ts'
 import { uploadProfilePicture } from '../src/profile-editor.ts'
 
 test('BUD-03 kind 10063 discovery merges own write servers, handles replaceable removal, opt-out, and trust filter', async () => {
@@ -198,6 +205,7 @@ test('all who want a block at the same time share one download, and any of them 
     assert.deepEqual(c, payload)
 
     // When nobody waits any more, the download ends.
+    asked.mock.restore()
     const other = await sha256(new Uint8Array([1, 2, 3]))
     t.mock.method(globalThis, 'fetch', (_: unknown, init?: RequestInit) =>
       new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => (stopped++, reject(init.signal!.reason)))))
@@ -386,4 +394,112 @@ test('remoteBlock recovers from transient 503 via Hashtree BlossomBlobRoute and 
   await settle()
   t.mock.timers.tick(150)
   await mute
+})
+
+test('HashtreeInstance routed read stores route in-game reads through RoutedStore + BlobRouter (Blossom retries, P2P fallback, and user BUD-03 servers)', async (t) => {
+  const routedRead = getHashtreeInstance().createRoutedReadStore()
+  assert.equal(isRoutedReadStore(routedRead), true)
+
+  // 1. Read-only contract: put/delete never mutate shared storage, while reads retry transient 503 via BlobRouter.
+  const payload = new TextEncoder().encode('routed-read-store-block-payload')
+  const hash = (await sha256(payload)) as Hash
+  assert.equal(await routedRead.put(hash, payload), false)
+  assert.equal(await routedRead.delete(hash), false)
+
+  let attempts = 0
+  const fetchMock = t.mock.method(globalThis, 'fetch', async () => {
+    attempts += 1
+    if (attempts === 1) return new Response(null, { status: 503, headers: { 'retry-after': '0' } })
+    return new Response(payload, { status: 200 })
+  })
+  setBlossomServersOverride(['https://cdn.iris.to'])
+  try {
+    const got = await routedRead.get(hash)
+    assert.deepEqual(got, payload)
+    assert.equal(attempts, 2)
+    assert.equal(await getRoutedBlockStore().has(hash), true)
+  } finally {
+    fetchMock.mock.restore()
+    setBlossomServersOverride(undefined)
+  }
+
+  // 2. Dynamic P2P registration after store creation serves encrypted saves through RoutedStore in Blossom-free mode.
+  const { MemoryStore, toHex } = await import('@hashtree/core')
+  const writerStore = new MemoryStore()
+  const writer = new HashtreeSaveStorage(writerStore)
+  const saveBytes = new TextEncoder().encode('in-game-world-save-via-routed-store')
+  const saved = await writer.save('pkg:test-routed', saveBytes)
+  const blocks = new Map<string, Uint8Array>()
+  for (const h of writerStore.keys()) {
+    const raw = await writerStore.get(h)
+    if (raw) blocks.set(toHex(h), raw)
+  }
+
+  const seenHtls: number[] = []
+  setBlossomServersOverride([])
+  registerP2PBlockFetcher(async (reqHash, _limit, _signal, opts) => {
+    seenHtls.push(opts?.htl ?? 0)
+    // Only answer on bounded htl>0 fallback to prove BlobRouter tier-1 fallback ran (not htl=0 only).
+    if ((opts?.htl ?? 0) === 0) return null
+    return blocks.get(toHex(reqHash)) ?? null
+  })
+  try {
+    const reader = new HashtreeSaveStorage(new MemoryStore())
+    const loaded = await reader.readRootByHash(saved.nhash, routedRead)
+    assert.ok(loaded, 'encrypted save must resolve via RoutedStore + BlobRouter P2P fallback')
+    assert.deepEqual(loaded.bytes, saveBytes)
+    assert.ok(seenHtls.some((htl) => htl > 0), `expected BlobRouter htl>0 fallback, saw ${JSON.stringify(seenHtls)}`)
+  } finally {
+    registerP2PBlockFetcher(null)
+    setBlossomServersOverride(undefined)
+  }
+
+  // 3. createReadStore merges user BUD-03 read servers into a scoped BlobRouter without binding a one-shot abort signal.
+  const userSk = generateSecretKey()
+  const userPubkey = getPublicKey(userSk)
+  const bud03Payload = new TextEncoder().encode('bud03-user-routed-save-block')
+  const bud03Hash = (await sha256(bud03Payload)) as Hash
+  const bud03Hex = Buffer.from(bud03Hash).toString('hex')
+  const userServer = http.createServer((req, res) => {
+    if (req.url === `/${bud03Hex}.bin` || req.url === `/${bud03Hex}`) {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(bud03Payload)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise<void>((resolve) => userServer.listen(0, '127.0.0.1', () => resolve()))
+  const addr = userServer.address()
+  assert.ok(addr && typeof addr === 'object')
+  const userUrl = `http://127.0.0.1:${addr.port}`
+
+  const discoveryCtrl = new AbortController()
+  const scopedRead = getHashtreeInstance().createRoutedReadStore({ extraBlossomServers: [userUrl] })
+  resetBlossomServerDiscoveryForTest({
+    queryFn: async () => [],
+  })
+  setBlossomServersOverride([])
+  try {
+    // Scoped router resolves block from extraBlossomServers even when default mirrors are disabled.
+    const fromScoped = await scopedRead.get(bud03Hash)
+    assert.ok(fromScoped)
+    assert.deepEqual(Buffer.from(fromScoped), Buffer.from(bud03Payload))
+
+    // createReadStore uses discovery signal only for server lookup, never aborting future lazy reads.
+    setBlossomServersOverride([userUrl])
+    const userReadStore = await getHashtreeInstance().createReadStore({
+      pubkey: userPubkey,
+      signal: discoveryCtrl.signal,
+    })
+    discoveryCtrl.abort()
+    assert.equal(isRoutedReadStore(userReadStore), true)
+    const fromUser = await userReadStore.get(bud03Hash)
+    assert.ok(fromUser)
+    assert.deepEqual(Buffer.from(fromUser), Buffer.from(bud03Payload))
+  } finally {
+    resetBlossomServerDiscoveryForTest()
+    setBlossomServersOverride(undefined)
+    await new Promise<void>((resolve) => userServer.close(() => resolve()))
+  }
 })
